@@ -715,3 +715,28 @@ c1 r27 D1「恒 unknown」与上游不一致。无用例删除。
 |---|---|---|
 | `tc` `selection_registry::tests::sr5_append_policy_selections` 末段 | `PolicyBatchModes::current()` 的 CIDR 两项恒为 `Unknown`（D1） | 两项等于两个进程级 CIDR batch support 的 mode（policy_runtime.go:35-38） |
 新增：`config` `ruleset::tests::rb1`–`rb5`（batch 路径、EEXIST/ENOENT 回落、batch 错误回滚、计数越界、删除失败双向回滚），`tc` `populate_sys::tests::s8_cidr_batch_keys_and_errors`、特权 `s8_kernel_cidr_batch_supports_answer`。
+
+## core-ebpf：退役 sing-ebpf c897f17 `TCBackend.UpdatePolicy` 与 `PolicyError`（wip/feat/r28-c3，第二十八轮 c3，交审查）
+
+决定：删（docs/port-baseline-diff.md B1「tc `UpdatePolicy` 不再接线，是否删除由审查定」的收口）。参考：钉住 sing-ebpf 57b271b 无
+`internal/core/policy_update.go`、无 `UpdatePolicy`、无 `ErrPolicyCapacity` / `ErrUnsupportedPolicy` / `ErrImmutablePolicy`（`git grep` 确认）；
+reF1nd/sing-box e04d310 运行期只调 `UpdateLocalDestinationDecisions` / `UpdateSharedDestinationDecisions`（inbound_policy.go:53、:62）。
+理由：删前全仓无生产调用者——`tc::policy_update::update_tc_policy` 及其 `TcPolicyMaps` / `TcPolicyRecord` / `TcPolicyScope` 只被本文件与
+`policy_update_goref.rs` 调用；`tc::error::policy_error`（→ `config::ruleset_retry::PolicyError`）只被 `policy_update.rs` 测试调用（生产的
+`policy_error` 是 `tc::policy::policy_error`，返回 `TcError`，保留）；`config::tc_flags::tc_dynamic_policy_flags` 与
+`abi::policy_vector::TC_DYNAMIC_POLICY_FLAGS` 只被 `update_tc_policy` 与各自测试用。`TcCidrMap` / `TcPortMap` / `TcMacMap` 有生产调用者，
+移到 `tc::populate`（纯移动）。`MAX_SHARED_SOURCE_{CIDR,MAC}_POLICY_ENTRIES` 的 tc 副本删除（生产用 `loader::plan` 的同名常量）。
+`config::ruleset_retry::PolicyOutcome` 保留（bypass_rule_set 在用）。
+
+| 退役用例 | 原锁定的行为 | 去向 |
+|---|---|---|
+| `tc` `policy_update::tests::applies_maps_in_upstream_order_then_flags` | c897f17 UpdatePolicy：各可变策略图按上游序更新后写 control flags | 无（钉住版无运行期整体策略更新；目的 CIDR 更新由 `tc::policy` W1–W8 与 goref_tc_policy_v2d 差分覆盖） |
+| `tc` `policy_update::tests::failed_step_rolls_back_earlier_maps_newest_first` | 事务内 LIFO 回滚 | 无（同上；单图回滚由 `config::ruleset` 的 `replace_cidr_policy_map` 用例与 RB1–RB5 覆盖） |
+| `tc` `policy_update::tests::failed_control_write_reverts_the_maps` | control 写失败回退各图 | 无（目的 CIDR 路径对应行为：`tc::policy` W 系列） |
+| `tc` `policy_update::tests::failed_revert_requires_a_rebuild` | 回退失败 → invalidate / rebuild required | 无（目的 CIDR 路径对应行为：`tc::policy` W8） |
+| `tc` `policy_update::tests::immutable_and_capacity_and_lpm` | ErrImmutablePolicy / ErrPolicyCapacity / LPM 门 | 无（钉住版无前两类；LPM 门在 `tc::policy` / `populate` P5） |
+| `tc` `policy_update::tests::policy_error_classification` | `TcError` → `PolicyErrorKind` 分类与 unrecoverable | 无（类型退役） |
+| `tc` `policy_update::goref::update_policy_matches_sing_ebpf`（proptest 差分，对 c897f17 `UpdatePolicy`） | 与 c897f17 Go 驱动一致 | 无（被测函数退役；钉住版无对应物） |
+| `config` `ruleset_retry::tests::policy_error_displays_its_message_and_starts_recoverable` | `PolicyError` 的 Display 与初始 recoverable | 无（类型退役）；`policy_outcomes_are_the_three_retry_results` 保留 |
+| `config` `tc_flags_tests::dynamic_update_keeps_static_bits` | c897f17 `tcDynamicPolicyFlags` 只改动态位 | 无（函数退役） |
+| `abi` `policy_vector::tests::dynamic_flags_match_upstream_mask` | `TC_DYNAMIC_POLICY_FLAGS` 掩码 | 无（常量退役） |

@@ -9,8 +9,8 @@ use core_ebpf_config::ruleset::{PrefixMapError, PrefixSetMap};
 use core_ebpf_config::Prefix;
 
 use super::*;
-use crate::policy_update::{TcCidrMap, TcMacMap, TcPortMap};
 use crate::populate::PolicyPopulateMaps;
+use crate::populate::{TcCidrMap, TcMacMap, TcPortMap};
 use crate::shared_backend::SharedControlWriter;
 use crate::shared_dataplane_prod::SharedMapCapacity;
 use crate::shared_network::FlowHandle;

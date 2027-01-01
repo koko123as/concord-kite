@@ -34,8 +34,8 @@ use core_ebpf_config::ruleset::{PrefixMapError, PrefixSetMap};
 use core_ebpf_maps::{delete_map_batch, update_map_batch, CommandSupport, Errno, MapFd, SupportMode};
 
 use crate::assignment_store::errno_text;
-use crate::policy_update::{TcCidrMap, TcMacMap, TcPortMap};
 use crate::populate::PolicyPopulateMaps;
+use crate::populate::{TcCidrMap, TcMacMap, TcPortMap};
 use crate::TcError;
 
 const BPF_ANY: u64 = 0;

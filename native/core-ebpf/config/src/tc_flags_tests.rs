@@ -112,29 +112,3 @@ fn control_flags_add_marks_and_initial_bypass() {
     let empty = CompiledPolicy::default();
     assert_eq!(tc_control_flags(&cfg, &empty, 0), flag::TCP | flag::IPV4);
 }
-
-/// policy_update.go: a policy update rewrites only the dynamic bits; enable / UID / default
-/// bypass / bypass-mark / private-lookup bits stay as loaded.
-#[test]
-fn dynamic_update_keeps_static_bits() {
-    let cfg = TcPathConfig { enable_tcp: true, enable_udp: true, enable_ipv4: true, ..Default::default() };
-    let loaded = tc_control_flags(&cfg, &full_policy(), 1) | flag::PRIVATE_LOOKUP;
-    let cleared = tc_dynamic_policy_flags(loaded, &CompiledPolicy::default());
-    assert_eq!(cleared, loaded & !TC_DYNAMIC_POLICY_FLAGS);
-    for bit in [
-        flag::TCP,
-        flag::UDP,
-        flag::IPV4,
-        flag::UID_POLICY,
-        flag::UID_DEFAULT_BYPASS,
-        flag::SHARED_DEFAULT_BYPASS,
-        flag::BYPASS_MARK,
-        flag::PRIVATE_LOOKUP,
-    ] {
-        assert_ne!(cleared & bit, 0, "static bit {bit:#x} lost: {cleared:#x}");
-    }
-    // re-applying the full policy restores the load-time value exactly.
-    assert_eq!(tc_dynamic_policy_flags(cleared, &full_policy()), loaded);
-    // unchanged policy: unchanged flags (no control map write).
-    assert_eq!(tc_dynamic_policy_flags(loaded, &full_policy()), loaded);
-}

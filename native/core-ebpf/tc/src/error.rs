@@ -380,19 +380,3 @@ mod operation_tests {
         );
     }
 }
-
-/// A TC error as a policy error: the sing-ebpf class (capacity, unsupported = the LPM gate,
-/// immutable) is kept for the message's reader; a rebuild-required or closed backend is
-/// unrecoverable. The pinned core retries every other class (e04d310 inbound_policy.go:155).
-pub fn policy_error(e: &TcError) -> core_ebpf_config::ruleset_retry::PolicyError {
-    use core_ebpf_config::ruleset_retry::{PolicyError, PolicyErrorKind};
-    let kind = match e.kind {
-        TcErrorKind::Capacity => PolicyErrorKind::Capacity,
-        TcErrorKind::Immutable => PolicyErrorKind::Immutable,
-        TcErrorKind::LpmRefused => PolicyErrorKind::Unsupported,
-        _ => PolicyErrorKind::Other,
-    };
-    let mut p = PolicyError::new(kind, e.message.clone());
-    p.unrecoverable = matches!(e.kind, TcErrorKind::RebuildRequired | TcErrorKind::Closed);
-    p
-}

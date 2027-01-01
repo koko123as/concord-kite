@@ -65,8 +65,8 @@ use core_ebpf_maps::{update_map_batch, MapFd, Plain};
 
 use crate::aya_load::{dup, load_error, load_program_set, ProgramSet};
 use crate::error::{ebpf_operation_reason, join, KernelError};
-use crate::policy_update::{TcCidrMap, TcMacMap, TcPortMap};
 use crate::populate::{populate_compiled_policy_maps, PolicyPopulateMaps};
+use crate::populate::{TcCidrMap, TcMacMap, TcPortMap};
 use crate::populate_sys::{
     batch_update_error, mac_key, FdPolicyMaps, FdPrefixSet, CIDR_TARGETS, MAC_TARGETS, PORT_TARGETS,
     SOURCE_MAC_UPDATE_BATCH_SUPPORT,

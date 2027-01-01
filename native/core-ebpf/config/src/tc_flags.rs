@@ -4,13 +4,13 @@
 //! - `internal/core/tc.go::tcFlags` (the `policyVector` of a TC load),
 //! - `internal/core/tc.go::prepareTC` lines 388–423 (the `tcControl.Flags` the backend is
 //!   created with: bypass marks, source include / exclude, initial destination bypass),
-//! - `internal/core/policy_update.go::(*TCBackend).updatePolicyLocked` lines 657–672 (only the
-//!   `tcDynamicPolicyFlags` part follows a runtime policy update; the caller writes the control
-//!   map when the value changed and restores the previous flags if that write fails).
+//!
+//! (r28-c3: `tc_dynamic_policy_flags`, c897f17 `policy_update.go::updatePolicyLocked` 657–672, is
+//! retired with `tc::policy_update`; the pinned 57b271b has no runtime `UpdatePolicy`.)
 //!
 //! The bit layout and the vector encoding are `core-ebpf-abi` (`tc::flag`, `policy_vector`).
 
-use core_ebpf_abi::policy_vector::{PolicyVector, TC_DYNAMIC_POLICY_FLAGS};
+use core_ebpf_abi::policy_vector::PolicyVector;
 use core_ebpf_abi::tc::flag;
 
 use crate::policy::CompiledPolicy;
@@ -81,31 +81,6 @@ pub fn tc_control_flags(config: &TcPathConfig, policy: &CompiledPolicy, bypass_m
         flags |= flag::SHARED_BYPASS_IPV6;
     }
     flags
-}
-
-/// policy_update.go lines 657–672: the flags after a runtime policy update to `next` — the
-/// `TC_DYNAMIC_POLICY_FLAGS` part recomputed, every other bit of `previous` kept. The caller
-/// updates the control map only when the result differs from `previous` and, when that write
-/// fails, keeps `previous` and rolls the map updates back.
-pub fn tc_dynamic_policy_flags(previous: u32, next: &CompiledPolicy) -> u32 {
-    let dynamic = PolicyVector {
-        local_bypass_port: !next.local_bypass_port_entries.is_empty(),
-        shared_bypass_port: !next.shared_bypass_port_entries.is_empty(),
-        bypass_ipv4: !next.local_initial_bypass.ipv4.is_empty(),
-        bypass_ipv6: !next.local_initial_bypass.ipv6.is_empty(),
-        shared_bypass_ipv4: !next.shared_initial_bypass.ipv4.is_empty(),
-        shared_bypass_ipv6: !next.shared_initial_bypass.ipv6.is_empty(),
-        force_intercept_ipv4: next.local_force.ipv4.len() + next.shared_force.ipv4.len() > 0,
-        force_intercept_ipv6: next.local_force.ipv6.len() + next.shared_force.ipv6.len() > 0,
-        include_source: next.include_source.ipv4.len() + next.include_source.ipv6.len() > 0,
-        exclude_source: next.exclude_source.ipv4.len() + next.exclude_source.ipv6.len() > 0,
-        include_source_mac: !next.include_source_mac.is_empty(),
-        exclude_source_mac: !next.exclude_source_mac.is_empty(),
-        ..Default::default()
-    }
-    .tc_flags()
-        & TC_DYNAMIC_POLICY_FLAGS;
-    (previous & !TC_DYNAMIC_POLICY_FLAGS) | dynamic
 }
 
 #[cfg(test)]
