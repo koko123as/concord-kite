@@ -3916,3 +3916,4 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### 结论
 - **批 47 审查：过**（确认逐段读 diff 并对照上游 8fcc403）。M1/M2/M3/T1 落实；`privileged_shared_network_object` 已 `#[cfg(test)]`；D1/D2 可接受；无正确性/死锁问题。合入后预跑 jobs=all 全绿方可推 integrate/ebpf。
+- CI 与推送（确认）：合并 d578a05 → 9fdf3b4（merge 9906e72，无冲突）→ 158c9f2（merge d4e233f，无冲突），10 文件 +163/−34；本地 fmt（concordd、core-ebpf、ext rustfmt --check）通过、零 Go、无本机路径。编码2 分支在合并期间已前进到 ef971a8（CS1-CS3，不在本节范围，未合，留下一批）。预跑 run 53059665552（wip/ci/m-r25-5 @158c9f2，jobs=all）七作业全绿，VERDICT: GREEN；privileged-tc 日志 bl_prepare/jb4/sp8/se_shared_udp 四条 ok、51 passed（合并树上真跑）。**已推入** integrate/ebpf d578a05 → 158c9f2（只推一次）。下一节 §197。
