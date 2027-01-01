@@ -4660,3 +4660,21 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 范围：release.yml:184/:484 过时注释留给 c1 ⑤b，避免同文件两线（确认与队列一致）。
 ### 结论
 - **774ced6 / 12dd77c：过**（确认），预跑 run 53162692739 GREEN 后入批 73；RED 则在本分支加提交修。
+
+## §238 审查：c2 ⑤a 第二批（origin/wip/feat/r30-c2-accessors2 @d25bd82，基于 12dd77c）（非作者审）
+- 删 `UnstartedTcRuntime::backend_ref`（tc/tc_start.rs:290，3 行）；全仓 grep 唯一命中即定义本身（`backend_destination_tests.rs:219` 的 `w3_closed_or_rebuild_required_backend_refuses` 是函数名子串，非调用）（确认）。上游无对应 API，本仓自加（确认）。
+### 结论
+- **d25bd82：过**（确认），预跑 run 53163469504 GREEN 后以 accessors2 头（含 12dd77c）入批 73。
+
+## §239 审查：c3 ③ §8b 结果表（origin/wip/feat/r30-c3-8b @cb8b3f3 = ab0d808 + 8e2f00d + cb8b3f3，基于 cb74707）（非作者审）
+- ab0d808 / 8e2f00d（确认）：drive.py 新增 `takeover_diag`（路由、进程上下文、绕过集、TC 计数，curl uid 2000/uid 0/IPv6、toybox nc、Chrome 域名与 IPv4 字面量），只写 takeover-diag.{txt,json}，不改任何结果项；与 integrate 3c50ffb（含 icmp-follow 的 drive.py 改动）merge-tree 无冲突。
+- cb8b3f3（确认）：device-check §8b-1 结果表与 run 53160540862 一致：API34 PASS 28 / FAIL 0 / SKIP 4 / KNOWN 1，「接管 uid 2000」PASS（修复前 run 53159418900 FAIL），takeover-diag 的 IPv4 三项 true；API30 的 12 FAIL 全由 5.4 缺 TC bpf_sk_assign（continue-on-error）。uid=0、toybox nc false 均标推断 / 诊断项，措辞恰当。
+- 非阻断建议（推断）：① `takeover_diag(host, hip)` 裸调用，若其中抛异常（例如 adb 超时）会中断整个驱动、丢后续项；建议 try/except 记进 takeover-diag.txt。② 写入的 /data/local/tmp/chrome-command-line 未删（模拟器一次性，无害）。
+### 结论
+- **ab0d808 / 8e2f00d / cb8b3f3：过**（确认）→ 入批 73；建议①下一提交修。
+
+## §240 判断：c2 线索 `NetworkSelfBypass::close_unclaimed` 零调用（ext/socket_hook.rs:68）
+- 上游（确认）：sing-box e04d310 box.go:261-272 在 PrepareEBPFSelfBypass 后 defer「未转交即 CloseUnclaimedEBPFSelfBypass」（New 失败回滚），box.go:603-609 把 CloseUnclaimed + retryRetained 注册为 scope 第一项（Close 时最后跑）。
+- 本仓（确认）：factory.rs:65-79 `prepare_self_bypass` 在 listener build 时 `network().set`，回收只在 listener.rs:108-130 `close_resources`（经 `close()`）；EbpfListener 无 Drop；`close_unclaimed` 全仓零调用。
+- 判断（推断）：若 kite-ebpf 已 build 但未 start / 未 close（同一配置后续 listener 构建失败、核心拒配置回滚），槽内 tracker 不回收，下次 build 的 `set` 报「eBPF self-bypass tracker is already configured」——与 Q-G 回滚路径直接相关。是否真发生取决于 concord 核心对已 build 未启动 listener 是否调 close（需读 core-patches 0003 与核心构建路径确认）。
+- **决定：开项 ⑦**（「决定 + 参考 + 理由」按定案）：按 box.go:261-272 / 603-609 在核心构建 inbound 的失败回滚处与关闭末尾接 `close_unclaimed`，加测试「第二个 listener 构建失败后重新构建 kite-ebpf 成功、tracker 已关闭」。先写复现测试，证实缺口再接线；若核心已有等价回收则记录依据关项。
