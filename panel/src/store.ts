@@ -88,12 +88,6 @@ export function setTheme(t: ThemeMode) {
   setState({ theme: t });
 }
 
-/** true while the action with this label runs */
-export function isPending(label: string | string[]): boolean {
-  const l = Array.isArray(label) ? label : [label];
-  return state.pending.some((p) => l.includes(p));
-}
-
 /** The labels of the running actions (re-renders when they change). */
 export function usePending(): string[] {
   return useStore((s) => s.pending);

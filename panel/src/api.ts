@@ -324,11 +324,6 @@ export interface UpdateCheck {
   detail?: string;
 }
 
-/** A human line for an apply result ("SAVED ..." / "OK ..." / "ERROR ..."). */
-export function applyText(a?: ApplyInfo): string {
-  if (!a) return '';
-  return a.message || a.state;
-}
 export function applyFailed(a?: ApplyInfo): boolean {
   return !!a && /^(ERROR|FAIL)/.test(a.state);
 }
