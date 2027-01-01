@@ -4521,3 +4521,28 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 
 ### 结论
 - **1c700c5 / c3188bb / a8a07d4 / c4cc239：过，无须修**（确认）→ 入批 69（与 c1d 一起，视 c1d CI）。merge-tree 对批 68 头 9bece8b 无冲突（确认）。
+
+## 批 69（大批）合入（第二十九轮机动线，确认）
+- 用户 22:35 新指令：不再分批预跑，攒齐直接推 integrate，用 integrate 自己的 run 作唯一 CI；审查与 CI 并行，问题下一提交修。
+- 批 67 integrate run 53150891115 GREEN（96603cc）。批 68 预跑 53150364643 也已 GREEN（9bece8b，顺带）。
+- 96603cc → 509f9e7：9bece8b（s2b fbc3fff + c3f 330e6cc）→ 8f762a7 c3e c4cc239 → d846474 ② wip/feat/r29-c1 d921671 → de95823 c1d 0083c68 → 96d1050 c3b 546e39a → 509f9e7 emu 50a4dc3；逐个合并零冲突；零 Go；无 Cargo 依赖改动（tests/emulator/gidrun 为独立 crate，不在 0005）；改动的 .rs 全部 rustfmt --check 通过。integrate run 53153034261。
+- 未含：④ wip/feat/r29-c2-qg-start（待 CI/送审）、icmp-reply（c1 进行中）、emu 新头 5cf753e（下批）。
+
+## §224 审查：c1 ② StartUdpReplySweeper 接线（origin/wip/feat/r29-c1 @d921671）（非作者审，与 CI 并行）
+范围：相对 ebb30b8 d3cd04a（ext executor.rs / listener.rs / local_udp_nat.rs）+ d921671（checklist）；4 文件 +193/−5。上游（确认打开）：e04d310 protocol/ebpf inbound.go:82、lifecycle_start.go:258-260、lifecycle_close.go:129-135、tc_connection.go:236/305、interface_events.go:58、diagnostics_snapshot.go:376、udp_reply_socket_pool.go:125。
+- 池：`LocalUdpNat::reply_sockets()` 一个 inbound 一个池（RW2）；executor 建 TC UDP 表时传同一 Arc（executor.rs:633），网络变化 reset（tc_udp.rs:497 取 `t.sockets`）与 GET /ebpf 快照读的也是它（确认，与 Go 同一字段语义）。
+- StartUdpReplySweeper 不再 not_wired：调 `start_reply_sweeper`，二次启动仍一个 sweeper（RW1）；阶段门控仍在 runtime-core stage_applies（确认）。
+- 关闭顺序 NAT → stop_sweeper → pool.close（RW3，lifecycle_close.go:131-133），无池/二次关闭无操作（RW4），启动失败清理走同一 close（RW5，listener 测试），再次启动新池（RW6）（确认）。单测 RW1–RW6 逐条注上游行号。
+### 结论
+- **d3cd04a / d921671：过，无须修**（确认）。已入批 69；真机/模拟器仍须验证默认 TCP+UDP + socket_assign 起得来（推断本项即挡发版 ② 的修复）。
+
+## §225 复审：c3b M1 修法 (a)（origin/wip/feat/r28-c3b @546e39a）（非作者审，与 CI 并行）
+- 5d184ac：attach 时 `map_id(metadata_fd)` 记内核 id（0/失败为 None）；扫描对 `metadata` 不再 `BorrowedFd`，改 `map_info_by_raw_fd` 裸读，id 相符才取，否则（他 id / 无记录 / info 失败 / 非 map）按 Go 关闭后 `Info()` 报 `get map info: bad file descriptor` join（PT6）；自有描述符的 SAFETY 注释收窄为 programs/owners/stats/policy（确认）。
+- PT5 特权用例加「SelfBypass 先关 metadata、再建 map 复用 fd 号、然后扫描」，断言报关闭错误、不报复用 map（确认）。id 唯一，相符即同一内核对象（确认）。无记录 id 一律不信任比 Go 保守（Go 会报），影响仅诊断少一项（推断可接受，已写入决定）。
+- 546e39a：ext diagnostics_snapshot.rs 顶部注释改为「K4–K8 全部接线，K2 unwired 仅作防御」（§217 合入注意项，确认已做，m 无需再改）。
+### 结论
+- **5d184ac / 546e39a：§217 M1 已修，过**（确认）。已入批 69。
+
+## §226 记录：模拟器 emu @50a4dc3 入批 69（按用户指令）
+- 50a4dc3 相对 ff83d37 只改 tests/emulator/drive.py（takeover 检查在 runner 侧解析主机、N1–N3 标签、保留 s2b 的 S1-18/S1-19 标签），不影响 release.yml 各作业（确认）。
+- 注意：emulator.yml 只在 `wip/ci/*-emu*` push / dispatch 触发，integrate run 不跑它；其自身最近 run 53150502891（02a5228）仍 RED（两 API 作业 android-emulator-runner 步，确认）。§8b 结果表未写。emu 线须继续修并以 5cf753e 之后的头复跑，合入不代表模拟器已绿。
