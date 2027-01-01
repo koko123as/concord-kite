@@ -4374,3 +4374,20 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 ### 结论
 - **864ad18 / d5339b1 / 86373f1 / f57d1bf / 95c680b / 2efa0c0：过，无须修**（确认）→ 以分支头 2efa0c0 并入批 61（预跑 jobs=all）。
 - 非阻塞备注：剩余 SelfBypass（:134-145）、ProcessTracker（:146-162）owner 仍 unwired，留空闲可领。
+
+## §213 审查：c3 policy_cidr 走 batch（5ac5305）、退役 c897f17 UpdatePolicy / PolicyError（7ceabc8）（第二十八轮机动线，非作者审）
+范围：origin/wip/feat/r28-c3 相对 347232b（已于批 59 合入）两个提交。作者 run：5ac5305 53128383271、7ceabc8 53130961358（core-ebpf,privileged-tc,ext）均 GREEN（ck-cgi14 复查，确认）。
+
+### 1. 5ac5305：推翻 §207 SR5 D1，重新定性（确认）
+- §207 接受的 D1 前提是「CIDR 逐条更新，故 `policy_cidr_*_batch` 无 batch 命令作答、恒 unknown」。对照 57b271b：`replaceCIDRPolicyMap`（policy_runtime.go:192-244）先 `updateCIDRMapEntries`/`deleteCIDRMapEntries`（:246-284），二者经 `updateMapBatch`/`deleteMapBatch`（map.go:270-390）更新进程级 `bypassCIDRUpdateBatchSupport`/`bypassCIDRDeleteBatchSupport`（:36-37），selection.go:129-130 读它们、:174-184 映射 batch / per_key+batch_unavailable。故上游首写之后即非 unknown，§207 D1 的前提（移植逐条写）本身是与上游不一致的实现选择，不是上游行为。**定性：D1 作废，按 5ac5305 改为 batch**（确认）。§207 的审查结论当时依据移植实现成立，此处更正，记于此。
+- 实现对照（确认逐行）：空列表不发命令（:246-249/:268-271）；batch 计数越界报 `invalid eBPF batch update/delete count: N` 且不回滚（:203-205/:224-226）；已处理部分计入 added/removed；EEXIST/ENOENT 从 processed 处起逐条并跳过已存在/缺失键；其余错误回滚（update 失败只回滚 added，delete 失败双向回滚，:286-301 顺序先复原 removed 再删 added）；错误文本 `batch update:`/`batch delete:`，unsupported 后为裸 errno（map.go:309-339、cilium map.go:1434/:1482）。unsupported 判定沿用既有 `update_map_batch`/`delete_map_batch`（map.go:392-396）。
+- 作用面：生产中 `PrefixSetMap` 只有 `FdPrefixSet`（TC / cgroup / shared 的 CIDR 目标共用，与 Go 三后端共用同一进程级 support 一致）；host 地址图走 `host_policy::replace_host_address_map`（对应 :366 起逐条 Update），不触 CIDR support（确认 grep）。
+- `cidr_keys` 按首项族过滤异族前缀：上游 `As4()` 遇 v6 会 panic、调用侧从不混族（推断不可达）。
+- 单测 RB1–RB5、S8、特权 s8（6.12：update=Unsupported 因 BPF_NOEXIST elem_flags 被 generic batch 拒 EINVAL，与 Go 同——推断）；sr5 末段改断言已登记 MIGRATION.md（行为替换，非删测试求绿）（确认）。
+
+### 2. 7ceabc8：同意删除（确认）
+- 57b271b `git grep` 无 `UpdatePolicy` / `PolicyError` / policy_update.go（确认）；e04d310 运行期只调 `UpdateLocal/SharedDestinationDecisions`。c3 分支头全仓 grep：被删符号除注释外无引用；`tc::policy::policy_error`（生产，返回 TcError）保留（确认）。
+- 10 条退役用例逐条登记 MIGRATION.md，去向写明（目的 CIDR 路径由 `tc::policy` W 系列、RB1–RB5、goref_tc_policy_v2d 覆盖）；port-baseline-diff.md B1 收口（确认）。属被测代码退役，符合「退役才删」。
+
+### 结论
+- **5ac5305：过，无须修；7ceabc8：过，不 revert**（确认）→ 以分支头 7ceabc8 并入批 62（预跑 jobs=all，含 concordd / core 作业，c3 快通道未跑）。
