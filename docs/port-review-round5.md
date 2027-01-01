@@ -4879,3 +4879,17 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - CI：f0900ae 的 run 53195592380 审查时 in_progress。
 ### 结论
 - **73b8c40：可合**（确认）。**f0900ae：可合**（确认）。放行 batch76b@f0900ae 的条件：run 53195592380 含 build GREEN（build 需跑完 service.rs 之后的 settings.rs / static_checks）。
+
+## §260 审查：C6 金样补提交 + C3 service size 行与合并取值（origin/fix/c6-store-fake-ip 1358c35..5c7cb32、origin/fix/c3-fake6-range e24a240..53a2c14，基于 4f7dcae）（非作者审）
+- c6 0298fc0 entries 金样（确认，本地 sha256sum 前 12 位）：0298fc0 树上 `files/profile.yaml` 与 `files/scripts/profile.default.yaml` 均 = `2cde0e05bda3`，金样 12 行（`./profile.yaml 600` ×6、`./scripts/profile.default.yaml 755` ×6）全部由 `df98b2ce4f39` 换成它，无遗留旧哈希；entries 场景里 profile 都是模板直拷，无派生哈希。MIGRATION.md 登记了这 12 行与 28 份 gen 金样、新增单测，未删测试。
+- c6 5c7cb32 service size（确认）：3279→3280，`"store-fake-ip": true` → `false` 多 1 字节；MIGRATION.md 登记。run 53193555360（含 build）**GREEN**。
+- c3 53a2c14 service size（确认）：3279→3314，+35 字节 = dns 段 `]` → `],`（+1）加一行 `    "fake-ip-range6": "fc00::/18"` + 换行（34），与 tests/gen/golden/full-basic.yaml 4f7dcae→53a2c14 的差异逐字节一致。run 53193468880（含 build）**GREEN**。缺 MIGRATION.md 一行（非阻断，建议合并时补「service revisions size 3279→3314（C3 fake-ip-range6 +35B）」）。
+- 同行冲突的取值（确认，git merge-tree：c3×c6 冲突在 tests/service/golden.txt 该行与 docs/open-questions.md 末尾两节）：三处改动互相独立、各自字节数可加（c6 改 profile 段一个值、c3 在 dns 段加一键、6fe7be0 删 local.bypass-mark），
+  - 只合 c3 + c6（基于 4f7dcae）：**3315** = 3279 + 35 + 1；
+  - 合进 batch76b@f0900ae（已含 6fe7be0 的 −119）之上：**3196** = 3160 + 35 + 1；
+  - 再叠 fix/cgroup-mark-fallback 的 e35be13..d4c62fd 不变（这几个提交不改生成配置；B4 只加 gen 的 WARN 行与 status 字段）。
+  理由：size 是 `run/revisions/<ts>.yaml`（生成配置副本，api.rs:873 `fs::metadata().len()`）的字节数，各分支对生成配置的改动不重叠。以合并后含 build 的 run 实得值为准，若不等于上面的数说明还有未计入的生成配置改动，需查而不是照抄。
+- docs/open-questions.md 冲突：两边都在末尾追加（c3 的「C3」「C5」两节、c6 的「C6」节），全部保留、按 C3、C5、C6 顺序即可（确认）。
+- 提醒（§255 已记）：合并后若新增 IPv6 + fake-ip 金样要补 `fake-ip-range6`。
+### 结论
+- **0298fc0：可合**；**5c7cb32：可合**；**53a2c14：可合**（确认；各自含 build 的 run 已 GREEN）。合并时 size 行按上面取值，MIGRATION.md 补 c3 / f0900ae 两行（非阻断）。
