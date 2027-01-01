@@ -39,7 +39,7 @@
 | DNS_PORT | port | ro | 1153 | concord `dns.listen` |
 | CONTROLLER_PORT | port | ro | 9090 | 不变 |
 | PROBE_PORT | port | ro | 7894 | 不变 |
-| ROUTING_MARK | hex | ro | 0x2000000 | concord `routing-mark`；同时投影 `local.bypass-mark: [{mark: ROUTING_MARK, mask: ROUTING_MARK}]` |
+| ROUTING_MARK | hex | ro | 0x2000000 | concord `routing-mark`；不投影到 `local.bypass-mark`（fix/cgroup-mark-fallback，同 NetProxy；核心套接字由 self-bypass 放行） |
 | CORE_GID | int:1:65535 | ro | 3005 | gidrun 运行核心、profile worker；不再用于 iptables 标记 |
 | DNS_UPSTREAMS | ipv4list | edit,regen | "223.5.5.5 119.29.29.29 1.12.12.12" | 内置 DNS 上游；并进 `kite-bypass` 规则集 |
 | IPV6_FAKE | bool | edit,regen | 0 | `local.fake6`（开启要求 `EBPF_LOCAL_IPV6=1`，否则 gen 报错并不写） |
@@ -70,7 +70,7 @@ shared 接口 `wlan2`）。`WIFI_*` 照 `src/defaults/netproxy.json` 的 `wifi` 
 两个空名单、`proxy_on_non_wifi: true`）。
 
 `DNS_UPSTREAMS` 与 `@list RESERVED4` / `RESERVED6` 不改名，改为生成 `kite-bypass` 规则集
-（`run/providers/kite-bypass.txt`），两路 `bypass-rule-set` 总是以它开头。`ROUTING_MARK` 同时作 bypass_mark。
+（`run/providers/kite-bypass.txt`），两路 `bypass-rule-set` 总是以它开头。`ROUTING_MARK` 不作 bypass_mark（fix/cgroup-mark-fallback）。
 
 ### 2.3 新增的键（sing-box 各字段对应）
 
@@ -85,7 +85,7 @@ shared 接口 `wlan2`）。`WIFI_*` 照 `src/defaults/netproxy.json` 的 `wifi` 
 | EBPF_LOCAL_ENABLED | bool | edit,regen | 1 | `local.enabled`（0 时 local 只写 `enabled: false`） |
 | EBPF_LOCAL_CGROUP_PATH | str（绝对路径，空 = 自动） | - | "" | `local.cgroup-path`（仅 data plane = cgroup） |
 | EBPF_LOCAL_NETNS_FILTER | bool | - | 0 | `local.netns-filter` |
-| EBPF_LOCAL_BYPASS_MARK | marks（`mark/mask`，空格分隔，十六进制） | - | "" | 追加在 ROUTING_MARK 那一项之后 |
+| EBPF_LOCAL_BYPASS_MARK | marks（`mark/mask`，空格分隔，十六进制） | - | "" | `local.bypass-mark` 的全部内容（为空不写该键） |
 | EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS | bool | edit,regen | 1 | `local.bypass-private-address` |
 | EBPF_LOCAL_BYPASS_EXCLUDE | cidrs | edit,regen | "" | `local.bypass-exclude` |
 | EBPF_LOCAL_BYPASS_PORT | ports（1–65535，空格分隔） | edit,regen | "" | `local.bypass-port` |

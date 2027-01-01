@@ -846,7 +846,7 @@ fn has_key(text: &str, key: &str) -> bool {
 ///   EBPF_DIRECT_CN 1 / 2          -> EBPF_LOCAL_BYPASS_CN=1 and EBPF_SHARED_BYPASS_CN=1 (else 0)
 ///   EBPF_TC_PRIO                  -> EBPF_TC_PRIORITY (the value as it is)
 ///   WIFI_DIRECT_SSIDS             -> WIFI_BLACKLIST (as it is); WIFI_POLICY_ENABLED 1 when not empty
-/// Kept as they are: ROUTING_MARK (also the inbound's bypass_mark), DNS_UPSTREAMS and the
+/// Kept as they are: ROUTING_MARK (the profile's routing-mark), DNS_UPSTREAMS and the
 /// definition's RESERVED4 / RESERVED6 (the kite-bypass rule set), IPV6_FAKE / FAKE6_PREFER / FAKE6.
 /// Returns the new keys' values for the missing-key pass.
 fn step_6(text: &mut String, log: &mut Vec<String>) -> Vec<(String, String)> {
@@ -1221,7 +1221,7 @@ mod tests {
             ("shared.exclude_mac_address", "EBPF_SHARED_EXCLUDE_MAC_ADDRESS", ""),
             ("shared.bypass_port", "EBPF_SHARED_BYPASS_PORT", ""),
             ("shared.bypass_port_range", "EBPF_SHARED_BYPASS_PORT_RANGE", ""),
-            ("local.bypass_mark (always)", "ROUTING_MARK", "0x2000000"),
+            ("routing-mark (no bypass_mark)", "ROUTING_MARK", "0x2000000"),
             ("udp_timeout lower bound", "EBPF_UDP_TIMEOUT", "300"),
         ];
         for (field, key, default) in want {
@@ -1615,7 +1615,7 @@ mod tests {
         for l in body.lines() {
             assert!(t.lines().any(|x| x == l), "{l} kept: {t}");
         }
-        // ROUTING_MARK is not copied into EBPF_LOCAL_BYPASS_MARK (the generator always adds it)
+        // ROUTING_MARK is not copied into EBPF_LOCAL_BYPASS_MARK (no bypass_mark, as NetProxy)
         assert_eq!(vals(&t, "EBPF_LOCAL_BYPASS_MARK"), ["\"\""]);
         assert!(!log.iter().any(|l| l.contains("ROUTING_MARK") || l.contains("DNS_UPSTREAMS") || l.contains("FAKE6")));
         // DNS_HIJACK is renamed now (schema_6_dns_hijack_becomes_dns_mode); unset: the old 0

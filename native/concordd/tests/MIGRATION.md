@@ -791,3 +791,14 @@ CI：release.yml core 作业删「eBPF object (aarch64)」「Inspect the eBPF ob
 | 用例 | 原期望 | 新期望 |
 |---|---|---|
 | `gen::tests::gen_listener_projects_every_field`（data-plane cgroup） | `bypass-mark` = ROUTING_MARK + EBPF_LOCAL_BYPASS_MARK | 只有 EBPF_LOCAL_BYPASS_MARK；新增 `gen_cgroup_plane_has_no_routing_mark`（cgroup 无用户标记时不写键；socket_assign 不变） |
+
+## concordd：socket_assign 也不再自动写 ROUTING_MARK（fix/cgroup-mark-fallback 第二步）
+
+决定与依据见 docs/ebpf-config.md §12.1（NetProxy 默认 socket_assign 不注入 bypass_mark；核心套接字由 cookie 自旁路放行，TC tc.bpf.c:960-963）。只改期望，不删用例：
+
+| 用例 / 数据 | 原期望 | 新期望 |
+|---|---|---|
+| `gen::tests::gen_cgroup_plane_has_no_routing_mark` 末两行（socket_assign 仍写 ROUTING_MARK） | `bypass-mark` = ROUTING_MARK | 移到新用例 `gen_socket_assign_plane_has_no_routing_mark`：socket_assign 不写该键，用户标记照写 |
+| `gen::tests::gen_settings_to_listener_defaults` | 默认设置生成 `bypass-mark` = ROUTING_MARK | 不写 `bypass-mark` |
+| `tests/gen/golden/*.yaml`（28 个，均为 socket_assign） | `local` 段有 `bypass-mark: [ROUTING_MARK]` | 只删该键（其余不变） |
+| `tests/settings/*.out`（12 个）与 `files/scripts/settings.def`、`files/settings.ini` 的两行注释 | 「bypass_mark always includes it」「ROUTING_MARK is always one」 | 「does not add it to local.bypass_mark」「ROUTING_MARK is not added」（注释随定义文件生成） |

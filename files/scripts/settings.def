@@ -90,7 +90,7 @@ CONTROLLER_PORT | port | ro | 9090
 # the panel's exit-address lookup goes through the core on this port (HTTP, 127.0.0.1 only)
 PROBE_PORT | port | ro | 7894
 # routing-mark in profile.yaml is 33685504 = 0x2020000 (0x20000 = Android 'protected from VPN');
-# the eBPF inbound's local.bypass_mark always includes it (EBPF_LOCAL_BYPASS_MARK adds more)
+# the eBPF inbound does not add it to local.bypass_mark (core sockets are exempt by registration)
 ROUTING_MARK | hex | ro | 0x2000000
 CORE_GID | int:1:65535 | ro | 3005
 # DNS server IPs exempt from redirection (part of the kite-bypass rule set); empty = none beyond the
@@ -183,7 +183,7 @@ EBPF_LOCAL_DNS_MODE | enum:hijack/respect_policy/off | edit,regen | "respect_pol
 EBPF_LOCAL_CGROUP_PATH | str | - | ""
 # [local.netns_filter] 1 = only the core's own network namespace
 EBPF_LOCAL_NETNS_FILTER | bool | - | 0
-# [local.bypass_mark] more MARK/MASK pairs that go direct (ROUTING_MARK is always one)
+# [local.bypass_mark] MARK/MASK pairs that go direct (ROUTING_MARK is not added)
 EBPF_LOCAL_BYPASS_MARK | marks | - | ""
 # [local.ipv6] 1 = apps' IPv6 also goes through the core (was IPV6_TPROXY)
 EBPF_LOCAL_IPV6 | bool | edit,regen | 1

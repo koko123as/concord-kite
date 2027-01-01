@@ -418,7 +418,7 @@ listeners:
       ipv6: true                      # EBPF_LOCAL_IPV6
       bypass-private-address: true    # EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS（= sing-box 默认，可省略）
       bypass-mark:
-        - {mark: 0x2000000, mask: 0x2000000}   # ROUTING_MARK，另加 EBPF_LOCAL_BYPASS_MARK（data-plane cgroup 时不加 ROUTING_MARK，见下）
+        - {mark: 0x100, mask: 0x100}           # 只有 EBPF_LOCAL_BYPASS_MARK（为空不写该键）；ROUTING_MARK 不加，见下
       bypass-rule-set: [kite-bypass, kite-cn]  # kite-cn：EBPF_LOCAL_BYPASS_CN=1；再加 EBPF_LOCAL_BYPASS_RULE_SET
       # include-uid / exclude-uid / exclude-uid-range：分应用与 ROOT_POLICY 的结果（§12.2）
       # fake6: fd00:c0c0::1           # IPV6_FAKE=1
@@ -443,12 +443,15 @@ shared 启用时（保存的偏好即 android.json 的 shared 段）：
       # allow-default-upstream-interface 默认 false（EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE=0），不写
 ```
 
-- `bypass-mark` 与数据平面（fix/cgroup-mark-fallback 定案）：`socket_assign` 写 ROUTING_MARK 再加 `EBPF_LOCAL_BYPASS_MARK`；
-  `cgroup` 只写 `EBPF_LOCAL_BYPASS_MARK`（为空则不写该键）。参考 NetProxy dfa0788 从不注入 bypass_mark
-  （inbound/ebpf.go、runtime.go；android.json 无此字段），空策略时 sing-ebpf 不跑 SO_MARK 探测（cgroup_mark.go:38-47）。
-  理由：非空 cgroup 标记策略必须过探测（cgroup_mark_probe.go:22-110，只做 multi 挂载），Android 15+ netd 把根 cgroup 的
-  socket-address 钩子占成单程序模式，整棵树的 multi 挂载一律 EPERM（cgroup_netd.go:24-31），监听器永远起不来；核心自己的
-  套接字由 self-bypass（0003 对每个核心套接字做 cookie 登记）放行，与 NetProxy 相同。socket_assign 由 TC 读 skb mark，无探测，保持原样。
+- `bypass-mark` 与数据平面（fix/cgroup-mark-fallback 定案，两种数据平面相同）：只写 `EBPF_LOCAL_BYPASS_MARK`（为空则不写该键），
+  ROUTING_MARK 不再自动加入（它仍是 profile 的 `routing-mark`）。参考 NetProxy dfa0788 从不注入 bypass_mark
+  （inbound/ebpf.go、runtime.go；defaults/inbound/android.json 默认 data_plane socket_assign 且无此字段）。
+  理由：核心自己的套接字在两种数据平面下都由 self-bypass 放行——0003 对每个核心套接字做 cookie 登记（ext socket_hook），
+  该登记表就是 TC 后端的 `tc_self_sockets`（tc prepare_prod.rs:132-149 = sing-ebpf 57b271b access.go:59-78
+  `PrepareTCWithSelfBypass`），本机出口程序在 bypass-mark 之后立即查它（ebpf-progs tc.rs:1474-1481 = tc.bpf.c:960-963），
+  所以 TC 路径不依赖该 mark 放行核心流量。cgroup 另有一层：非空标记策略必须过 SO_MARK 探测（cgroup_mark_probe.go:22-110，
+  只做 multi 挂载），Android 15+ netd 把根 cgroup 的 socket-address 钩子占成单程序模式，整棵树的 multi 挂载一律 EPERM
+  （cgroup_netd.go:24-31），监听器永远起不来。
 - 升级迁移不套新装默认，按用户原值映射（`DNS_HIJACK=1` → `hijack`、`0` → `off`，两路相同；
   `IPV6_TPROXY` 原值；`PROXY_HOTSPOT` 原值；`EBPF_DIRECT_CN=1/2` → 两路 `*_BYPASS_CN=1`），见 settings 文档 §2.2。
 - `HOTSPOT_IFACES` 迁移到 `EBPF_SHARED_INTERFACE` 时通配展开为固定列表（见 settings 文档 §3）；核心只认精确名。

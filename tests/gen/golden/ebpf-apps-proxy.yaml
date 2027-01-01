@@ -48,12 +48,6 @@
           "kite-bypass",
           "kite-cn"
         ],
-        "bypass-mark": [
-          {
-            "mark": 33554432,
-            "mask": 33554432
-          }
-        ],
         "include-uid": [
           10100,
           1010100,
