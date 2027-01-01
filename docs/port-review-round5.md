@@ -4678,3 +4678,12 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 本仓（确认）：factory.rs:65-79 `prepare_self_bypass` 在 listener build 时 `network().set`，回收只在 listener.rs:108-130 `close_resources`（经 `close()`）；EbpfListener 无 Drop；`close_unclaimed` 全仓零调用。
 - 判断（推断）：若 kite-ebpf 已 build 但未 start / 未 close（同一配置后续 listener 构建失败、核心拒配置回滚），槽内 tracker 不回收，下次 build 的 `set` 报「eBPF self-bypass tracker is already configured」——与 Q-G 回滚路径直接相关。是否真发生取决于 concord 核心对已 build 未启动 listener 是否调 close（需读 core-patches 0003 与核心构建路径确认）。
 - **决定：开项 ⑦**（「决定 + 参考 + 理由」按定案）：按 box.go:261-272 / 603-609 在核心构建 inbound 的失败回滚处与关闭末尾接 `close_unclaimed`，加测试「第二个 listener 构建失败后重新构建 kite-ebpf 成功、tracker 已关闭」。先写复现测试，证实缺口再接线；若核心已有等价回收则记录依据关项。
+
+## 批 72 结论（确认）
+- integrate 3c50ffb（8ef03a1 D6a 9439551、b353290 icmp-follow 385dd8d、3c50ffb reserved6 2f98e2a）run 53161958754 **GREEN**（concordd / core-ebpf / core / core-ebpf-ext / panel / core-ebpf-privileged-tc / build / musl-smoke 全 success）。挡发版 ② 代码侧已合入；组合模拟器 run 53161859622 API34 接管 uid 2000 PASS、S1-19 reply PASS（c3 报，确认见 §8b-1）。
+
+## §241 复审：c3 §8b 后续（origin/wip/feat/r30-c3-8b @2724a92 = cb8b3f3 + c876dda + 2724a92）
+- c876dda（确认）：§8b-1 补批 72 组合 run 53161859622（wip/ci/c1-emu-2@b836c0b）：API34 28/0/4/1，接管 uid 2000 PASS，S1-19 reply 加载 sb_icmp_local、off 后卸下 PASS；替换原「见 run 53159418900」的说法，更准确。
+- 2724a92（确认）：§239 建议①② 已落实：takeover_diag 包 try/except，异常写 takeover-diag-error.txt 并 log，finally 删 chrome-command-line；`log`/`save`/`sh` 均为模块级函数（drive.py:39/67/43），语法检查过；与 3c50ffb merge-tree 无冲突。
+### 结论
+- **c876dda / 2724a92：过**（确认）→ §8b 以头 2724a92 入批 73。
