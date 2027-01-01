@@ -23,11 +23,11 @@ permissions:
   contents: write
 
 env:
-  # The nightly the BPF objects are built with (ebpf/ through build.rs, ebpf-progs), pinned so the
+  # The nightly the BPF objects are built with (ebpf-progs), pinned so the
   # objects are reproducible and tools/bpf-golden.sha256 / the loader fixtures can be compared byte
   # for byte (rustc 1.103.0-nightly 543beefeb 2026-12-28). Bumping it changes the code hashes: take
   # the new table from the failing "BPF objects" step and the new fixtures from the bpf-objects
-  # artifact. `cargo +nightly` (build.rs, the steps below) resolves to it through a symlink.
+  # artifact. `cargo +nightly` (the steps below) resolves to it through a symlink.
   BPF_NIGHTLY: nightly-2026-12-29
 
 concurrency:
