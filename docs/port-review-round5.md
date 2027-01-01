@@ -4704,3 +4704,14 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 文档（确认）：docs/ebpf-config.md 新条按「决定 + 参考 + 理由」写，引用行号与代码一致。
 ### 结论
 - **e6f6527：过**（确认）→ 入批 74（⑦ 关项：核心已等价回收）。
+
+## 批 73 结论（确认）
+- integrate 8f57419（69517e7 release 3790f9f、28f1177 accessors2 d25bd82+12dd77c、8f57419 §8b 2724a92）run 53164361421 **GREEN**（8 作业全 success）。
+
+## §244 审查：c1 ⑤b N1（a75106c）+ c2 ⑧ r10 发版改动（origin/wip/feat/r30-c2-r10 @fd5e208，基于 8f57419）（非作者审；用户 2027-01-02 00:21 CST 点头发 r10）
+- a75106c（确认）：只改 ARCHITECTURE.md 5 行，去掉 build.rs / CORE_EBPF_BPF_OBJ 旧流程，§242 N1 已修。
+- fd5e208 版本号（确认）：module.prop `version=v0.1.2`、`versionCode=1000`（>903）；update.json 四字段同步指向 r10 zip 与 r10/CHANGELOG.md，与规则末条一致。全仓无残留 r9-fix3 / versionCode 903（测试里的 v0.1.1+3-r8-fixTEST 等是桩，concord.tag 是核心版本，均不相干）。
+- 发布说明（确认）：新 tools/release-notes.sh 抽 `## <tag>` 段（`r1` 不误配 `r10`），`--check` 校验 zipUrl / changelog / version / versionCode 与 module.prop 一致且段非空；release.yml 用它替换旧「Check version matches tag」（旧步骤按 `v0.1.1+3-` 前缀剥版本，新版本号下必红，替换是必要的），非 tag run 用 update.json 里的 tag 预检；发布步骤 `--notes-file "$RELEASE_NOTES"`。本地跑 tests/release/release-notes-test.sh 全过、`--check r10` ok、抽段首行正确（确认）。
+- CHANGELOG（确认）：草稿标题改 `## r10（2027-01-02）`，草稿说明块改为版本说明。打包仍按 `GITHUB_REF_NAME` 命名 zip（tag r10 → concord_tproxy-r10.zip，与 zipUrl 一致）。
+### 结论
+- **a75106c / fd5e208：过**（确认）→ 与 ⑤b、⑦ 同入批 74。
