@@ -4603,3 +4603,15 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 报告里 A（根 crate 退役）、B（零引用条目）只列未删，判断合理：A 与 CI 步骤耦合、需另立项并登记 MIGRATION；B 的上游镜像常量保留，「本仓自加访问器」留待 icmp 合入后另行处理（推断，避免与 tc 在改文件冲突）。
 ### 结论
 - **d24b0b6 / 9f222c0 / 0d623d5 / 9f7db96 / a5af178：过，无须修**（确认）→ 入批 71。
+
+## §232 审查：icmp-reply（c1 local TC origin/wip/feat/r29-c1-icmp @e0a8349 + c2 shared origin/wip/feat/r29-c2-icmp-shared @61878f3，后者已 merge 前者）（非作者审，与 CI 并行）
+范围：相对 integrate 20 文件 +2024/−94（tc icmp_echo_reply*.rs 新文件、backend.rs、prepare_prod.rs、shared_backend_{prod,ops}.rs、dataplane_ops_prod.rs、build.rs/build_gen.rs、ext diagnostics_*、release.yml 一行 `--bin icmp_echo_reply`）。上游（确认打开 up/ebpf-57b 57b271b）：icmp_echo_reply_backend.go 全文、tc.go:480-487 与 1450-1476、shared_network_backend.go:230-246。
+- IE1–IE8（icmp_echo_reply.rs）：`echo_reply_policy` 每 scope/族「有 EchoReply 选集用选集，否则全部 force 段」、其余字段丢弃；四集合全空即 `ICMP echo reply requires a configured force-intercept prefix`；map 覆盖 sb_icmp_ctl / sb_icmp_stat（per-CPU 3）/ sb_icmp_{l,s}force{4,6}；四个程序按 local-eth / local-raw / shared-eth / shared-raw 索引；control 只置 Enabled + IPv4 / LocalIPv6 / SharedIPv6，ForceIntercept 两族标志从不置——与 Go 逐项一致（确认）。
+- prepare_icmp_echo_reply：populate 失败、control 写失败都先 close 再 join 错误（:112-136 `E.Errors(err, closeObjectResources)`，确认）。
+- TC（prepare_prod N2 / backend IT1–IT5）：组装并 set_load_selections 后才加载 responder，失败 `join(err, backend.close())`（tc.go:484-486），Close 先关 runtime 再关 responder 并 join、置空（tc.go:1468-1470），RuntimeResources 合并其资源（确认）。对象缺失时「加载前拒绝」是本移植决定（上游 bpf2go 必带对象），结果同为启动失败，理由成立（推断）。
+- shared（SI1–SI8）：`initialize shared-network control` 之后才调，参数 `(redirectIPv4.IsValid(), false, redirectIPv6.IsValid(), {sharedForce, sharedEchoReply})`，失败 `_ = backend.Close()` 丢 close 错误、原样返回（:236-245，确认）；Close 顺序与 join 同 Go :505-522（确认）。
+- 构建：tc/build.rs 对 icmp_echo_reply.o 可选嵌入（8 字节对齐）；release.yml core 作业多编 `--bin icmp_echo_reply` 并拷入 TC_OBJ_DIR；tools/bpf-golden.sha256 已有 `icmp_echo_reply.o` 条目，md5 两两不同检查仍成立（推断，由 integrate run 的 core 作业判定）。零 Go、无 Cargo 依赖改动（ext 用命名方法不加 abi 依赖，免改 0005，确认）。
+- CI：c1 wip/ci/c1-r29-4 53155488915、c1-r29-5 53155817069 GREEN；c2 c2-r29-3 53156371644 core-ebpf GREEN，c2-r29-4 53156751941 core-ebpf success / ext 进行中（确认）。
+- 合入后须跟改（确认，不阻合）：F1 tests/emulator/drive.py:386-390 S1-19「FakeIP ICMP=reply 被拒（本构建无 ICMP 回应程序）」断言拒绝，合入后应改为「reply 起得来」（且 emulator.yml 的 x86_64 对象步骤须同样编 icmp_echo_reply，否则模拟器仍拒绝）；F2 docs/device-check.md S1-19 预期文字；F3 docs/next-gaps/06 N2 行（c1 已改 1 行，复核随批）；F4 D6a warnIfLocalFakeIPICMPIPv6Unroutable 仍未移植（c1 已领）。
+### 结论
+- **c1 2b1f08c…e0a8349、c2 b52bc0c / bed391f / 61878f3：过**（确认）→ 入批 71（以 c2 头 61878f3 合入，含 c1 全部）。F1/F2 交 c3（emu 线），F4 c1 进行中。
