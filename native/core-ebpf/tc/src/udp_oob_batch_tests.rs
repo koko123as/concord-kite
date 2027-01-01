@@ -654,3 +654,234 @@ fn ob20_write_mmsg_batch() {
     assert_eq!(run(vec![(5, 0)]).0, (libc::EIO, true));
     assert_eq!(run(vec![(0, 0)]).0, (libc::EIO, true));
 }
+
+// ---- G1-G11: e04d310 common/udpio/batch_offload_linux.go, common/udpgso/gso.go ----
+
+static NAME_A: [u8; 4] = [1, 2, 3, 4];
+static NAME_B: [u8; 4] = [1, 2, 3, 5];
+
+fn dg(len: usize) -> OffloadDatagram<'static> {
+    OffloadDatagram { iov_len: Some(len), name: Some(&NAME_A[..]), namelen: 16, control: &[] }
+}
+
+fn counts(groups: &[OffloadGroup]) -> Vec<(usize, usize)> {
+    groups.iter().map(|g| (g.count, g.segment_size)).collect()
+}
+
+/// G9: batch_offload_linux.go:36-53 — empty is valid; a truncated header, a length below the
+/// header or past the rest, and a CmsgSpace past the end are invalid; two whole messages are valid.
+#[test]
+fn g9_valid_message_control() {
+    assert!(valid_message_control(&[]));
+    let one = marshal_cmsg(libc::IPPROTO_IP, libc::IP_PKTINFO, &[0u8; 12]);
+    let mut two = one.clone();
+    two.extend(marshal_cmsg(libc::IPPROTO_UDP, UDP_SEGMENT, &[0u8; 2]));
+    assert!(valid_message_control(&one) && valid_message_control(&two));
+    assert!(!valid_message_control(&one[..cmsg_len(0) - 1]), "short header");
+    let mut short = one.clone();
+    short[..std::mem::size_of::<usize>()].copy_from_slice(&(cmsg_len(0) - 1).to_ne_bytes());
+    assert!(!valid_message_control(&short), "length below the header");
+    let mut long = one.clone();
+    long[..std::mem::size_of::<usize>()].copy_from_slice(&(one.len() + 1).to_ne_bytes());
+    assert!(!valid_message_control(&long), "length past the rest");
+    // a 2-byte payload whose CmsgSpace (padded) runs past the buffer
+    let cut = &marshal_cmsg(libc::IPPROTO_UDP, UDP_SEGMENT, &[0u8; 2])[..cmsg_len(2)];
+    assert!(cmsg_space(2) > cmsg_len(2) && !valid_message_control(cut));
+}
+
+/// G2-G4: batch_offload_linux.go:72-116 — equal sizes group (up to 64 and 65507 bytes); a
+/// smaller datagram joins and ends the group; a larger one, an empty one, another destination,
+/// another namelen or other control data starts a new group.
+#[test]
+fn g2_g4_plan_offload_groups() {
+    assert_eq!(counts(&plan_offload_groups(&[dg(100), dg(100), dg(100)])), vec![(3, 100)]);
+    assert_eq!(counts(&plan_offload_groups(&[dg(100), dg(100), dg(40), dg(100)])), vec![(3, 100), (1, 0)]);
+    assert_eq!(counts(&plan_offload_groups(&[dg(100), dg(200)])), vec![(1, 0), (1, 0)]);
+    let empty = OffloadDatagram { iov_len: None, ..dg(0) };
+    assert_eq!(counts(&plan_offload_groups(&[dg(10), empty, dg(10)])), vec![(1, 0), (1, 0), (1, 0)]);
+    assert_eq!(counts(&plan_offload_groups(&[empty, empty])), vec![(1, 0), (1, 0)]);
+    let other = OffloadDatagram { name: Some(&NAME_B[..]), ..dg(10) };
+    assert_eq!(counts(&plan_offload_groups(&[dg(10), other])), vec![(1, 0), (1, 0)]);
+    let nil_name = OffloadDatagram { name: None, ..dg(10) };
+    assert_eq!(counts(&plan_offload_groups(&[dg(10), nil_name])), vec![(1, 0), (1, 0)], ":85 next.Name == nil");
+    assert_eq!(counts(&plan_offload_groups(&[nil_name, dg(10)])), vec![(2, 10)], ":85 only a non-nil first compares");
+    let namelen = OffloadDatagram { namelen: 28, ..dg(10) };
+    assert_eq!(counts(&plan_offload_groups(&[dg(10), namelen])), vec![(1, 0), (1, 0)]);
+    let info = marshal_cmsg(libc::IPPROTO_IP, libc::IP_PKTINFO, &[0u8; 12]);
+    let with_info = OffloadDatagram { control: &info, ..dg(10) };
+    assert_eq!(counts(&plan_offload_groups(&[with_info, with_info])), vec![(2, 10)], "identical control groups");
+    assert_eq!(counts(&plan_offload_groups(&[with_info, dg(10)])), vec![(1, 0), (1, 0)]);
+    // 64 per group
+    let many: Vec<_> = (0..130).map(|_| dg(10)).collect();
+    assert_eq!(counts(&plan_offload_groups(&many)), vec![(64, 10), (64, 10), (2, 10)]);
+    // 65507 bytes per group: at 1000-byte segments the 64-datagram cap binds first
+    let big: Vec<_> = (0..70).map(|_| dg(1000)).collect();
+    let groups = plan_offload_groups(&big);
+    assert_eq!(groups[0].count, 64, "the 64 cap binds first at 1000 bytes");
+    let huge: Vec<_> = (0..3).map(|_| dg(30000)).collect();
+    assert_eq!(counts(&plan_offload_groups(&huge)), vec![(2, 30000), (1, 0)], "60000 + 30000 > 65507");
+    assert_eq!(plan_offload_groups(&[dg(5), dg(5), dg(5)])[0].start, 0);
+    assert_eq!(plan_offload_groups(&[dg(5), dg(9)])[1].start, 1);
+}
+
+/// G2: batch_offload_linux.go:76 — control data that is invalid, or leaves no room for
+/// UDP_SEGMENT within 64 bytes, makes the first datagram ungroupable.
+#[test]
+fn g2_ungroupable_control() {
+    let room = OFFLOAD_CONTROL_SPACE - cmsg_space(2);
+    let fits = marshal_cmsg(libc::IPPROTO_IP, 99, &vec![0u8; room - cmsg_len(0)]);
+    assert_eq!(fits.len(), room, "control plus UDP_SEGMENT is exactly 64 bytes");
+    assert!(valid_message_control(&fits));
+    let a = OffloadDatagram { control: &fits, ..dg(10) };
+    assert_eq!(counts(&plan_offload_groups(&[a, a])), vec![(2, 10)]);
+    let too_big = marshal_cmsg(libc::IPPROTO_IP, 99, &vec![0u8; room - cmsg_len(0) + 8]);
+    let b = OffloadDatagram { control: &too_big, ..dg(10) };
+    assert_eq!(counts(&plan_offload_groups(&[b, b])), vec![(1, 0), (1, 0)]);
+    let invalid = [0xffu8; 24];
+    let c = OffloadDatagram { control: &invalid, ..dg(10) };
+    assert_eq!(counts(&plan_offload_groups(&[c, c])), vec![(1, 0), (1, 0)]);
+}
+
+/// G5: batch_offload_linux.go:98-106 — the first control, then UDP_SEGMENT (IPPROTO_UDP,
+/// CmsgLen(2), native-endian u16 size, padded to CmsgSpace(2)).
+#[test]
+fn g5_offload_group_control() {
+    let c = offload_group_control(&[], 1200);
+    assert_eq!(c.len(), cmsg_space(2));
+    assert_eq!(cmsg_header(&c), (cmsg_len(2), libc::IPPROTO_UDP, 103));
+    assert_eq!(u16::from_ne_bytes([c[cmsg_len(0)], c[cmsg_len(0) + 1]]), 1200);
+    let info = marshal_cmsg(libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, &[7u8; 20]);
+    let c = offload_group_control(&info, 9);
+    assert_eq!(&c[..info.len()], &info[..]);
+    assert_eq!(cmsg_header(&c[info.len()..]).2, UDP_SEGMENT);
+    assert!(valid_message_control(&c));
+    assert!(c.len() <= OFFLOAD_CONTROL_SPACE);
+}
+
+/// G5: the grouped headers keep the first message's name and iovec pointer, set iovlen to the
+/// group size and point at the group control; singles stay untouched.
+#[test]
+fn g5_grouped_messages() {
+    let mut iovecs = [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 10 }; 3];
+    let mut window: Vec<libc::mmsghdr> = (0..3).map(|_| unsafe { std::mem::zeroed() }).collect();
+    for (i, m) in window.iter_mut().enumerate() {
+        m.msg_hdr.msg_iov = &mut iovecs[i];
+        m.msg_hdr.msg_iovlen = 1 as _;
+        m.msg_len = 77;
+    }
+    let groups =
+        [OffloadGroup { start: 0, count: 2, segment_size: 10 }, OffloadGroup { start: 2, count: 1, segment_size: 0 }];
+    let controls = vec![offload_group_control(&[], 10), Vec::new()];
+    let g = grouped_messages(&window, &groups, &controls);
+    assert_eq!(g.len(), 2);
+    assert_eq!(g[0].msg_hdr.msg_iov, window[0].msg_hdr.msg_iov);
+    assert_eq!(g[0].msg_hdr.msg_iovlen as usize, 2);
+    assert_eq!(g[0].msg_hdr.msg_control as *const u8, controls[0].as_ptr());
+    assert_eq!(g[0].msg_hdr.msg_controllen as usize, cmsg_space(2));
+    assert_eq!(g[1].msg_hdr.msg_iov, window[2].msg_hdr.msg_iov);
+    assert_eq!(g[1].msg_hdr.msg_iovlen as usize, 1);
+    assert!(g[1].msg_hdr.msg_control.is_null());
+    assert_eq!((g[0].msg_len, g[1].msg_len), (0, 0));
+}
+
+/// G1, G6-G8: batch_offload_linux.go:63-138 — disabled or < 2 datagrams or nothing grouped sends
+/// the originals; a grouped send maps the sent groups back to datagrams; EINVAL / EIO /
+/// ENOPROTOOPT / EOPNOTSUPP disable the offload and resend the originals; EMSGSIZE / ENOBUFS /
+/// ENOMEM resend the originals; other errors are returned as (0, errno).
+#[test]
+fn g1_g8_datagram_batch_offload_send() {
+    #[derive(Default)]
+    struct Calls {
+        original: usize,
+        grouped: Vec<Vec<(usize, usize)>>,
+    }
+    let run = |disabled: bool, datagrams: &[OffloadDatagram<'_>], grouped_result: (usize, i32)| {
+        let mut calls = Calls::default();
+        let mut d = disabled;
+        let mut original_sends = 0;
+        let mut grouped_calls = Vec::new();
+        let out = datagram_batch_offload_send(
+            &mut d,
+            datagrams,
+            &mut || {
+                original_sends += 1;
+                (datagrams.len(), 0)
+            },
+            &mut |groups, controls| {
+                assert_eq!(groups.len(), controls.len());
+                for (g, c) in groups.iter().zip(controls) {
+                    assert_eq!(c.is_empty(), g.count == 1);
+                }
+                grouped_calls.push(counts(groups));
+                grouped_result
+            },
+        );
+        calls.original = original_sends;
+        calls.grouped = grouped_calls;
+        (out, d, calls.original, calls.grouped.len())
+    };
+    let three = [dg(10), dg(10), dg(10)];
+    assert_eq!(run(true, &three, (1, 0)), ((3, 0), true, 1, 0), "disabled");
+    assert_eq!(run(false, &[dg(10)], (1, 0)), ((1, 0), false, 1, 0), "one datagram");
+    assert_eq!(run(false, &[dg(10), dg(20)], (1, 0)), ((2, 0), false, 1, 0), "nothing grouped");
+    assert_eq!(run(false, &three, (1, 0)), ((3, 0), false, 0, 1), "one group carries three");
+    let mixed = [dg(10), dg(10), dg(30), dg(30)];
+    assert_eq!(run(false, &mixed, (1, 0)), ((2, 0), false, 0, 1), "a partial grouped send");
+    for e in [libc::EINVAL, libc::EIO, libc::ENOPROTOOPT, libc::EOPNOTSUPP] {
+        assert_eq!(run(false, &three, (0, e)), ((3, 0), true, 1, 1), "errno {e} disables");
+    }
+    for e in [libc::EMSGSIZE, libc::ENOBUFS, libc::ENOMEM] {
+        assert_eq!(run(false, &three, (0, e)), ((3, 0), false, 1, 1), "errno {e} retries originals");
+    }
+    assert_eq!(run(false, &three, (0, libc::ECONNREFUSED)), ((0, libc::ECONNREFUSED), false, 0, 1));
+}
+
+/// G11: sing-box common/udpgso/gso.go:9-14 (gso_test.go:5-19 TestGlobalProhibition) — the
+/// process-wide prohibition wins; otherwise only an explicit false disables; ParseBool spellings.
+#[test]
+fn g11_gso_disabled_precedence() {
+    for global in [false, true] {
+        for enabled in [None, Some(true), Some(false)] {
+            assert_eq!(gso_disabled_with(global, enabled), global || enabled == Some(false));
+        }
+    }
+    for t in ["1", "t", "T", "TRUE", "true", "True"] {
+        assert_eq!(parse_go_bool(t), Some(true));
+    }
+    for f in ["0", "f", "F", "FALSE", "false", "False"] {
+        assert_eq!(parse_go_bool(f), Some(false));
+    }
+    assert_eq!(parse_go_bool(""), None);
+    assert_eq!(parse_go_bool("yes"), None);
+    // the CI environment does not set SING_BOX_DISABLE_GSO
+    if std::env::var_os("SING_BOX_DISABLE_GSO").is_none() {
+        assert!(!gso_disabled(None) && gso_disabled(Some(false)));
+    }
+}
+
+/// G10: oob_batch_linux.go:408-424, :486-490 over loopback — with the offload on, equal-size
+/// datagrams to one client (plus a shorter tail and one to another port) all arrive intact and in
+/// order; a `disableGSO` writer starts with the offload off.
+#[test]
+fn g10_writer_offload_over_loopback() {
+    let (fd, target) = receiver("127.0.0.1:0", Duration::from_secs(1));
+    let (fd2, target2) = receiver("127.0.0.1:0", Duration::from_secs(1));
+    let mut r = reader_over(&fd, 64);
+    r.initialize_read_waiter(ReadWaitOptions { batch_size: 16, mtu: 0 });
+    let mut r2 = reader_over(&fd2, 64);
+    r2.initialize_read_waiter(ReadWaitOptions { batch_size: 4, mtu: 0 });
+    let w = OobPacketBatchWriter::new(Arc::new(OwnedFd::from(UdpSocket::bind("127.0.0.1:0").unwrap())), false, false);
+    assert!(!w.disable_gso() && !w.offload_disabled());
+    let payloads: Vec<Vec<u8>> = vec![vec![1; 100], vec![2; 100], vec![3; 100], vec![4; 40], vec![5; 100]];
+    let bufs: Vec<&[u8]> = payloads.iter().map(|p| p.as_slice()).collect();
+    let dests = [target, target, target, target, target2];
+    w.write_oob_packet_batch(&bufs, &[], &dests).unwrap();
+    let mut got = Vec::new();
+    while got.len() < 4 {
+        got.extend(r.wait_read_oob_packets().unwrap().buffers);
+    }
+    assert_eq!(got, payloads[..4].to_vec(), "a GSO group is split back into its datagrams, in order");
+    assert_eq!(r2.wait_read_oob_packets().unwrap().buffers, vec![payloads[4].clone()]);
+    let off = OobPacketBatchWriter::new(Arc::new(OwnedFd::from(UdpSocket::bind("127.0.0.1:0").unwrap())), false, true);
+    assert!(off.offload_disabled());
+}

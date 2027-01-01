@@ -30,6 +30,10 @@
 //! | OB20 | `writeMMsgBatch` | oob_batch_linux.go:492-524 |
 //! | OB21 | `WriteOOBPacketBatch` (argument check, per-packet name / oob / iovec, drops joined) | :430-484; sing metadata/addr_linux.go:11-25 |
 //! | OB22 | the `mmsghdr` ABI | :32-35 |
+//! | G1-G8 | `datagramBatchOffload.sendWith`: UDP_SEGMENT grouping of the pending datagrams, fallback to the plain batch | batch_offload_linux.go:59-138 (e04d310) |
+//! | G9 | `validMessageControl` | batch_offload_linux.go:36-53 |
+//! | G10 | the writer's offload starts disabled iff `disableGSO`; it sends every `sendmmsg` window through the offload | oob_batch_linux.go:393-424, :486-490 |
+//! | G11 | `udpgso.Disabled`: process-wide `SING_BOX_DISABLE_GSO`, then the per-writer option | sing-box common/udpgso/gso.go:9-13 |
 //!
 //! Deviations (decision + NetProxy + reason, 推断 where marked):
 //! - D1: the listener sockets here are blocking (L11u5 wakes them with `shutdown`), so `recvmmsg`
@@ -44,13 +48,17 @@
 //!   valid until the next wait).
 //! - D4: `ReadWaitOptions` carries only `BatchSize` and `MTU`; the listener sets neither headroom
 //!   nor read overhead on this path.
-//! - D5: the writer does not port `batch_offload_linux.go` (UDP_SEGMENT grouping): it is the
-//!   `disableGSO` path, plain `sendmmsg`. The receive diagnostics need only the reader.
+//! - D5 (retired, r27-c3): the writer now ports e04d310 `batch_offload_linux.go` (UDP_SEGMENT
+//!   grouping, G1-G10). NetProxy's shipped core creates every reply writer with
+//!   `udpgso.Disabled(nil)` (listener.go:162, udp_reply_socket_pool.go:81), i.e. GSO on unless
+//!   `SING_BOX_DISABLE_GSO` is set, so plain `sendmmsg` was a deviation. The TC / shared reply
+//!   paths still send one datagram per call (udp-nat `tc_packet_writer`, ext `shared_udp`,
+//!   review §193 / SH9); wiring them onto this writer is separate work.
 
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::tc_listeners::unwrap_socket_addr;
 use crate::tc_udp_loop::{source_of, UdpReceiver, UDP_READ_BUFFER};
@@ -803,6 +811,204 @@ pub fn socket_addr_to_raw(addr: SocketAddr, force_inet6: bool) -> (libc::sockadd
     }
 }
 
+/// batch_offload_linux.go:26-27 `offloadControlSpace`: fits IPV6_PKTINFO followed by UDP_SEGMENT.
+pub const OFFLOAD_CONTROL_SPACE: usize = 64;
+/// batch_offload_linux.go:80: at most 64 datagrams per UDP_SEGMENT group.
+pub const OFFLOAD_MAX_SEGMENTS: usize = 64;
+/// batch_offload_linux.go:82: a group's payload fits one UDP datagram (65507 bytes).
+pub const OFFLOAD_MAX_PAYLOAD: usize = 65507;
+
+/// G9: batch_offload_linux.go:36-53 `validMessageControl`: every control message has a whole
+/// header, a length within the rest, and its `CmsgSpace` fits.
+pub fn valid_message_control(mut control: &[u8]) -> bool {
+    while !control.is_empty() {
+        if control.len() < cmsg_len(0) {
+            return false;
+        }
+        let (length, _, _) = cmsg_header(control);
+        if length < cmsg_len(0) || length > control.len() {
+            return false;
+        }
+        let space = cmsg_space(length - cmsg_len(0));
+        if space > control.len() {
+            return false;
+        }
+        control = &control[space..];
+    }
+    true
+}
+
+/// One pending datagram as the offload sees its `msghdr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OffloadDatagram<'a> {
+    /// `Iov.Len` when `Iovlen == 1` (an empty buffer has no iovec: `None`).
+    pub iov_len: Option<usize>,
+    /// The raw destination (`RawSockaddrAny` bytes), `None` for a nil `Name`.
+    pub name: Option<&'a [u8]>,
+    pub namelen: u32,
+    /// `messageControl(header)`: empty without control data.
+    pub control: &'a [u8],
+}
+
+/// One message the offload sends: `count` original datagrams from `start`; `segment_size` is the
+/// UDP_SEGMENT size when `count > 1`, else 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OffloadGroup {
+    pub start: usize,
+    pub count: usize,
+    pub segment_size: usize,
+}
+
+/// G2-G5: the grouping loop of batch_offload_linux.go:72-116 over `datagrams`.
+pub fn plan_offload_groups(datagrams: &[OffloadDatagram<'_>]) -> Vec<OffloadGroup> {
+    let segment_control_space = cmsg_space(2);
+    let mut groups = Vec::new();
+    let mut start = 0;
+    while start < datagrams.len() {
+        let first = datagrams[start];
+        let mut end = start + 1;
+        let mut segment_size = 0;
+        let groupable = valid_message_control(first.control)
+            && first.control.len() + segment_control_space <= OFFLOAD_CONTROL_SPACE;
+        if let (true, Some(size)) = (groupable, first.iov_len.filter(|l| *l > 0)) {
+            let mut length = size;
+            while end < datagrams.len() && end - start < OFFLOAD_MAX_SEGMENTS {
+                let next = datagrams[end];
+                let next_len = match next.iov_len {
+                    Some(l) if l > 0 && l <= size && length + l <= OFFLOAD_MAX_PAYLOAD => l,
+                    _ => break,
+                };
+                if next.namelen != first.namelen {
+                    break;
+                }
+                if let Some(name) = first.name {
+                    if next.name != Some(name) {
+                        break;
+                    }
+                }
+                if next.control != first.control {
+                    break;
+                }
+                length += next_len;
+                end += 1;
+                if next_len < size {
+                    break;
+                }
+            }
+            if end - start > 1 {
+                segment_size = size;
+            }
+        }
+        groups.push(OffloadGroup { start, count: end - start, segment_size });
+        start = end;
+    }
+    groups
+}
+
+/// G5: the group's control data, batch_offload_linux.go:98-106: the first datagram's control
+/// followed by a `UDP_SEGMENT` message (`IPPROTO_UDP`, native-endian u16 segment size).
+pub fn offload_group_control(first_control: &[u8], segment_size: usize) -> Vec<u8> {
+    let mut control = first_control.to_vec();
+    control.extend(marshal_cmsg(libc::IPPROTO_UDP, UDP_SEGMENT, &(segment_size as u16).to_ne_bytes()));
+    control
+}
+
+/// G1, G6-G8: batch_offload_linux.go:63-138 `sendWith`. `send_original` sends the datagrams as
+/// they are; `send_grouped` sends one message per group (with each group's control from
+/// [`offload_group_control`], empty for a single datagram). Both return `(sent, errno)`.
+pub fn datagram_batch_offload_send(
+    disabled: &mut bool,
+    datagrams: &[OffloadDatagram<'_>],
+    send_original: &mut dyn FnMut() -> (usize, i32),
+    send_grouped: &mut dyn FnMut(&[OffloadGroup], &[Vec<u8>]) -> (usize, i32),
+) -> (usize, i32) {
+    if *disabled || datagrams.len() < 2 {
+        return send_original();
+    }
+    let groups = plan_offload_groups(datagrams);
+    if groups.len() == datagrams.len() {
+        return send_original();
+    }
+    let controls: Vec<Vec<u8>> =
+        groups
+            .iter()
+            .map(|g| {
+                if g.count > 1 {
+                    offload_group_control(datagrams[g.start].control, g.segment_size)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+    let (count, errno) = send_grouped(&groups, &controls);
+    if errno != 0 {
+        match errno {
+            libc::EINVAL | libc::EIO | libc::ENOPROTOOPT | libc::EOPNOTSUPP => *disabled = true,
+            // No group was sent: retry the original datagrams to isolate a too-large packet or
+            // account for individual drops (:125-127).
+            libc::EMSGSIZE | libc::ENOBUFS | libc::ENOMEM => {}
+            _ => return (0, errno),
+        }
+        return send_original();
+    }
+    (groups.iter().take(count).map(|g| g.count).sum(), 0)
+}
+
+/// G5: the grouped `msghdr`s for `window` (the pending original messages): each group is its
+/// first message with `msg_iovlen = count` (the iovecs are contiguous) and, for a real group, the
+/// group's control data.
+pub fn grouped_messages(window: &[libc::mmsghdr], groups: &[OffloadGroup], controls: &[Vec<u8>]) -> Vec<libc::mmsghdr> {
+    groups
+        .iter()
+        .zip(controls)
+        .map(|(g, control)| {
+            let mut message = window[g.start];
+            message.msg_len = 0;
+            if g.count > 1 {
+                message.msg_hdr.msg_control = control.as_ptr() as *mut libc::c_void;
+                message.msg_hdr.msg_controllen = control.len() as _;
+                message.msg_hdr.msg_iovlen = g.count as _;
+            }
+            message
+        })
+        .collect()
+}
+
+/// The bytes of a raw destination (the offload compares whole `RawSockaddrAny`s, :85).
+fn sockaddr_bytes(storage: &libc::sockaddr_storage) -> &[u8] {
+    // SAFETY: a plain-old-data struct viewed as its bytes.
+    unsafe {
+        std::slice::from_raw_parts(
+            (storage as *const libc::sockaddr_storage).cast::<u8>(),
+            std::mem::size_of::<libc::sockaddr_storage>(),
+        )
+    }
+}
+
+/// sing-box common/udpgso/gso.go:9 reads `strconv.ParseBool(os.Getenv(...))`: the accepted
+/// spellings; anything else is an error (`None`).
+pub fn parse_go_bool(s: &str) -> Option<bool> {
+    match s {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),
+        _ => None,
+    }
+}
+
+/// G11: gso.go:12-14 `Disabled` with the process-wide prohibition given.
+pub fn gso_disabled_with(global: bool, enabled: Option<bool>) -> bool {
+    global || enabled == Some(false)
+}
+
+/// G11: gso.go:9-14 `Disabled`: `SING_BOX_DISABLE_GSO` (read once, a parse error is false)
+/// takes precedence over the per-writer option.
+pub fn gso_disabled(enabled: Option<bool>) -> bool {
+    static GLOBAL: OnceLock<bool> = OnceLock::new();
+    let global = *GLOBAL
+        .get_or_init(|| std::env::var("SING_BOX_DISABLE_GSO").ok().and_then(|v| parse_go_bool(&v)).unwrap_or(false));
+    gso_disabled_with(global, enabled)
+}
+
 /// A failed batch write (OB21).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BatchWriteError {
@@ -831,18 +1037,29 @@ impl BatchWriteError {
     }
 }
 
-/// oob_batch_linux.go:393-406 `oobPacketBatchWriter` (D5: no GSO grouping).
+/// oob_batch_linux.go:393-406 `oobPacketBatchWriter` (G10: with the UDP_SEGMENT offload).
 #[derive(Debug)]
 pub struct OobPacketBatchWriter {
     fd: Arc<OwnedFd>,
     ipv6: bool,
     disable_gso: bool,
+    /// `offload.disabled`: starts as `disable_gso`; a kernel that refuses UDP_SEGMENT sets it
+    /// (batch_offload_linux.go:123-124) for the writer's life.
+    offload_disabled: AtomicBool,
 }
 
 impl OobPacketBatchWriter {
-    /// oob_batch_linux.go:408-424 `newOOBPacketBatchWriter` (oob_batch.go:54-60).
+    /// oob_batch_linux.go:408-424 `newOOBPacketBatchWriter` (oob_batch.go:54-60):
+    /// `offload: datagramBatchOffload{disabled: disableGSO}`.
     pub fn new(fd: Arc<OwnedFd>, ipv6: bool, disable_gso: bool) -> Self {
-        Self { fd, ipv6, disable_gso }
+        Self { fd, ipv6, disable_gso, offload_disabled: AtomicBool::new(disable_gso) }
+    }
+
+    /// Whether the offload is off now (`disableGSO`, or the kernel refused UDP_SEGMENT).
+    /// Test-only (M-206-1): no upstream accessor; the tests read the offload state.
+    #[cfg(test)]
+    pub(crate) fn offload_disabled(&self) -> bool {
+        self.offload_disabled.load(Ordering::Relaxed)
     }
 
     /// oob_batch_linux.go:426-428
@@ -895,14 +1112,48 @@ impl OobPacketBatchWriter {
         let mut pending: &[usize] = &indices;
         let errno = loop {
             let (errno, done) = write_mmsg_batch(&mut pending, &mut drops, &mut |m: &[usize]| {
-                // SAFETY: `m` is a non-empty window of indices into `messages`, which outlives
-                // this loop; the messages point at live buffers (above).
-                let n = unsafe { libc::sendmmsg(fd, base.add(m[0]), m.len() as _, 0 as _) };
-                if n < 0 {
-                    (0, errno())
-                } else {
-                    (n as usize, 0)
+                let start = m[0];
+                // oob_batch_linux.go:486-490: every window goes through `w.offload.send`.
+                let datagrams: Vec<OffloadDatagram<'_>> = (start..start + m.len())
+                    .map(|i| OffloadDatagram {
+                        iov_len: (!buffers[i].is_empty()).then_some(buffers[i].len()),
+                        name: Some(sockaddr_bytes(&names[i])),
+                        namelen: lens[i],
+                        control: if oobs.is_empty() { &[] } else { oobs[i] },
+                    })
+                    .collect();
+                let mut disabled = self.offload_disabled.load(Ordering::Relaxed);
+                let result = datagram_batch_offload_send(
+                    &mut disabled,
+                    &datagrams,
+                    &mut || {
+                        // SAFETY: `m` is a non-empty window of indices into `messages`, which
+                        // outlives this loop; the messages point at live buffers (above).
+                        let n = unsafe { libc::sendmmsg(fd, base.add(start), m.len() as _, 0 as _) };
+                        if n < 0 {
+                            (0, errno())
+                        } else {
+                            (n as usize, 0)
+                        }
+                    },
+                    &mut |groups: &[OffloadGroup], controls: &[Vec<u8>]| {
+                        // SAFETY: `base.add(start)..+m.len()` are initialised messages of `messages`.
+                        let window = unsafe { std::slice::from_raw_parts(base.add(start), m.len()) };
+                        let mut grouped = grouped_messages(window, groups, controls);
+                        // SAFETY: each grouped header points at `names` / `iovecs` (contiguous, so
+                        // `iovlen = count` covers the group's buffers) and at `controls`, all live.
+                        let n = unsafe { libc::sendmmsg(fd, grouped.as_mut_ptr(), grouped.len() as _, 0 as _) };
+                        if n < 0 {
+                            (0, errno())
+                        } else {
+                            (n as usize, 0)
+                        }
+                    },
+                );
+                if disabled {
+                    self.offload_disabled.store(true, Ordering::Relaxed);
                 }
+                result
             });
             if done {
                 break errno;
