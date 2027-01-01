@@ -4272,3 +4272,9 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - ck22-m fbc9042 → bce1dca（`merge: wip/feat/r19-cgroup-backend (2f221f6) into batch56`）→ 5f8cfb2（`merge: wip/feat/r26-c3 (6dc0f2b) into batch56`），--no-ff，无冲突。
 - 预跑 wip/ci/m-r27-1 @5f8cfb2，jobs=all，run 53115085959：panel、core、core-ebpf、core-ebpf-ext、concordd、core-ebpf-privileged-tc、build 七作业全 success，VERDICT: GREEN。
 - 推送：integrate/ebpf fbc9042 → 5f8cfb2（只推一次）。
+
+### 批 57 合入（确认）
+- ck22-m 5f8cfb2 → c9765d7（`merge: wip/feat/r19-b6-dataplane (7b714b8) into batch57`）→ a3e8292（`merge: wip/feat/r19-cgroup-backend (de6ec2f) into batch57`，解冲突见 §208）→ f56d6b7（`merge: wip/feat/r26-c3 (e061e81) into batch57`），--no-ff。
+- 预跑 wip/ci/m-r27-2 @f56d6b7，jobs=all，run 53116101805：七作业全 success，VERDICT: GREEN（第 1 轮）。
+- 推送：integrate/ebpf 5f8cfb2 → f56d6b7（只推一次）。
+- 未合：c3 7c4369f 之后的 GSO 写入器接入回写（分支头 9b24c4c），待 c3.md 标 CI 全绿后另审。下一节 §209、批 58。
