@@ -4833,3 +4833,24 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 需改：在 panel-overflow（按 §251 改完后）之上重做，只删 api.ts 的 `localPlaneSetting` 与 `LocalPlaneStatus` 注释里的引用，CHANGELOG 一行（去掉「cgroup 接管状态」那半句、去掉空行）；或直接并入 panel-overflow 的修改提交。
 - CI：run 53190198671 jobs=panel **success**（对当前内容）。
 - **结论：需改**（确认）——需在 panel-overflow 之后重做。
+
+## §255 审查：C3 自动补 fake-ip-range6 + C5 单测（origin/fix/c3-fake6-range @e24a240 = 1455e44 + e24a240，基于 4f7dcae）（非作者审）
+- 决定与偏离（确认）：NetProxy dfa0788 `src/defaults/config/singbox/config.json:49` `"strategy": "ipv4_only"`、默认无 fakeip 服务器，不需要 v6 池；kite 保留 IPv6 接管，用户已批准偏离。open-questions.md C3 节写了「决定 + NetProxy 引用 + 理由」，代码注释同。
+- 触发条件（确认，读码）：gen 的 `v6`（IPV6 选项或启用路径的 EBPF_*_IPV6）且 `dns.enable` 非 false、`enhanced-mode == fake-ip`、profile 未写（缺省 / 空串 / null）`fake-ip-range6` 时补；自己写的段照用。候选 4 个 /18 互不重叠，避开 fd00:c0c0::1、2001:db8:c0c0::1、fd53:696e:672d::/48 与 listener 的 `local.fake6`（单测逐一断言）。
+- 与 §250 的配合（确认）：补丁 0002 `listener_fake_ip_ranges` 要求顶层 `ipv6` 与 `dns.ipv6` 同开才给 v6 段；C3 的同一个 `v6` 也写进 `dns.ipv6`（单测 `c3_gen_adds_fake_ip_range6_with_ipv6_and_fake_ip` 断言 `dns.ipv6 == true`），两者条件一致，补出的段能传到 listener。
+- 与 §249 的配合（确认）：fc00::/18 ⊂ fc00::/7（私有前缀）；sing-box e04d310 `protocol/ebpf/action_policy.go:233-265` appendDestinationPolicy 先放私有 Pass 再放 FakeIP Intercept，按 LPM 更长的 /18 胜出，且 sing-ebpf 有 FakeIP 强制接管标志（`internal/core/cgroup_abi.go:55-56`）；§249 合入后 kite-bypass 也不再含 fc00::/7。所以默认 `bypass-private-address: true` 不会把假 v6 地址放行（确认读码；LPM 语义为推断，以真机 AAAA / 连接验证为准）。
+- 行为影响（推断）：25 份 IPv6 + fake-ip 金样 dns 末尾多一键，`full-ipv6-paths-off` 不变；双栈网络按 RFC 6724 fc00::/7 优先级 3 < IPv4 35，仍先走 IPv4 假地址；无 IPv6 网络下 AAAA 假地址主要配合 IPV6_FAKE 才有用。
+- C5（确认）：行为已存在，只补单测 `c5_fake6_without_local_ipv6_fails_generation`（本机路径关时不投影、不报错也断言了），引用 NetProxy runtime.go:150-154 与 core-ebpf inbound.rs:145-149。
+- 建议（推断，非阻断）：§250 跟进项「非 fake-ip 模式 + EBPF_FAKEIP_ICMP=reply 在 gen 提前报错」与 C5 同类，可在本分支或下一支补。
+- CI：run 53190249943 jobs=concordd 审查时 in_progress；金样改动必须由 build 作业验证。
+### 结论
+- **e24a240：可合**（确认；放行条件：含 build 的 run GREEN）。
+
+## §256 审查：Q1 产物 cgroup SO_MARK 探测挂载错误用 Go 文本（origin/fix/cgroup-mark-fallback 6fe7be0..5683283）（非作者审）
+- 上游核对（确认）：cilium-ebpf `link/link_other.go:58-61` `create link: %w`、`link/program.go:63-66` `attach program: %w`；Go errno 文本走 core_ebpf_probe::go_errno（已有，tc cgroup_attach_prod 同做法）。设备原文 `attach cgroup SO_MARK probe: Operation not permitted (os error 1)` 改为 `(create link: operation not permitted | attach program: operation not permitted)`，与 sing-ebpf 经 cilium 报出的一致，且两半文本不同后不再被 join 去重成一条。
+- errno 可达性（确认，读码）：`cilium_errno` 包成 `ErrnoMessage{code}`；`errno_of`（cgroup_attach.rs:275）、`error::errno`（error.rs:95-110）、bpf_permission.rs:164/227 都认 ErrnoMessage，`cgroup_link_unavailable` / `cgroup_multi_attach_unavailable` 的回退判断不受影响（单测断言）；`join_link_and_attach_errors` 改用 `errno_of` 取码。直接用 `raw_os_error` 的只剩 detach 路径（cgroup_attach.rs:150，prog_detach 未包装）与无关处。
+- gen 单测 `gen_device_socket_assign_settings_never_reach_cgroup`（确认）：按设备设置（带引号）断言 socket_assign、无 bypass-mark、fake6 写出——与主代理备注一致，没有编造 socket_assign → 探测的调用链。
+- 未完成（确认）：Q1 的 Q8（concord6 上挂本机 egress）尚无提交；§253 提到的 socket_assign 下 fake6 不应用仍是现状。
+- CI：run 53190158091（5683283）panel / concordd success，core / core-ebpf / core-ebpf-ext / build **cancelled**（同分支后续 dispatch 取消，release.yml:33-35 concurrency 按 ref cancel-in-progress）。
+### 结论
+- **5683283：可合**（确认；放行条件：同分支最新完整 run GREEN）。Q8 提交出来后另审。
