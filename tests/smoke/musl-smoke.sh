@@ -14,6 +14,16 @@ set -eu
 CORE=${1:?usage: musl-smoke.sh <concord> <concordd> [<repo root>]}
 DAEMON=${2:?usage: musl-smoke.sh <concord> <concordd> [<repo root>]}
 ROOT=${3:-$(cd "$(dirname "$0")/../.." && pwd)}
+# absolute paths: M2 runs the core from inside the scratch dir (cd), so a relative <concord>
+# such as smoke-bin/concord would no longer resolve there
+abspath() {
+    case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$(cd "$(dirname "$1")" && pwd)" "$(basename "$1")" ;;
+    esac
+}
+CORE=$(abspath "$CORE")
+DAEMON=$(abspath "$DAEMON")
 CTL=${SMOKE_CORE_CTL:-19090}
 MIXED=${SMOKE_CORE_MIXED:-17890}
 WAIT=${SMOKE_WAIT:-20}
