@@ -249,6 +249,8 @@ export interface Fake6Status {
   prefer: 'ipv4' | 'ipv6';
   /** the address the settings ask for (projected to the listener's local.fake6) */
   configured: string;
+  /** whether the generated profile carries local.fake6 (IPV6_FAKE=1 and the local path on) */
+  projected?: boolean;
 }
 export interface UserInfo {
   upload: number;

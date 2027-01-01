@@ -400,6 +400,13 @@ pub fn fake6_ok(v: &str) -> bool {
 
 /// The fake IPv6 address `concordd ebpf` passes to kited for these settings (FAKE6 when valid, else by
 /// FAKE6_PREFER).
+/// Whether gen writes `local.fake6`: IPV6_FAKE=1 and the local path on (gen.rs ebpf_listener writes
+/// local fields only for an enabled local path, so IPV6_FAKE=1 with EBPF_LOCAL_ENABLED=0 projects
+/// nothing). The status API (`fake6.projected`) and gen's warning share this one predicate.
+pub fn fake6_projected(ini: &Ini) -> bool {
+    ini.get("IPV6_FAKE") == "1" && ini.get("EBPF_LOCAL_ENABLED") == "1"
+}
+
 pub fn fake6_configured(ini: &Ini) -> String {
     let raw = ini.get("FAKE6");
     if !raw.is_empty() && fake6_ok(&raw) {
