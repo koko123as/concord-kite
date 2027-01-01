@@ -4424,3 +4424,4 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 
 ### 结论
 - **d10f424 / 963f9ad / 007e2b5：过，无须修**（确认）→ 并入批 64（预跑 jobs=all）。
+- 追加（同 §215）：c1 后推 5c8aea4（`CgroupLink::program_fd` 改 `Option<i32>`、MemoryLink 假 fd 改 1000+id、`with_runtime_fds` 以 `unwrap_or(-1)` 保持 −1=nil），与 c3b 48d2f7f 签名逐字一致以免两条 owner 分支冲突；纯签名重构，行为不变（确认）。**过，无须修** → 批 64 已按 007e2b5 预跑，5c8aea4 入批 65。
