@@ -4928,6 +4928,7 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 合并冲突（确认，merge-tree）：tests/entries/golden.txt 与 cgroup-mark-fallback、c6、batch76b 同行冲突（都改 settings.def / settings.ini 哈希）；CHANGELOG 同位追加。因哈希取决于合并后的文件内容，合并时不能取任一侧，须按合并后的 settings.def / settings.ini 用 sha256sum（派生 4 行按 set_ini 复算，迁移行看 CI）重写。
 ### 结论
 - **d2421af：问题**（确认）——补 tests/entries/golden.txt 上述 4 行哈希后重触发含 build 的 run，绿且 Integration tests（settings 金样）过后即可合；代码部分通过。
+- 补记（确认）：e3b299c 只改 tests/entries/golden.txt 上述 4 行，新值与本节复算 / CI 实得逐一相同。**e3b299c：有条件通过**——含 build 的 run 53196269574 绿（含 Integration tests 的 settings 金样）即可合。
 
 ## §263 审查：核心就绪前退出算启动失败、每次启动记自己的错误（origin/fix/life-start-exit @8badecf = a97f0ed + 8badecf，基于 4f7dcae）（非作者审）
 - 上游核对（确认，NetProxy dfa0788 `src/netproxyd/internal/host/`）：`lifecycle_process.go:103-104` 与 `:121-122` 就绪轮询里进程不在 → `service.core_exit`「sing-box 进程在就绪前退出」；`lifecycle.go:242-243` 先写 starting 态且错误为空、`:247-250` 就绪失败走 failServiceStart 并附 `checkpoint.failure` 日志证据；`lifecycle_diagnostics.go:158-178` coreFailureLine 只取 `FATAL[..]` / `FATAL ` / `panic: ` / `fatal error: `。commit 引用准确。
