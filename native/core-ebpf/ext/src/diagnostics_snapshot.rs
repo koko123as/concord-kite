@@ -145,8 +145,9 @@
 //!   [`TcConnWarnings`] per listener.
 //!
 //! Not wired yet (left at their zero value until their owners report them):
-//! - the kernel-runtime owners' own resources (R27 B 遗留): K1 snapshots which owners run, K2
-//!   lists each present one as unwired (`status: unknown` naming them), K3 runs the scan
+//! - the kernel-runtime owners' own resources other than the TC data plane's (R27 B 遗留; K4 wires
+//!   the TC one): K1 snapshots which owners run, K2 lists each other present one as unwired
+//!   (`status: unknown` naming them), K3 runs the scan
 //!   (`core_ebpf_tc::runtime_resources`) inside the S10 gate; a provider registered without owners
 //!   still answers [`OWNERS_NOT_WIRED`].
 
@@ -188,6 +189,7 @@ use core_ebpf_tc::runtime_resources::{
 };
 use core_ebpf_tc::runtime_resources_prod::ProdRuntimeKernel;
 use core_ebpf_tc::tc_conn::TcConnWarnings;
+use core_ebpf_tc::tc_start::TcRuntime;
 
 /// S10: the kernel-runtime error while no owner is handed in.
 pub const OWNERS_NOT_WIRED: &str = "kernel runtime owners not wired";
@@ -579,6 +581,24 @@ pub fn kernel_owner_resources(owners: &KernelOwners) -> Vec<RuntimeResources> {
         resources.push(missing);
     }
     resources
+}
+
+/// K4: an owner's resources as read when the owners were snapshotted.
+struct OwnerSnapshot(RuntimeResources);
+
+impl KernelRuntimeOwner for OwnerSnapshot {
+    fn runtime_resources(&self) -> RuntimeResources {
+        self.0.clone()
+    }
+}
+
+/// K4: the TC data plane as a kernel-runtime owner (diagnostics_api.go:84 `i.tcDataPlaneInstance()`,
+/// sing-ebpf runtime/api.go:55-72 `tcDataPlane.RuntimeResources`). Decision (参考
+/// `core_ebpf_tc::owner_resources` module docs; 理由: the plane has no lock of its own here, the
+/// interface lock is its `d.access`): its resources are read now, under the interface lock the
+/// caller holds, and the map scans run after that lock is released (K3).
+pub fn tc_owner(tc: &dyn TcRuntime) -> Arc<dyn KernelRuntimeOwner> {
+    Arc::new(OwnerSnapshot(tc.runtime_resources()))
 }
 
 /// K3: diagnostics_api.go:72-94 inside the gate: `observedAt` is read first, then the owners are
@@ -986,8 +1006,8 @@ impl ListenerRuntime {
     /// K1: diagnostics_api.go:81-93 — under the listener's locks, which owners run: the cgroup
     /// backend (`cgroupBackendInstance`), the TC data plane (`tcDataPlaneInstance`), the
     /// self-bypass, the process tracker (when it is a `kernelRuntimeOwner`) and the shared
-    /// packet-rewrite backend (`sharedBackendInstance`). None of them reports its resources in
-    /// this build yet (R27 B 遗留), so each present one is listed as unwired (K2).
+    /// packet-rewrite backend (`sharedBackendInstance`). The TC data plane reports its resources
+    /// (K4); the others do not yet (R27 B 遗留), so each present one is listed as unwired (K2).
     pub fn kernel_owners(&self) -> KernelOwners {
         let mut owners = KernelOwners::default();
         if let Some(interfaces) = &self.interfaces {
@@ -995,8 +1015,9 @@ impl ListenerRuntime {
             if i.cgroup.is_some() {
                 owners.unwired.push("cgroup");
             }
-            if i.tc.is_some() {
-                owners.unwired.push("tc");
+            // K4: the TC data plane reports its own resources (`i.tcDataPlaneInstance()`)
+            if let Some(tc) = &i.tc {
+                owners.wired.push(tc_owner(tc.as_ref()));
             }
         }
         if self.self_bypass.is_some() {
@@ -1331,6 +1352,75 @@ mod tests {
         assert_eq!(d.map_occupancy.error, format!("{OWNERS_NOT_WIRED}: cgroup, self_bypass"));
         assert_eq!(d.programs_error, d.map_occupancy.error);
         assert_eq!((d.programs[0].id, d.programs[0].type_.as_str()), (5, "SchedCLS"));
+    }
+
+    /// K4 — diagnostics_api.go:84 `i.tcDataPlaneInstance()`, sing-ebpf runtime/api.go:55-72: the
+    /// TC data plane is a wired owner whose programs and maps reach the scan; its resources are
+    /// read when the owner is taken (decision, see `tc_owner`).
+    #[test]
+    fn k4_tc_data_plane_is_a_wired_owner() {
+        use core_ebpf_tc::interfaces::TcDataPlaneOps;
+        use core_ebpf_tc::runtime_resources::RuntimeProgram;
+        use core_ebpf_tc::TcError;
+        use std::net::IpAddr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Plane(Arc<AtomicUsize>);
+        impl TcDataPlaneOps for Plane {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn health_check(&mut self, _: &str, _: &[String], _: &[IpAddr]) -> Result<bool, TcError> {
+                Ok(true)
+            }
+            fn repair_infrastructure(&mut self) -> Result<bool, TcError> {
+                Ok(false)
+            }
+            fn attachment_state_changed(&mut self, _: &str, _: &[String]) -> Result<bool, TcError> {
+                Ok(false)
+            }
+            fn attachment_diagnostics(&self) -> Option<Vec<EbpfAttachmentDiagnostics>> {
+                None
+            }
+            fn reconcile(&mut self, _: &str, _: &[String], _: &[IpAddr]) -> Result<(), TcError> {
+                Ok(())
+            }
+            fn update_host_addresses(&mut self, _: &[IpAddr]) -> Result<(), TcError> {
+                Ok(())
+            }
+            fn set_network_generation(&mut self, _: u32) -> Result<(), TcError> {
+                Ok(())
+            }
+        }
+        impl TcRuntime for Plane {
+            fn backend(&self) -> Option<Arc<core_ebpf_tc::backend::TcBackend>> {
+                None
+            }
+            fn close(&mut self) -> Result<(), TcError> {
+                Ok(())
+            }
+            fn as_ops(&mut self) -> &mut dyn TcDataPlaneOps {
+                self
+            }
+            fn runtime_resources(&self) -> RuntimeResources {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let mut r = RuntimeResources::default();
+                r.add_program(Ok(Some(RuntimeProgram {
+                    id: 9,
+                    name: "sb_tc_ingress".into(),
+                    program_type: 3,
+                    map_ids: vec![],
+                })));
+                r
+            }
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let owner = tc_owner(&Plane(reads.clone()));
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "read when the owner is taken");
+        let owners = move || KernelOwners { wired: vec![owner.clone()], unwired: vec![] };
+        let d = inspect_kernel_owners(&CancelToken::default(), &ProdRuntimeKernel, owners);
+        assert_eq!((d.map_occupancy.status.as_str(), d.map_occupancy.error.as_str()), ("pass", ""));
+        assert_eq!((d.programs[0].id, d.programs[0].type_.as_str()), (9, "SchedCLS"));
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "the scan reads the snapshot, not the plane");
     }
 
     /// K1 — diagnostics_api.go:81-93 over a listener with nothing running: no owner.
