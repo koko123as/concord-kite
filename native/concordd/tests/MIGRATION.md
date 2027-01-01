@@ -740,3 +740,26 @@ reF1nd/sing-box e04d310 运行期只调 `UpdateLocalDestinationDecisions` / `Upd
 | `config` `ruleset_retry::tests::policy_error_displays_its_message_and_starts_recoverable` | `PolicyError` 的 Display 与初始 recoverable | 无（类型退役）；`policy_outcomes_are_the_three_retry_results` 保留 |
 | `config` `tc_flags_tests::dynamic_update_keeps_static_bits` | c897f17 `tcDynamicPolicyFlags` 只改动态位 | 无（函数退役） |
 | `abi` `policy_vector::tests::dynamic_flags_match_upstream_mask` | `TC_DYNAMIC_POLICY_FLAGS` 掩码 | 无（常量退役） |
+
+## core-ebpf：退役 r9 kited 库 `concord-core-ebpf` + `common/` + `ebpf/`（wip/feat/r30-c1-root-retire，第三十轮 c1，交审查）
+
+决定：删（docs/integration-ext-plan.md §2 第 7 条、G0 protocol.md §14）。删前确认无人依赖：核心的 `Cargo.lock`（补丁 0005 段）
+无 `concord-core-ebpf` / `core-ebpf-common`，ext 的 `Cargo.toml` 与源码不引用它；concordd 只依赖 `core-ebpf-config`；xtask、
+core-patches、脚本无路径引用。唯一残留 `native/concordd/src/fake6.rs` 以 `include_str!` 读 `common/src/lib.rs` 的
+`REDIRECTED6 = 14`、`FAKE6_DROP = 17`，改为本地常量（值不变，`fake6::tests::stat_indices_from_kited` 原样保留并通过）。
+CI：release.yml core 作业删「eBPF object (aarch64)」「Inspect the eBPF object」，对象检查不再带 `--core`；core-ebpf 作业删
+「Build (eBPF object via build.rs)」、`rustfmt ebpf/src/main.rs`、对象检查的 `--core` 与 artifact 里的旧对象；emulator.yml 删
+`ebpf/` 的编译与 `CORE_EBPF_BPF_OBJ`（模拟器用的 `tc.o` / `shared_network.o` / `icmp_echo_reply.o` 等出自 `ebpf-progs/`，不受影响）；
+`tools/bpf-golden.sha256` 删 `core-ebpf.bpf.o` 行。
+
+| 退役用例 | 原锁定的行为 | 去向 |
+|---|---|---|
+| `stackcheck::tests::selfbypass_golden_images_have_no_r11_and_no_reads_of_unwritten_stack` | asm 的 34 个 self-bypass / process-tracker 金样无 r11、无读未写栈 | 原样迁到 `xtask/src/stackcheck.rs` 同名用例（concordd 作业的 `cargo xtask` 单测） |
+| `stackcheck::tests::{written_then_read_is_clean, read_of_unwritten_bytes_is_reported, a_byte_written_on_one_path_only_is_unwritten, helpers_through_a_derived_stack_pointer, getsockopt_writes_its_optval, bpf_to_bpf_calls_and_unknown_sizes, spilled_stack_pointer_is_followed}` | 栈检查分析本身 | `xtask/src/stackcheck.rs` 已有同名同体用例（xtask 是同一分析的副本） |
+| `stackcheck::tests::{embedded_object_has_no_reads_of_unwritten_stack, embedded_cgroup_programs_have_no_reads_of_unwritten_stack}` | 根 crate 嵌入的旧单对象 `core-ebpf.bpf.o` 无读未写栈 | 无（对象随 `ebpf/` 退役）；现行对象（ebpf-progs 21 个 + loader fixtures）由 `tools/bpf-objects-check.sh` 的 `xtask stackcheck --functions` 检查 |
+| `fake6::tests::fake_address_rules` | fake6 地址规则（根 crate 只转调 `core_ebpf_config::inbound::fake6_addr_ok`） | 原样迁到 `config` `inbound::tests::fake6_address_rule_cases` |
+| `fake6::tests::{real_global_addresses, tables_of_networks_without_ipv6, plain_linux_main_table_and_down_links, cleanup_removes_exactly_what_was_added, ula_fake_address, permanent_errors}` | kited 的 dummy 网卡 / 每网络默认路由 | 无（kited 数据面退役；现行 fake6 路由由 runtime-core / tc 侧实现，不在本库） |
+| `config::tests::*`（10 个：`local_plane_in_the_section` … `a_bad_direct_file_leaves_both_lists_out`） | 顶层 `ebpf:` 段解析、reload 判定、direct-cn 文件 | 无（顶层 `ebpf:` 段已不存在，AGENTS.md；listener 配置由 `config` crate `options` / `inbound` / `factory` 用例覆盖） |
+| `lib.rs` tests（14 个：`cgroup_plane_options`、`cgroup_feature_line`、`defaults_match_concord_kite`、`flags`、`direct_tables_*`、`cn_exclude_file_from_the_section`、`direct_changes_are_compared_per_family`、`direct_cn_falls_back_to_the_bypass_list`、`a_missing_direct_file_never_fails_the_options`、`backoff_and_pace`、`repeated_log_lines_are_held_back`、`stale_exit_flag`、`bad_flags`） | kited 命令行 / 选项 / 日志限流 | 无（kited 进程与其参数退役） |
+| `steer::tests::*`（10 个）、`sys::tests::*`（10 个）、`netlink::tests::*`（6 个）、`cgroup::tests::*`（4 个）、`caps::tests::*`（5 个）、`cidr::tests::*`（6 个）、`cnx::tests::*`（3 个）、`probe::tests::probe_reports_the_capabilities`、`sink::tests::events_keep_kiteds_shape_and_the_last_32` | kited 的 tc filter / 网卡选择 / netlink / cgroup 挂载 / 能力探测 / CIDR / CN 表 / 事件 | 无（kited 数据面退役；现行对应实现各有用例：tc filter 与 slot → `tc`，cgroup 挂载 → `config::cgroup_mount`，能力探测 → `probe`，CIDR 前缀 → `config::prefix`——推断为同意图，未逐条比对） |
+| `tests/settings.rs` 检查「core-ebpf: DEFAULT_BYPASS generated from settings.def」（`native/core-ebpf/build.rs` 含 `settings.def`） | 保留地址表没有第二份拷贝 | 同处改为检查 `native/core-ebpf/build.rs` 与 `src/` 不存在（根 crate 的第二个消费者已退役；kite-bypass 读 RESERVED4/6 的检查不变） |

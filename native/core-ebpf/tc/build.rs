@@ -1,8 +1,7 @@
 //! N3 (docs/next-gaps/06 N3): embeds the TC objects (`BPFGen.LoadTC` / `LoadTCStorage` /
 //! `LoadPrivateLookup`) when `CORE_EBPF_TC_OBJ_DIR` names a directory holding `tc.o`,
-//! `tc_storage.o` and `private_lookup.o` (built from ../ebpf-progs by CI, as the root crate takes
-//! `CORE_EBPF_BPF_OBJ`). Without it `built_in_tc_objects()` is `None` and a production TC start
-//! fails at PrepareTC (`TC_OBJECTS_UNAVAILABLE`); no nightly or bpf-linker is needed here.
+//! `tc_storage.o` and `private_lookup.o` (built from ../ebpf-progs by CI). Without it
+//! `built_in_tc_objects()` is `None` and a production TC start fails at PrepareTC (`TC_OBJECTS_UNAVAILABLE`); no nightly or bpf-linker is needed here.
 use std::{env, fs, path::PathBuf};
 
 include!("build_gen.rs");

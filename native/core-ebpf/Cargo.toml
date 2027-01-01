@@ -1,33 +1,14 @@
-[package]
-name = "concord-core-ebpf"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-or-later"
-description = "Concord TProxy (concord-kite) eBPF data plane as a library for the concord core: tc steering into its tproxy listener"
-publish = false
-
-[lib]
-name = "concord_core_ebpf"
-
-[dependencies]
-aya = { version = "0.16", default-features = false }
-core-ebpf-common = { path = "common", features = ["user"] }
-# the fake6 address rule (fake6::fake_addr_ok) is the listener config's
-core-ebpf-config = { path = "config" }
-libc = "0.2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
-# sink::log_line without a log file: concord has a tracing subscriber and no `log` bridge
-tracing = { version = "0.1", default-features = false, features = ["std"] }
-
-[dev-dependencies]
-serde_yaml = "0.9"
-
+# The native/core-ebpf workspace: the crates the concord core's eBPF inbound is built from (ext/
+# links them into the core, native/core-patches 0005). No root package: the r9 kited library that
+# was here (concord-core-ebpf, with common/ and the bpfel program ebpf/) was retired in r30, see
+# native/concordd/tests/MIGRATION.md.
+#
 # Independent of the module's other crates (concordd, xtask) and of the concord core, which
-# depends on it by path. The eBPF programs (ebpf/) have their own workspace and are built for
-# bpfel-unknown-none by build.rs; ebpf-progs/ (aya-ebpf programs) is its own workspace too. ext/
-# (the extensions the core installs) depends on the core itself and is only built inside it.
+# depends on its crates by path. ebpf-progs/ (aya-ebpf programs, built for bpfel-unknown-none by
+# CI) is its own workspace. ext/ (the extensions the core installs) depends on the core itself and
+# is only built inside it.
 [workspace]
-members = [".", "common", "config", "probe", "runtime-core", "selfbypass", "abi", "asm", "loader", "tools", "maps", "udp-nat", "tc"]
-exclude = ["ebpf", "ebpf-progs", "ext"]
+# what the retired edition-2021 root package implied; a virtual manifest has to say it
+resolver = "2"
+members = ["config", "probe", "runtime-core", "selfbypass", "abi", "asm", "loader", "tools", "maps", "udp-nat", "tc"]
+exclude = ["ebpf-progs", "ext"]

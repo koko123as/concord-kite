@@ -1,4 +1,0 @@
-# KITED_DIRECT4/6 are BTF map definitions (map-of-maps needs the inner template from BTF):
-# bpf-linker must emit BTF, and BTF needs debug info.
-[target.bpfel-unknown-none]
-rustflags = ["-C", "debuginfo=2", "-C", "link-arg=--btf"]

@@ -29,7 +29,7 @@
 终端 / 模块管理器入口（customize.sh、service.sh、action.sh、uninstall.sh） → bin/concordd（命令组）
 concordd → bin/concord tools ebpf status --json（只读预检；面板 eBPF 诊断的数据源）
 concordd ← rtnetlink / nl80211 事件（只读，仅 Wi-Fi 策略开启时；判定实际出口后经 Clash API 切模式）
-concord 核心 ─ listeners: [type: ebpf] → concord-core-ebpf（local: cgroup / socket_assign；shared: socket_assign / packet_rewrite）
+concord 核心 ─ listeners: [type: ebpf] → concord-core-ebpf-ext（local: cgroup / socket_assign；shared: socket_assign / packet_rewrite）
            ─ 扩展点补丁（listener 工厂、engine hooks、socket 注册、诊断、预检子命令、listener 级 dns-hijack）
 concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qjs（只跑覆写脚本）
 ```
@@ -37,7 +37,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 - `bin/concordd`（Rust，`native/concordd`）是模块唯一的原生管理宿主：面板 HTTP API、核心启停、订阅 /
   Geo 自动更新（`concordd profile` / `concordd geo`）、设置（`concordd settings`）、配置生成
   （`concordd gen`）、模块 / 核心升级（`concordd update`）。终端、面板和模块管理器的入口最终都落到它。
-- 数据面只有 eBPF，代码在 `native/core-ebpf`（crate `concord-core-ebpf`），逐文件对照 reF1nd/sing-box
+- 数据面只有 eBPF，代码在 `native/core-ebpf`（核心经 `ext/`，crate `concord-core-ebpf-ext`，链接 config / runtime-core / tc / selfbypass / udp-nat 等 crate），逐文件对照 reF1nd/sing-box
   `reF1nd-testing-next`（`8fcc403`）的 `protocol/ebpf/*`、`route/network_ebpf.go`、
   `common/dialer/ebpf_self_bypass_linux.go`、`internal/ebpfcleanup`、`box_ebpf_cleanup.go` 与
   reF1nd/sing-ebpf（`c897f17c110c`）移植。内核对象名照 sing-ebpf 运行时分配；旧 kited 的 `kited_*`、
@@ -113,7 +113,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 源码：
 
 - `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`geo`（Geo 数据库更新）、`service`（核心启停、应用 / 重载 / 回滚、诊断、动作按钮，`concordd service`）、`web`（守护进程自身启停、`concordd web`）、`supervisor`（跟踪核心进程：记录退出原因，不清理、不重启）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`module`（模块管理器入口：安装、开机、卸载）、`ebpf`（执行 `concord tools ebpf status --json` 并展示，`concordd ebpf status|diag`）、`wifi`（Wi-Fi 自动切换，按 NetProxy wifi-policy；名称由 B3 定）、`apps`（包名 → 各安卓用户 uid，`concordd apps`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
-- `native/core-ebpf/`：eBPF 入站库（`concord-core-ebpf` + `common/`，`ebpf/` 是 bpfel 程序，独立 workspace），逐文件对应 sing-box `protocol/ebpf` 与 sing-ebpf；核心经补丁以 `kite/core-ebpf` 链接并通过扩展点注册 `type: ebpf` 工厂。concordd 不再依赖它（r9 只为 `Ebpf::cleanup`，随崩溃清理删除）。`docs/ebpf-config.md` 写 listener 字段与行为。
+- `native/core-ebpf/`：eBPF 入站库（无根 package 的 workspace：config、probe、runtime-core、selfbypass、abi、asm、loader、tools、maps、udp-nat、tc；`ebpf-progs/` 是 bpfel 程序，独立 workspace；`ext/` 只在核心里编。r9 kited 库 `concord-core-ebpf` + `common/` + `ebpf/` 已于 r30 退役，见 `native/concordd/tests/MIGRATION.md`），逐文件对应 sing-box `protocol/ebpf` 与 sing-ebpf；核心经补丁以 `kite/core-ebpf` 链接并通过扩展点注册 `type: ebpf` 工厂。concordd 不再依赖它（r9 只为 `Ebpf::cleanup`，随崩溃清理删除）。`docs/ebpf-config.md` 写 listener 字段与行为。
 - `files/scripts/`：只有数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`），没有 Shell；四个入口脚本在仓库根目录（打包进模块目录）。
 - `panel/`：面板源码，构建产物进 `files/run/ui`。
 - `native/concordd/tests/`：concordd 的集成测试（cargo，跑构建出的二进制：设置、锁、静态检查、配置生成、订阅、Geo、启停、面板 API 契约、看守与时限、数据面、面板端到端），共用部分在 `tests/common/`（计数与断言、多调用桩 `concord-stub`、网络对端替身、测试 APK、YAML 比较）；`tests/`：它们的 golden 与 fixture，以及唯一的 Shell 测试 `tests/entries.sh`（模块管理器入口）；`native/*/src` 内为 Rust 单元测试。

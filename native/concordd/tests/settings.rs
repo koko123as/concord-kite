@@ -318,10 +318,12 @@ fn settings() {
         "concordd gen: no hard-coded reserved list (outside its unit tests)",
         "concordd gen hard-codes a reserved prefix",
     );
-    c.has(
-        &repo.join("native/core-ebpf/build.rs"),
-        "settings.def",
-        "core-ebpf: DEFAULT_BYPASS generated from settings.def",
+    // the other consumer, the r9 kited library's build.rs (DEFAULT_BYPASS from settings.def), was
+    // retired with that library in r30 (MIGRATION.md): no second copy of the reserved lists
+    c.check(
+        !exists(repo.join("native/core-ebpf/build.rs")) && !exists(repo.join("native/core-ebpf/src")),
+        "core-ebpf: no root package keeping its own default bypass list (kited library retired)",
+        "native/core-ebpf has a root package again",
     );
     c.check(
         read(repo.join("native/concordd/src/module.rs")).contains("crate::settings::migrate_file("),

@@ -3,8 +3,8 @@
 //! 1. tools/core.lock names the upstream repository and commit (`repo=`, `commit=`, `version=`).
 //! 2. The source: a shallow fetch of exactly that commit into $CORE_SRC_DIR (default
 //!    target/core-src; reused when it already is that commit with these patches applied), the
-//!    module's eBPF crate copied in as kite/core-ebpf when native/core-ebpf exists (without its
-//!    ebpf/, target/, Cargo.lock), then every native/core-patches/*.patch in name order with
+//!    module's eBPF crates copied in as kite/core-ebpf when native/core-ebpf exists (without its
+//!    ebpf-progs/, target/, Cargo.lock), then every native/core-patches/*.patch in name order with
 //!    `git apply`. A patch that does not apply stops the build with the patch's name, the commit
 //!    and git's reason.
 //! 3. `--prepare` stops here (CI runs it first; it is also how a new commit is tried).
@@ -92,7 +92,7 @@ pub fn parse_lock(text: &str) -> Result<Lock, String> {
     Ok(lock)
 }
 
-/// What goes into kite/core-ebpf: the crate without its eBPF programs (ebpf/, ebpf-progs/), build
+/// What goes into kite/core-ebpf: the workspace without its eBPF programs (ebpf-progs/), build
 /// output and lockfile.
 fn crate_files(root: &Path) -> Vec<PathBuf> {
     fn walk(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
@@ -103,10 +103,7 @@ fn crate_files(root: &Path) -> Vec<PathBuf> {
             let name = e.file_name();
             let r = rel.join(&name);
             if rel.as_os_str().is_empty()
-                && matches!(
-                    name.to_str(),
-                    Some("target" | "ebpf" | "ebpf-progs" | "Cargo.lock" | ".gitignore" | "dist")
-                )
+                && matches!(name.to_str(), Some("target" | "ebpf-progs" | "Cargo.lock" | ".gitignore" | "dist"))
             {
                 continue;
             }
@@ -386,8 +383,11 @@ mod tests {
             assert!(fs::read_to_string(&p).unwrap().contains("diff --git"), "{}", p.display());
         }
         let files = crate_files(&root.join("native/core-ebpf"));
-        assert!(files.iter().any(|f| f == Path::new("src/lib.rs")));
-        assert!(!files.iter().any(|f| f.starts_with("ebpf") || f.starts_with("ebpf-progs") || f.starts_with("target")));
+        // the crates the core links (ext and what it depends on); no root package since r30
+        for f in ["Cargo.toml", "ext/src/lib.rs", "tc/src/lib.rs", "runtime-core/Cargo.toml"] {
+            assert!(files.iter().any(|x| x == Path::new(f)), "{f}");
+        }
+        assert!(!files.iter().any(|f| f.starts_with("ebpf-progs") || f.starts_with("target")));
     }
 
     #[test]

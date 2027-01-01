@@ -393,8 +393,7 @@ pub const FAKE6_DOC: &str = "2001:db8:c0c0::1";
 
 /// An IPv6 address that can be the fake source (`local.fake6`): not ::/96, ::ffff:0:0/96, link-local,
 /// multicast, or real global (2000::/3 outside 2001:db8::/32). One rule with the listener config's
-/// `local.fake6` check and the core (`concord_core_ebpf` `fake6::fake_addr_ok`):
-/// `core_ebpf_config::inbound::fake6_addr_ok`, so settings never accept an address the core refuses.
+/// `local.fake6` check: `core_ebpf_config::inbound::fake6_addr_ok`, so settings never accept an address the core refuses.
 pub fn fake6_ok(v: &str) -> bool {
     v.parse::<std::net::Ipv6Addr>().is_ok_and(|a| core_ebpf_config::inbound::fake6_addr_ok(&a).is_ok())
 }

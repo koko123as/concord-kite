@@ -14,7 +14,7 @@ libc = "0.2"
 saphyr-parser = "=0.5.0"
 # the one fake6 address rule (settings::fake6_ok), shared with the listener config and the core:
 # core_ebpf_config::inbound::fake6_addr_ok (pure Rust, no build script). (concord-core-ebpf went
-# with the daemon's Ebpf::cleanup in b3 step 5.)
+# with the daemon's Ebpf::cleanup in b3 step 5 and was retired from native/core-ebpf in r30.)
 core-ebpf-config = { path = "../core-ebpf/config" }
 
 # the tests' stand-in for the phone's programs (ip, iptables, tc, the sanitize core...), one
