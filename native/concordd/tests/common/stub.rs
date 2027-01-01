@@ -215,7 +215,12 @@ fn api_service(args: &[String]) -> i32 {
             return 127;
         }
         "status" => out(if running.exists() { "running pid 4242\n" } else { "stopped\n" }),
-        "apply" => out("SAVED 核心未运行，启动时生效\n"),
+        // BUG-1: `$STUB_DIR/apply.reject` answers like a hot reload whose listeners did not start
+        "apply" => out(if flag("apply.reject") {
+            "REJECTED 核心已接受配置，但监听器没有启动：stub（已回退到上一份配置）\n"
+        } else {
+            "SAVED 核心未运行，启动时生效\n"
+        }),
         "start" | "restart" => {
             let _ = fs::write(&running, "");
             out("core started\n")

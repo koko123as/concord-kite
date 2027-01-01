@@ -535,6 +535,19 @@ esac
             "settings: EBPF_LOCAL_BYPASS_CN not written",
         );
         c.has(&calls, "service apply", "settings: EBPF_LOCAL_BYPASS_CN change re-generates the profile");
+        // BUG-1 (NetProxy host/config.go:326 → config_transaction.go:337-383 restore): a regen
+        // write whose hot reload is REJECTED (listeners did not start) puts settings.ini back
+        let ini_b1 = read(&ini);
+        write(&calls, "");
+        write(t.join("apply.reject"), "");
+        a.post(&mut c, "settings-apply-rejected", &q("a=settings"), "EBPF_LOCAL_BYPASS_CN=1\nSUB_UA=b1-ua");
+        let _ = std::fs::remove_file(t.join("apply.reject"));
+        c.has(&calls, "service apply", "settings: BUG-1 regen write applies");
+        c.check(
+            read(&ini) == ini_b1,
+            "settings: BUG-1 rejected apply restores settings.ini",
+            "settings: BUG-1 settings.ini kept the rejected write",
+        );
         // WIFI_BLACKLIST (was WIFI_DIRECT_SSIDS): no quote / $ / backtick / backslash (settings.ini
         // quotes it), 32 bytes per SSID; a change neither regenerates nor touches the data plane
         // (the Wi-Fi policy is woken and reads it)
