@@ -115,6 +115,7 @@ pub mod release_queue;
 pub mod routing;
 pub mod routing_netlink;
 pub mod rtnl_monitor;
+pub mod selection_registry;
 pub mod shared_backend;
 pub mod shared_backend_ops;
 pub mod shared_backend_prod;

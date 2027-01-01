@@ -165,6 +165,8 @@ pub fn cgroup_runtime_state(
         socket_release_supported: probes.socket_release,
         sk_storage: probes.sk_storage,
         coarse_time_supported: probes.coarse_time,
+        sk_storage_probed: probes.sk_storage,
+        coarse_time_probed: probes.coarse_time,
         getpeername4_supported: getpeername.0,
         getpeername6_supported: getpeername.1,
         instance_slot,

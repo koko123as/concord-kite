@@ -115,6 +115,13 @@ pub struct RecoverySweepStore {
     removed: u32,
 }
 
+impl RecoverySweepStore {
+    /// `b.recovery.scratch.lookupSupport` as a mode (cgroup_runtime.go:126 `recovery_batch`).
+    pub fn lookup_mode(&self) -> core_ebpf_maps::SupportMode {
+        self.scratch.lookup_support.mode()
+    }
+}
+
 /// `MapUsage`
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MapUsage {

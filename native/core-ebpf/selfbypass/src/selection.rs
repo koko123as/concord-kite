@@ -66,20 +66,32 @@ impl BackendSelection {
     }
     /// model.go::BackendSelection.Reject
     pub fn reject(&mut self, candidate: &str, stage: &str, reason: &str, err: Option<&io::Error>) {
+        let text = err.map(|e| e.to_string());
+        self.reject_text(candidate, stage, reason, text.as_deref());
+    }
+    /// model.go::BackendSelection.Reject with the error already rendered (`err.Error()`); `None`
+    /// is a nil error. For owners that keep only the error text of a rejection.
+    pub fn reject_text(&mut self, candidate: &str, stage: &str, reason: &str, err: Option<&str>) {
         self.fallback_reason = reason.into();
         if self.fallback_attempts.len() >= MAX_FALLBACK_ATTEMPTS {
             return;
         }
-        self.fallback_attempts.push(new_fallback_attempt(candidate, stage, reason, err));
+        self.fallback_attempts.push(new_fallback_attempt_text(candidate, stage, reason, err));
     }
 }
 
 /// model.go::NewFallbackAttempt / fallbackAttempt: whitespace collapsed, detail bounded to
 /// [`MAX_FALLBACK_DETAIL`] bytes on a char boundary plus `...`.
 pub fn new_fallback_attempt(candidate: &str, stage: &str, reason: &str, err: Option<&io::Error>) -> FallbackAttempt {
+    let text = err.map(|e| e.to_string());
+    new_fallback_attempt_text(candidate, stage, reason, text.as_deref())
+}
+
+/// model.go::fallbackAttempt over `err.Error()` (`None` is a nil error).
+pub fn new_fallback_attempt_text(candidate: &str, stage: &str, reason: &str, err: Option<&str>) -> FallbackAttempt {
     let mut detail = String::new();
     if let Some(e) = err {
-        detail = e.to_string().split_whitespace().collect::<Vec<_>>().join(" ");
+        detail = e.split_whitespace().collect::<Vec<_>>().join(" ");
         if detail.len() > MAX_FALLBACK_DETAIL {
             let mut end = MAX_FALLBACK_DETAIL;
             while !detail.is_char_boundary(end) {

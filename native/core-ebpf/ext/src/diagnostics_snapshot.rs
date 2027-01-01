@@ -111,7 +111,11 @@
 //!   attachment with mechanism `cgroup` (:157-165).
 //! - C3 the local bypass rule-set scope reports a `cgroup` backend state while a cgroup backend is
 //!   published (:294-296).
-//! - The `cgroup.` selections (:103) stay absent: decision in `core_ebpf_tc::cgroup_diagnostics`.
+//! - SH1 (M5, c1 r27) with a running shared packet-rewrite backend its selections (the four policy
+//!   batch entries, `core_ebpf_tc::selection_registry` SR7) are added under `shared_rewrite.`
+//!   (:383-384); none without one (Go's nil).
+//! - C4 (M5, c1 r27) the cgroup backend's selections (`core_ebpf_tc::cgroup_diagnostics` CD7–CD9)
+//!   are added under `cgroup.` before the closed check (:103); a closed or absent backend has none.
 //!
 //! The cgroup counter sample (diagnostics_snapshot.go:333-375, recordCounterSample :491-507):
 //! - CS1 with a published cgroup backend one `cgroup` sample is appended after the admission
@@ -141,7 +145,6 @@
 //!   [`TcConnWarnings`] per listener.
 //!
 //! Not wired yet (left at their zero value until their owners report them):
-//! - the `cgroup.` selections (:103; decision in `core_ebpf_tc::cgroup_diagnostics`);
 //! - the kernel-runtime owners (S10, [`OWNERS_NOT_WIRED`]).
 
 use std::sync::{Arc, Mutex};
@@ -242,6 +245,9 @@ pub struct RuntimeView {
     pub cgroup: Option<CgroupDiagnostics>,
     /// CR1–CR5: the other counter sources (`crate::diagnostics_counters`, :379-446).
     pub counters: crate::diagnostics_counters::CounterReads,
+    /// SH1: `sharedRewriteBackend.Selections()` (None: no running shared packet-rewrite backend,
+    /// Go's nil) (:383-384; `core_ebpf_tc::selection_registry` SR7).
+    pub shared_rewrite_selections: Option<core_ebpf_selfbypass::selection::BackendSelections>,
     /// LE1: the newest warning-limiter record (diagnostics_snapshot.go:171-203).
     pub last_error: RecordedWarning,
 }
@@ -265,6 +271,7 @@ impl Default for RuntimeView {
             shared_reconcile_failures: 0,
             cgroup: None,
             counters: Default::default(),
+            shared_rewrite_selections: None,
             last_error: None,
         }
     }
@@ -353,6 +360,10 @@ pub fn apply_cgroup_diagnostics(
     cgroup: Option<&CgroupDiagnostics>,
     attachments: &mut Vec<EbpfAttachmentDiagnostics>,
 ) {
+    // C4: diagnostics_snapshot.go:102-103, before `if !cgroup.Closed`
+    if let Some(c) = cgroup {
+        append_backend_selections(&mut d.selections, "cgroup.", &c.selections);
+    }
     let Some(c) = cgroup.filter(|c| !c.closed) else { return };
     d.local.cgroup_attach_mode = c.attach_mode.clone();
     d.udp.cleanup_mode = c.udp.cleanup_mode.clone();
@@ -431,6 +442,10 @@ pub fn build_snapshot_sampled(
     }
     // diagnostics_tc_extra.rs X1-X8 (:127, :205-281)
     crate::diagnostics_tc_extra::apply(&mut d, view.tc.as_ref(), &view.tc_extra);
+    // SH1: diagnostics_snapshot.go:383-384
+    if let Some(states) = &view.shared_rewrite_selections {
+        append_backend_selections(&mut d.selections, "shared_rewrite.", states);
+    }
     // K5: diagnostics_snapshot.go:378 `i.counters.snapshot()` (counters.go:49)
     d.counters.shared_reconcile_failures = view.shared_reconcile_failures;
     let (l, s) = (view.local_bypass_rule_set, view.shared_bypass_rule_set);
@@ -691,6 +706,11 @@ pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socke
         shared_reconcile_failures: parts.shared_reconcile_failures,
         cgroup: parts.cgroup,
         counters: parts.counters,
+        // SH1: selection.go:134-146 over the running shared packet-rewrite backend
+        shared_rewrite_selections: core_ebpf_tc::selection_registry::shared_rewrite_selections(
+            parts.shared_rewrite_backend,
+            core_ebpf_tc::selection_registry::PolicyBatchModes::current(),
+        ),
         last_error: parts.last_error,
     }
 }
@@ -1031,7 +1051,61 @@ mod tests {
                 release_program: "sb_ebpf_rel_notify".into(),
                 ..Default::default()
             },
+            selections: Default::default(),
         }
+    }
+
+    /// SH1 — diagnostics_snapshot.go:383-384 with selection.go:134-146: a running shared
+    /// packet-rewrite backend adds its four policy entries under `shared_rewrite.`; none otherwise.
+    #[test]
+    fn sh1_shared_rewrite_selections_are_prefixed() {
+        let s = spec(DataPlaneKind::Disabled, DataPlaneKind::PacketRewrite);
+        let running = RuntimeParts { shared_rewrite_backend: true, ..Default::default() };
+        let d = build_snapshot(&s, "", runtime_view(running, false, false));
+        assert_eq!(
+            d.selections.keys().collect::<Vec<_>>(),
+            [
+                "shared_rewrite.policy_cidr_delete_batch",
+                "shared_rewrite.policy_cidr_update_batch",
+                "shared_rewrite.policy_mac_update_batch",
+                "shared_rewrite.policy_uid_update_batch"
+            ]
+        );
+        assert_eq!(d.selections["shared_rewrite.policy_cidr_update_batch"].requested, "batch");
+        let d = build_snapshot(&s, "", runtime_view(RuntimeParts::default(), false, false));
+        assert!(d.selections.is_empty());
+    }
+
+    /// C4 — diagnostics_snapshot.go:102-103, :472-484: the cgroup backend's selections under
+    /// `cgroup.`, whatever the local data plane; none from a closed backend (Go's nil selections).
+    #[test]
+    fn c4_cgroup_selections_are_prefixed() {
+        let mut running = running_cgroup();
+        let mut attachment =
+            core_ebpf_selfbypass::selection::BackendSelection { requested: "bpf_link".into(), ..Default::default() };
+        attachment.reject_text("bpf_link", "attach", "bpf_link_unavailable", Some("EINVAL"));
+        attachment.activate("prog_attach_multi", "attach");
+        running.selections.insert("cgroup_attachment".into(), attachment);
+        running.selections.insert(
+            "recovery_consume".into(),
+            core_ebpf_selfbypass::selection::selected_backend("lookup_and_delete", "lookup_only", "operation", true),
+        );
+        for local in [DataPlaneKind::Cgroup, DataPlaneKind::SocketAssign] {
+            let view = RuntimeView { cgroup: Some(running.clone()), ..Default::default() };
+            let d = build_snapshot(&spec(local, DataPlaneKind::Disabled), "", view);
+            assert_eq!(
+                d.selections.keys().collect::<Vec<_>>(),
+                ["cgroup.cgroup_attachment", "cgroup.recovery_consume"]
+            );
+            let a = &d.selections["cgroup.cgroup_attachment"];
+            assert_eq!((a.selected.as_str(), a.verified), ("prog_attach_multi", true));
+            assert_eq!(a.fallback_attempts[0].detail, "EINVAL");
+            assert_eq!(d.selections["cgroup.recovery_consume"].selected, "lookup_only");
+        }
+        let closed = CgroupDiagnostics { closed: true, selections: Default::default(), ..running };
+        let s = spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled);
+        let d = build_snapshot(&s, "", RuntimeView { cgroup: Some(closed), ..Default::default() });
+        assert!(d.selections.is_empty());
     }
 
     /// C1, C2 — diagnostics_snapshot.go:102-118, :157-165: a running cgroup backend makes a local

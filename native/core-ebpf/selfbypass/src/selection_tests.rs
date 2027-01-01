@@ -45,3 +45,22 @@ fn fallback_detail_is_bounded_on_char_boundary() {
     assert_eq!(selected_backend("x", "y", "z", true).selected, "y");
     assert_eq!(selected_backend("x", "y", "z", true).probed, "unknown");
 }
+
+/// model.go:68-74 Reject and :90-103 fallbackAttempt over the rendered error text: the same
+/// bounding and whitespace collapse as the `error` form, `None` (a nil error) has no detail.
+#[test]
+fn reject_text_matches_the_error_form() {
+    let text = format!("x  y\t{}", "z".repeat(400));
+    let mut by_error = BackendSelection::default();
+    by_error.reject("c", "s", "r", Some(&io::Error::other(text.clone())));
+    let mut by_text = BackendSelection::default();
+    by_text.reject_text("c", "s", "r", Some(&text));
+    assert_eq!(by_error, by_text);
+    let nil = new_fallback_attempt_text("c", "s", "r", None);
+    assert_eq!(nil.detail, "");
+    for _ in 0..MAX_FALLBACK_ATTEMPTS + 2 {
+        by_text.reject_text("c", "s", "last", None);
+    }
+    assert_eq!(by_text.fallback_attempts.len(), MAX_FALLBACK_ATTEMPTS);
+    assert_eq!(by_text.fallback_reason, "last");
+}

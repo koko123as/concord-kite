@@ -25,17 +25,31 @@
 //! - CD6 the recovery consume mode names the probed `BPF_MAP_LOOKUP_AND_DELETE_ELEM` support:
 //!   `lookup_and_delete`, `lookup_only`, `unknown` (:186-195).
 //!
-//! Decision (推断): the backend selections (`result.Selections`, :82-84, :108-136) are not in this
-//! snapshot: this build's cgroup runtime keeps only its rejections, not sing-ebpf's selection
-//! registry, so the `cgroup.` selections of `GET /ebpf` stay absent rather than half-filled. They
-//! decide nothing in `state` / `current_issue`. `map_pressure` stays empty as upstream never sets
-//! it here. Reference NetProxy: its core (e04d310) fills them from the registry; reason: reporting
-//! a partial registry would read as "not selected" for the mechanisms it lacks.
+//! - CD7 the backend selections (`result.Selections`, :82-84, :108-136; M5, c1 r27): a closed
+//!   backend has none; a running one replays its registry — the probe seeds `udp_storage`
+//!   (`sk_storage`), `udp_time` (`coarse`) and `udp_release` (`ringbuf`) at stage `probe` with the
+//!   initial probe results (cgroup_backend.go:268-273; `udp_release` re-probed by
+//!   cgroup_maps.go:117-122), then every recorded rejection in order (load: maps, program, release
+//!   reader; attach: `cgroup_attachment`) — see [`cgroup_registry`].
+//! - CD8 with UDP and a loaded program, `udp_storage` / `udp_time` / `udp_release` are activated
+//!   with the storage / time / userspace cleanup mode at `object_load`; `udp_release` takes the
+//!   UDP release fallback reason when one is set (:108-122).
+//! - CD9 the four policy batch entries, `recovery_batch` (the recovery sweep's batch lookup
+//!   support), `cgroup_attachment` requested `bpf_link` and activated with the attach mode at
+//!   `attach` (unselected and unverified while `disabled`, its rejections kept), and
+//!   `recovery_consume` = `selectedBackend("lookup_and_delete", consume mode, "operation",
+//!   mode != unknown && UDP)` (:124-136).
+//!
+//! `map_pressure` stays empty as upstream never sets it here.
 
 use core_ebpf_maps::SupportMode;
+use core_ebpf_selfbypass::selection::{selected_backend, BackendSelections};
 
 use crate::cgroup_attach::CgroupAttachState;
 use crate::cgroup_program::CgroupLoadState;
+use crate::selection_registry::{
+    append_policy_selections_with, batch_selection, probe_status, reject_backend, PolicyBatchModes,
+};
 
 /// `cgroupUDPCleanupDisabled`
 pub const DISABLED: &str = "disabled";
@@ -61,9 +75,11 @@ pub struct UdpStateDiagnostics {
     pub release_program: String,
 }
 
-/// cgroup_runtime.go:59-67 `CgroupDiagnostics` (without `Selections`, see the decision above).
+/// cgroup_runtime.go:59-67 `CgroupDiagnostics`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CgroupDiagnostics {
+    /// `Selections` (CD7–CD9); empty for a closed backend (Go's nil).
+    pub selections: BackendSelections,
     pub closed: bool,
     pub path: String,
     pub attach_mode: String,
@@ -82,6 +98,12 @@ pub struct CgroupRuntimeView<'a> {
     pub consume: SupportMode,
     /// `cgroupUDPCleanupModeLocked(b.runtime)` (`crate::cgroup_udp_reclaim` RC1)
     pub cleanup_mode: &'static str,
+    /// `loaded`: any `b.runtime.programs[slot] != nil` (:85-88)
+    pub loaded: bool,
+    /// `b.recovery.scratch.lookupSupport` (:126)
+    pub recovery_batch: SupportMode,
+    /// the process-wide policy batch supports (`appendPolicySelections`, :125)
+    pub policy: PolicyBatchModes,
 }
 
 /// CD1: cgroup_runtime.go:70-72 (`b == nil`).
@@ -167,7 +189,69 @@ pub fn udp_state_diagnostics(
     result
 }
 
-/// CD2–CD5: cgroup_runtime.go:69-138 `Diagnostics` (selections aside).
+/// CD7: the runtime's registry (`b.runtime.selections.Snapshot()`, :82-84): the probe seeds of
+/// cgroup_backend.go:268-273 (with cgroup_maps.go:117-122's `udp_release` re-probe) and then the
+/// recorded rejections in order (`rejectSelection`, selection.go:186-193; cgroup_backend.go:294,
+/// cgroup_maps.go:140, :174, cgroup_program.go:83, :94, cgroup_runtime.go:458, then
+/// cgroup_attachment.go:544).
+pub fn cgroup_registry(load: &CgroupLoadState, attach: &CgroupAttachState) -> BackendSelections {
+    let mut states = BackendSelections::new();
+    let udp_release_probed = load.udp_release_probed.unwrap_or(load.socket_release_supported);
+    for (name, requested, probed) in [
+        ("udp_storage", "sk_storage", load.sk_storage_probed),
+        ("udp_time", "coarse", load.coarse_time_probed),
+        ("udp_release", "ringbuf", udp_release_probed),
+    ] {
+        let seed = core_ebpf_selfbypass::selection::BackendSelection {
+            requested: requested.into(),
+            probed: probe_status(probed).into(),
+            stage: "probe".into(),
+            ..Default::default()
+        };
+        states.insert(name.into(), seed);
+    }
+    for r in load.rejections.iter().chain(attach.rejections.iter()) {
+        reject_backend(&mut states, r.name, r.candidate, r.stage, r.reason, Some(&r.error));
+    }
+    states
+}
+
+/// CD8, CD9: cgroup_runtime.go:108-136 on the registry, after the modes were derived.
+fn finish_selections(result: &mut CgroupDiagnostics, r: &CgroupRuntimeView<'_>) {
+    let selections = &mut result.selections;
+    if r.load.enable_udp {
+        for (name, backend) in [
+            ("udp_storage", result.udp_storage.as_str()),
+            ("udp_time", result.udp_time.as_str()),
+            ("udp_release", result.udp.userspace_cleanup_mode.as_str()),
+        ] {
+            let selection = selections.entry(name.into()).or_default();
+            if r.loaded {
+                selection.activate(backend, "object_load");
+            }
+            if name == "udp_release" && !result.udp.release_fallback_reason.is_empty() {
+                selection.fallback_reason = result.udp.release_fallback_reason.clone();
+            }
+        }
+    }
+    append_policy_selections_with(selections, r.policy);
+    selections.insert("recovery_batch".into(), batch_selection(r.recovery_batch));
+    let attachment = selections.entry("cgroup_attachment".into()).or_default();
+    attachment.requested = "bpf_link".into();
+    if result.attach_mode != DISABLED {
+        attachment.activate(&result.attach_mode, "attach");
+    } else {
+        attachment.selected.clear();
+        attachment.verified = false;
+    }
+    let consume = result.udp.recovery_consume_mode.as_str();
+    selections.insert(
+        "recovery_consume".into(),
+        selected_backend("lookup_and_delete", consume, "operation", consume != "unknown" && r.load.enable_udp),
+    );
+}
+
+/// CD2–CD9: cgroup_runtime.go:69-138 `Diagnostics`.
 pub fn cgroup_diagnostics(
     path: &str,
     runtime: Option<CgroupRuntimeView<'_>>,
@@ -185,13 +269,16 @@ pub fn cgroup_diagnostics(
             network_generation,
             consume,
         ),
+        selections: BackendSelections::new(),
     };
     let Some(r) = runtime else { return result };
+    result.selections = cgroup_registry(r.load, r.attach);
     result.attach_mode = attach_mode(r.attach);
     if r.load.enable_udp {
         result.udp_time = if r.load.coarse_time_supported { "coarse" } else { "precise" }.into();
         result.udp_storage = if r.load.sk_storage { "socket_storage" } else { "lru" }.into();
     }
+    finish_selections(&mut result, &r);
     result
 }
 
@@ -206,6 +293,9 @@ impl crate::cgroup_lifecycle::CgroupBackend<crate::cgroup_runtime_prod::ProdCgro
                 reader,
                 consume: rt.socket.udp_recovery_consume.mode(),
                 cleanup_mode: rt.udp_cleanup_mode(),
+                loaded: rt.programs.iter().any(Option::is_some),
+                recovery_batch: rt.socket.recovery.lookup_mode(),
+                policy: PolicyBatchModes::current(),
             });
             cgroup_diagnostics(path, runtime, s.network.network_generation)
         })

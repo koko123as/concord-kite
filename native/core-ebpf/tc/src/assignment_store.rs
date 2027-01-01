@@ -291,6 +291,13 @@ impl TcAssignmentStore {
         self.capacity
     }
 
+    /// `sweepScratch.lookupSupport` (selection.go:122 `assignment_batch`). Upstream reads an
+    /// atomic; here the scratch sits under the sweep lock, taken briefly. Callers holding the
+    /// backend's `access` must not call it (the lock order is sweep → access, tc.go:1454-1462).
+    pub fn assignment_batch_mode(&self) -> core_ebpf_maps::SupportMode {
+        self.sweep.lock().unwrap_or_else(|e| e.into_inner()).lookup_mode()
+    }
+
     /// tc.go:766 `TCBackend.SetNetworkGeneration` with the store's copy of the generation (X3); a
     /// closed store is EBADF first, writing nothing (map.go:424-427):
     /// under the store's write lock (`b.access.Lock()`), `control` normalizes the value, checks it
