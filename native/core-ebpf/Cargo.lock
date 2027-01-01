@@ -161,6 +161,7 @@ version = "0.1.0"
 dependencies = [
  "aya",
  "core-ebpf-abi",
+ "core-ebpf-asm",
  "core-ebpf-config",
  "core-ebpf-loader",
  "core-ebpf-maps",
