@@ -431,7 +431,8 @@ fn gidrun(args: &[String]) -> i32 {
 /// (`core PATH ARGS`), then becomes
 /// the fake core (STUB_CORE=listen: a TProxy listener; =controller: the
 /// listener and a controller). tests/service.rs's flags: $STUB_DIR/core.exit dies at once,
-/// core.reject rejects the profile once, core.listenfault logs a listener not started (Q-G ④).
+/// core.reject rejects the profile once, core.listenfault logs a listener not started (Q-G ④),
+/// core.readyexit exits after its controller answered, before it started (B1).
 /// a passing `concord tools ebpf status --json` (the shape ebpfdiag.rs parses)
 const EBPF_STATUS_OK: &str = concat!(
     r#"{"platform":"android","kernel_release":"5.10","architecture":"arm64","mode":"local","#,
@@ -505,6 +506,13 @@ fn fake_core() -> i32 {
         // a listener it could not start is logged just after (its log task prints it), and the
         // core keeps running (tests/core_listener.rs)
         std::thread::sleep(std::time::Duration::from_millis(50));
+        // B1: with $STUB_DIR/core.readyexit the core exits after its controller answered and
+        // before `[INFO] started`, with an error line and no listener fault
+        if flag("core.readyexit") {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            out("[ERROR] ebpf inbound: attach cgroup SO_MARK probe: Operation not permitted (os error 1)\n");
+            return 1;
+        }
         out("[INFO] started\n");
         if flag("core.listenfault") {
             std::thread::sleep(std::time::Duration::from_millis(120));
