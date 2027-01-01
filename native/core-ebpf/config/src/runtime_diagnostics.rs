@@ -722,26 +722,106 @@ pub fn finish_diagnostics(d: &mut EbpfRuntimeDiagnostics) {
     d.recovery.current_issue = derive_current_issue(d).to_string();
 }
 
-/// diagnostics_snapshot.go::recordCounterSample — counter sources keep a random instance id per
-/// owner, so a replaced source (after interface reconciliation reset its maps) is told apart.
+/// One part of a [`SampleOwner`]'s identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerKey {
+    /// No owner in this slot of a pair.
+    Absent,
+    /// An opaque id (a source without an allocation of its own, such as a test double).
+    Id(u64),
+    /// The address of an `Arc` allocation that the owner keeps from being freed.
+    Allocation(usize),
+}
+
+/// S2 (review §198): the identity of a counter source's owner for [`CounterSampleRecorder`] —
+/// Go's `counterSourceIdentity.owner` (diagnostics_snapshot.go:486-489, "comparable runtime-owner
+/// pointers, or a tuple of those pointers"), compared with `!=` at :497.
+///
+/// Go's map holds the owner, so the collector never frees it and its address is never handed to
+/// a later backend while it is recorded. An address alone gives no such guarantee in Rust: once
+/// the last `Arc` of a replaced backend is dropped, the allocator may place the next backend at
+/// the same address and the recorder would keep the old instance id although the counters
+/// restarted from 0. So [`SampleOwner::of`] keeps a `Weak` of the allocation: the backend itself
+/// is still dropped (and closed) as usual, but its allocation is not freed, so no other `Arc` can
+/// take its address while this identity is held.
+#[derive(Clone, Default)]
+pub struct SampleOwner {
+    keys: Vec<OwnerKey>,
+    _keep: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl SampleOwner {
+    /// The owner identified by `arc`'s allocation (Go's pointer).
+    pub fn of<T: ?Sized + Send + Sync + 'static>(arc: &Arc<T>) -> Self {
+        let weak = Arc::downgrade(arc);
+        let address = std::sync::Weak::as_ptr(&weak) as *const () as usize;
+        SampleOwner { keys: vec![OwnerKey::Allocation(address)], _keep: vec![Arc::new(weak)] }
+    }
+
+    /// An owner identified by an opaque id (sources without an allocation, test doubles).
+    pub fn id(id: u64) -> Self {
+        SampleOwner { keys: vec![OwnerKey::Id(id)], _keep: Vec::new() }
+    }
+
+    /// Go's tuple of owners (`fakeip_icmp`, diagnostics_snapshot.go:412-417): equal only when
+    /// both slots are, `None` being its own value.
+    pub fn pair(first: Option<&SampleOwner>, second: Option<&SampleOwner>) -> Self {
+        let mut owner = SampleOwner::default();
+        for part in [first, second] {
+            match part {
+                Some(p) => {
+                    owner.keys.extend_from_slice(&p.keys);
+                    owner._keep.extend(p._keep.iter().cloned());
+                }
+                None => owner.keys.push(OwnerKey::Absent),
+            }
+        }
+        owner
+    }
+}
+
+impl From<u64> for SampleOwner {
+    fn from(id: u64) -> Self {
+        SampleOwner::id(id)
+    }
+}
+
+impl PartialEq for SampleOwner {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys == other.keys
+    }
+}
+
+impl Eq for SampleOwner {}
+
+impl std::fmt::Debug for SampleOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SampleOwner").field(&self.keys).finish()
+    }
+}
+
+/// diagnostics_snapshot.go::recordCounterSample (:491-507) — counter sources keep a random
+/// instance id per owner, so a replaced source (after interface reconciliation reset its maps) is
+/// told apart. The recorded [`SampleOwner`] keeps its allocation, so a replaced backend is never
+/// mistaken for the one recorded (S2).
 #[derive(Debug, Default)]
 pub struct CounterSampleRecorder {
-    sources: BTreeMap<String, (u64, String)>,
+    sources: BTreeMap<String, (SampleOwner, String)>,
 }
 
 impl CounterSampleRecorder {
-    /// `owner` is the source's identity (e.g. the backend allocation's address).
+    /// `owner` is the source's identity ([`SampleOwner::of`] the backend).
     pub fn record(
         &mut self,
         d: &mut EbpfRuntimeDiagnostics,
         source: &str,
-        owner: u64,
+        owner: &SampleOwner,
         err: Option<&str>,
         new_instance_id: impl FnOnce() -> String,
     ) {
-        let entry = self.sources.entry(source.to_string()).or_insert_with(|| (owner, String::new()));
-        if entry.0 != owner || entry.1.is_empty() {
-            *entry = (owner, new_instance_id());
+        let entry = self.sources.entry(source.to_string()).or_insert_with(|| (owner.clone(), String::new()));
+        if entry.0 != *owner || entry.1.is_empty() {
+            *entry = (owner.clone(), new_instance_id());
         }
         d.counter_samples.push(EbpfCounterSample {
             instance_id: entry.1.clone(),
@@ -1013,9 +1093,9 @@ mod tests {
             n += 1;
             format!("id{n}")
         };
-        rec.record(&mut d, "tc", 1, None, &mut id);
-        rec.record(&mut d, "tc", 1, Some("map closed"), &mut id);
-        rec.record(&mut d, "tc", 2, None, &mut id);
+        rec.record(&mut d, "tc", &1u64.into(), None, &mut id);
+        rec.record(&mut d, "tc", &1u64.into(), Some("map closed"), &mut id);
+        rec.record(&mut d, "tc", &2u64.into(), None, &mut id);
         assert_eq!(d.counter_samples[0].instance_id, d.counter_samples[1].instance_id);
         assert_ne!(d.counter_samples[1].instance_id, d.counter_samples[2].instance_id);
         assert!(!d.counter_samples[1].available);
@@ -1023,6 +1103,62 @@ mod tests {
         assert!(d.available_counters().is_none(), "an unavailable sample makes the counters unknown");
         assert_eq!(d.counter_source_available("tc"), Some(true));
         assert_eq!(d.counter_source_available("cgroup"), None);
+    }
+
+    /// S2 (review §198) — diagnostics_snapshot.go:486-507: the owner is held like Go's map holds
+    /// it, so after the recorded backend is dropped a new backend never takes its address, and it
+    /// draws a new instance id; the same backend keeps its id.
+    #[test]
+    fn s2_replaced_backend_never_reuses_the_recorded_owner() {
+        let mut rec = CounterSampleRecorder::default();
+        let mut d = EbpfRuntimeDiagnostics::default();
+        let mut n = 0;
+        let mut id = || {
+            n += 1;
+            format!("id{n}")
+        };
+        let first = Arc::new([7u64; 4]);
+        let first_address = Arc::as_ptr(&first) as usize;
+        rec.record(&mut d, "tc", &SampleOwner::of(&first), None, &mut id);
+        rec.record(&mut d, "tc", &SampleOwner::of(&first.clone()), None, &mut id);
+        assert_eq!(d.counter_samples[0].instance_id, d.counter_samples[1].instance_id, "same backend");
+        drop(first);
+        // The allocator would hand the freed block to the next same-sized allocation; the
+        // recorded owner keeps it, so none of the replacements can take the old address.
+        let replacements: Vec<_> = (0..64).map(|_| Arc::new([0u64; 4])).collect();
+        assert!(replacements.iter().all(|r| Arc::as_ptr(r) as usize != first_address));
+        rec.record(&mut d, "tc", &SampleOwner::of(&replacements[0]), None, &mut id);
+        assert_ne!(d.counter_samples[1].instance_id, d.counter_samples[2].instance_id, "a new backend");
+        rec.record(&mut d, "tc", &SampleOwner::of(&replacements[0]), None, &mut id);
+        assert_eq!(d.counter_samples[2].instance_id, d.counter_samples[3].instance_id);
+    }
+
+    /// S2 — the owner holds only the allocation: the backend itself is dropped as usual.
+    #[test]
+    fn s2_sample_owner_does_not_keep_the_backend_alive() {
+        struct Closes(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Closes {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend = Arc::new(Closes(closed.clone()));
+        let owner = SampleOwner::of(&backend);
+        assert_eq!(owner, SampleOwner::of(&backend));
+        drop(backend);
+        assert!(closed.load(std::sync::atomic::Ordering::SeqCst), "dropped although the owner is held");
+        assert_ne!(owner, SampleOwner::id(0));
+    }
+
+    /// S2 — diagnostics_snapshot.go:412-417: a pair is equal only slot by slot.
+    #[test]
+    fn s2_sample_owner_pair_compares_each_slot() {
+        let (a, b) = (SampleOwner::id(1), SampleOwner::id(2));
+        assert_eq!(SampleOwner::pair(Some(&a), Some(&b)), SampleOwner::pair(Some(&a), Some(&b)));
+        assert_ne!(SampleOwner::pair(Some(&a), Some(&b)), SampleOwner::pair(Some(&b), Some(&a)));
+        assert_ne!(SampleOwner::pair(Some(&a), None), SampleOwner::pair(None, Some(&a)));
+        assert_ne!(SampleOwner::pair(Some(&a), None), a);
     }
 
     // diagnostics_test.go::TestClosedTCCountersAreUnavailable (as data: unavailable is not zero)

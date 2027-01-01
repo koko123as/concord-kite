@@ -22,8 +22,9 @@
 //!   `cgroup` (:375); each source keeps its instance id while its owner is the same.
 //!
 //! Decisions (推断 in the reports):
-//! - the owner of a source is the address of its backend's allocation (Go compares the backend
-//!   pointers); the `fakeip_icmp` owner is both addresses mixed into one value (Go compares the
+//! - the owner of a source is its backend's allocation, held as a [`SampleOwner`] so a replaced
+//!   backend can never take the recorded address (S2, review §198; Go compares the backend
+//!   pointers its map keeps alive); the `fakeip_icmp` owner is the pair of both (Go compares the
 //!   pair).
 //! - `shared_rewrite`: the four `shared_stats` counters are read through the listener's
 //!   [`SharedFlowBackend`] ([`FlowBackendCounters`]: `token_reservation_failures` and
@@ -33,7 +34,7 @@
 //!   ([`core_ebpf_tc::dataplane_ops_prod::ICMP_ECHO_REPLY_ENABLED`], shared BO5), so in production
 //!   `fakeip_icmp` is never recorded, as upstream for backends without it.
 
-use core_ebpf_config::runtime_diagnostics::{CounterSampleRecorder, EbpfCounters, EbpfRuntimeDiagnostics};
+use core_ebpf_config::runtime_diagnostics::{CounterSampleRecorder, EbpfCounters, EbpfRuntimeDiagnostics, SampleOwner};
 use core_ebpf_selfbypass::process_tracker::ProcessTrackerStats;
 use core_ebpf_tc::shared_backend_ops::SharedFlowBackend;
 use core_ebpf_tc::shared_flow_sweep::{STAT_EGRESS_FRAGMENT_PASS, STAT_INGRESS_FRAGMENT_PASS, STAT_REWRITE_FAILURE};
@@ -42,7 +43,7 @@ use core_ebpf_tc::tc_stats::TcStats;
 /// One source's read: its owner identity, what was read and the joined error of the failed reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CounterRead<T> {
-    pub owner: u64,
+    pub owner: SampleOwner,
     pub value: T,
     pub error: Option<String>,
 }
@@ -79,17 +80,16 @@ fn join(errors: Vec<String>) -> Option<String> {
     (!errors.is_empty()).then(|| errors.join("\n"))
 }
 
-/// The identity of an `Arc`'s allocation (Go's pointer comparison).
-pub fn owner_of<T: ?Sized>(arc: &std::sync::Arc<T>) -> u64 {
-    std::sync::Arc::as_ptr(arc) as *const () as usize as u64
+/// The identity of an `Arc`'s allocation (Go's pointer comparison), holding the allocation so it
+/// is not reused while recorded (S2, [`SampleOwner::of`]).
+pub fn owner_of<T: ?Sized + Send + Sync + 'static>(arc: &std::sync::Arc<T>) -> SampleOwner {
+    SampleOwner::of(arc)
 }
 
-/// CR2: the `fakeip_icmp` owner, both backends' identities (0 for none) in one value.
-pub fn pair_owner(tc: u64, shared: u64) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::hash::DefaultHasher::new();
-    (tc, shared).hash(&mut h);
-    h.finish()
+/// CR2: the `fakeip_icmp` owner, the pair of both backends' identities (diagnostics_snapshot.go:
+/// 414-417; `None` for a missing backend, Go's nil slot).
+pub fn pair_owner(tc: Option<&SampleOwner>, shared: Option<&SampleOwner>) -> SampleOwner {
+    SampleOwner::pair(tc, shared)
 }
 
 /// CR1: the shared backend's counters as diagnostics_snapshot.go:385-405 reads them.
@@ -121,7 +121,10 @@ impl SharedRewriteCounterSource for FlowBackendCounters<'_> {
 }
 
 /// CR1: diagnostics_snapshot.go:385-405.
-pub fn read_shared_rewrite(owner: u64, source: &dyn SharedRewriteCounterSource) -> CounterRead<SharedRewriteCounters> {
+pub fn read_shared_rewrite(
+    owner: impl Into<SampleOwner>,
+    source: &dyn SharedRewriteCounterSource,
+) -> CounterRead<SharedRewriteCounters> {
     let mut errors = Vec::new();
     let mut read = |r: Result<u64, String>| r.map_err(|e| errors.push(e)).ok();
     let value = SharedRewriteCounters {
@@ -130,7 +133,7 @@ pub fn read_shared_rewrite(owner: u64, source: &dyn SharedRewriteCounterSource) 
         ingress_fragment_passes: read(source.ingress_fragment_passes()),
         egress_fragment_passes: read(source.egress_fragment_passes()),
     };
-    CounterRead { owner, value, error: join(errors) }
+    CounterRead { owner: owner.into(), value, error: join(errors) }
 }
 
 /// CR2: diagnostics_snapshot.go:588-593 `fakeIPICMPCounterSource`.
@@ -161,11 +164,11 @@ impl FakeIpIcmpCounterSource for IcmpEchoReplyNotLoaded {
 }
 
 /// A source of [`read_fakeip_icmp`] with its owner identity.
-pub type IcmpSource<'a> = Option<(u64, &'a dyn FakeIpIcmpCounterSource)>;
+pub type IcmpSource<'a> = Option<(SampleOwner, &'a dyn FakeIpIcmpCounterSource)>;
 
 /// An [`IcmpSource`] that is there.
-pub fn icmp_source(owner: u64, source: &dyn FakeIpIcmpCounterSource) -> IcmpSource<'_> {
-    Some((owner, source))
+pub fn icmp_source(owner: impl Into<SampleOwner>, source: &dyn FakeIpIcmpCounterSource) -> IcmpSource<'_> {
+    Some((owner.into(), source))
 }
 
 fn icmp_enabled(source: &IcmpSource<'_>) -> bool {
@@ -178,7 +181,7 @@ pub fn read_fakeip_icmp(tc: IcmpSource<'_>, shared: IcmpSource<'_>) -> Option<Co
     if !icmp_enabled(&tc) && !icmp_enabled(&shared) {
         return None;
     }
-    let owner = pair_owner(tc.as_ref().map_or(0, |(o, _)| *o), shared.as_ref().map_or(0, |(o, _)| *o));
+    let owner = pair_owner(tc.as_ref().map(|(o, _)| o), shared.as_ref().map(|(o, _)| o));
     let mut value = FakeIpIcmpCounters::default();
     let mut errors = Vec::new();
     for (_, source) in [tc, shared].into_iter().flatten() {
@@ -200,7 +203,8 @@ pub fn read_fakeip_icmp(tc: IcmpSource<'_>, shared: IcmpSource<'_>) -> Option<Co
 }
 
 /// CR3: diagnostics_snapshot.go:421-422.
-pub fn read_tc(owner: u64, stats: Result<TcStats, String>) -> CounterRead<Option<TcStats>> {
+pub fn read_tc(owner: impl Into<SampleOwner>, stats: Result<TcStats, String>) -> CounterRead<Option<TcStats>> {
+    let owner = owner.into();
     match stats {
         Ok(s) => CounterRead { owner, value: Some(s), error: None },
         Err(e) => CounterRead { owner, value: None, error: Some(e) },
@@ -209,9 +213,10 @@ pub fn read_tc(owner: u64, stats: Result<TcStats, String>) -> CounterRead<Option
 
 /// CR4: diagnostics_snapshot.go:441-442.
 pub fn read_process(
-    owner: u64,
+    owner: impl Into<SampleOwner>,
     stats: Result<ProcessTrackerStats, String>,
 ) -> CounterRead<Option<ProcessTrackerStats>> {
+    let owner = owner.into();
     match stats {
         Ok(s) => CounterRead { owner, value: Some(s), error: None },
         Err(e) => CounterRead { owner, value: None, error: Some(e) },
@@ -256,7 +261,7 @@ pub fn apply_counter_reads(
         if let Some(n) = v.egress_fragment_passes {
             c.shared_egress_fragment_passes = n;
         }
-        samples.record(d, "shared_rewrite", r.owner, r.error.as_deref(), &mut new_instance_id);
+        samples.record(d, "shared_rewrite", &r.owner, r.error.as_deref(), &mut new_instance_id);
     }
     if let Some(r) = &reads.fakeip_icmp {
         let c = &mut d.counters;
@@ -264,16 +269,16 @@ pub fn apply_counter_reads(
         c.fakeip_icmp_pass_through = c.fakeip_icmp_pass_through.wrapping_add(r.value.pass_through);
         c.fakeip_icmp_rewrite_failure_drops =
             c.fakeip_icmp_rewrite_failure_drops.wrapping_add(r.value.rewrite_failure_drops);
-        samples.record(d, "fakeip_icmp", r.owner, r.error.as_deref(), &mut new_instance_id);
+        samples.record(d, "fakeip_icmp", &r.owner, r.error.as_deref(), &mut new_instance_id);
     }
     if let Some(r) = &reads.tc {
-        samples.record(d, "tc", r.owner, r.error.as_deref(), &mut new_instance_id);
+        samples.record(d, "tc", &r.owner, r.error.as_deref(), &mut new_instance_id);
         if let Some(s) = &r.value {
             apply_tc(&mut d.counters, s);
         }
     }
     if let Some(r) = &reads.process {
-        samples.record(d, "process", r.owner, r.error.as_deref(), &mut new_instance_id);
+        samples.record(d, "process", &r.owner, r.error.as_deref(), &mut new_instance_id);
         if let Some(s) = &r.value {
             d.counters.process_owner_update_failures = s.owner_update_failures;
             d.counters.process_metadata_update_failures = s.metadata_update_failures;
@@ -313,7 +318,7 @@ mod tests {
     /// failed reads join the sample error and make the sample unavailable.
     #[test]
     fn cr1_shared_rewrite_counters_and_sample() {
-        let ok = read_shared_rewrite(7, &Shared(vec![Ok(1), Ok(2), Ok(3), Ok(4)]));
+        let ok = read_shared_rewrite(7u64, &Shared(vec![Ok(1), Ok(2), Ok(3), Ok(4)]));
         assert_eq!(ok.error, None);
         let mut d = EbpfRuntimeDiagnostics::default();
         let mut rec = CounterSampleRecorder::default();
@@ -330,7 +335,7 @@ mod tests {
         );
         assert_eq!((d.counter_samples[0].source.as_str(), d.counter_samples[0].available), ("shared_rewrite", true));
 
-        let failed = read_shared_rewrite(7, &Shared(vec![Ok(5), Err("a".into()), Ok(6), Err("b".into())]));
+        let failed = read_shared_rewrite(7u64, &Shared(vec![Ok(5), Err("a".into()), Ok(6), Err("b".into())]));
         assert_eq!(failed.error.as_deref(), Some("a\nb"));
         let mut d = EbpfRuntimeDiagnostics::default();
         d.counters.rewrite_failures = 99;
@@ -376,7 +381,7 @@ mod tests {
                 Ok(10 + u64::from(index))
             }
         }
-        let r = read_shared_rewrite(1, &FlowBackendCounters(&Stats(false)));
+        let r = read_shared_rewrite(1u64, &FlowBackendCounters(&Stats(false)));
         assert_eq!(r.error, None);
         assert_eq!(
             r.value,
@@ -387,7 +392,7 @@ mod tests {
                 egress_fragment_passes: Some(13),
             }
         );
-        let r = read_shared_rewrite(1, &FlowBackendCounters(&Stats(true)));
+        let r = read_shared_rewrite(1u64, &FlowBackendCounters(&Stats(true)));
         assert_eq!(r.value.ingress_fragment_passes, None);
         assert_eq!((r.value.rewrite_failures, r.value.egress_fragment_passes), (Some(11), Some(13)));
         assert_eq!(r.error.as_deref().map(|e| e.lines().count()), Some(1));
@@ -404,7 +409,7 @@ mod tests {
             }
             fn release_flow(&self, _: &FlowHandle) {}
         }
-        let r = read_shared_rewrite(1, &FlowBackendCounters(&Nil));
+        let r = read_shared_rewrite(1u64, &FlowBackendCounters(&Nil));
         assert_eq!(r.value, SharedRewriteCounters::default());
         assert_eq!(r.error.unwrap().lines().count(), 4);
     }
@@ -433,20 +438,23 @@ mod tests {
     #[test]
     fn cr2_fakeip_icmp_sums_the_enabled_sources() {
         let off = Icmp { enabled: false, counts: [Ok(100), Ok(100), Ok(100)] };
-        assert!(read_fakeip_icmp(icmp_source(1, &off), icmp_source(2, &off)).is_none());
+        assert!(read_fakeip_icmp(icmp_source(1u64, &off), icmp_source(2u64, &off)).is_none());
         assert!(read_fakeip_icmp(None, None).is_none());
-        assert!(read_fakeip_icmp(icmp_source(1, &IcmpEchoReplyNotLoaded), None).is_none(), "not loaded in this port");
+        assert!(
+            read_fakeip_icmp(icmp_source(1u64, &IcmpEchoReplyNotLoaded), None).is_none(),
+            "not loaded in this port"
+        );
 
         let tc = Icmp { enabled: true, counts: [Ok(1), Ok(2), Ok(3)] };
         let shared = Icmp { enabled: true, counts: [Ok(10), Err("pass".into()), Ok(30)] };
-        let r = read_fakeip_icmp(icmp_source(1, &tc), icmp_source(2, &shared)).unwrap();
+        let r = read_fakeip_icmp(icmp_source(1u64, &tc), icmp_source(2u64, &shared)).unwrap();
         assert_eq!(r.value, FakeIpIcmpCounters { replies: 11, pass_through: 2, rewrite_failure_drops: 33 });
         assert_eq!(r.error.as_deref(), Some("pass"));
-        let only_tc = read_fakeip_icmp(icmp_source(1, &tc), icmp_source(2, &off)).unwrap();
+        let only_tc = read_fakeip_icmp(icmp_source(1u64, &tc), icmp_source(2u64, &off)).unwrap();
         assert_eq!(only_tc.value, FakeIpIcmpCounters { replies: 1, pass_through: 2, rewrite_failure_drops: 3 });
         assert_eq!(only_tc.error, None);
         assert_eq!(only_tc.owner, r.owner, "same pair, same owner");
-        assert_ne!(read_fakeip_icmp(icmp_source(1, &tc), None).unwrap().owner, r.owner);
+        assert_ne!(read_fakeip_icmp(icmp_source(1u64, &tc), None).unwrap().owner, r.owner);
 
         let mut d = EbpfRuntimeDiagnostics::default();
         apply_counter_reads(
@@ -474,8 +482,8 @@ mod tests {
         };
         let process = ProcessTrackerStats { owner_update_failures: 5, metadata_update_failures: 6 };
         let reads = CounterReads {
-            tc: Some(read_tc(1, Ok(tc))),
-            process: Some(read_process(2, Ok(process))),
+            tc: Some(read_tc(1u64, Ok(tc))),
+            process: Some(read_process(2u64, Ok(process))),
             ..Default::default()
         };
         let mut d = EbpfRuntimeDiagnostics::default();
@@ -486,8 +494,8 @@ mod tests {
         assert!(d.available_counters().is_some());
 
         let reads = CounterReads {
-            tc: Some(read_tc(1, Err("bad file descriptor".into()))),
-            process: Some(read_process(2, Err("eBPF backend is closed".into()))),
+            tc: Some(read_tc(1u64, Err("bad file descriptor".into()))),
+            process: Some(read_process(2u64, Err("eBPF backend is closed".into()))),
             ..Default::default()
         };
         let mut d = EbpfRuntimeDiagnostics::default();
@@ -504,10 +512,10 @@ mod tests {
     fn cr5_sample_order_and_instance_ids() {
         let on = Icmp { enabled: true, counts: [Ok(0), Ok(0), Ok(0)] };
         let reads = |tc_owner: u64| CounterReads {
-            shared_rewrite: Some(read_shared_rewrite(3, &Shared(vec![Ok(0), Ok(0), Ok(0), Ok(0)]))),
+            shared_rewrite: Some(read_shared_rewrite(3u64, &Shared(vec![Ok(0), Ok(0), Ok(0), Ok(0)]))),
             fakeip_icmp: read_fakeip_icmp(icmp_source(tc_owner, &on), None),
             tc: Some(read_tc(tc_owner, Ok(TcStats::default()))),
-            process: Some(read_process(4, Ok(Default::default()))),
+            process: Some(read_process(4u64, Ok(Default::default()))),
         };
         let mut rec = CounterSampleRecorder::default();
         let mut next = ids();
@@ -534,6 +542,33 @@ mod tests {
         let b = std::sync::Arc::new(1u8);
         assert_eq!(owner_of(&a), owner_of(&a.clone()));
         assert_ne!(owner_of(&a), owner_of(&b));
-        assert_ne!(pair_owner(1, 2), pair_owner(2, 1));
+        let (one, two) = (SampleOwner::id(1), SampleOwner::id(2));
+        assert_ne!(pair_owner(Some(&one), Some(&two)), pair_owner(Some(&two), Some(&one)));
+        assert_ne!(pair_owner(Some(&one), None), pair_owner(None, Some(&one)));
+    }
+
+    /// S2 (review §198) — diagnostics_snapshot.go:486-507: a TC backend replaced after the old one
+    /// was dropped never shares the recorded owner, so its sample draws a new instance id; the
+    /// same backend keeps its id (also through the `fakeip_icmp` pair).
+    #[test]
+    fn s2_replaced_tc_backend_draws_a_new_instance_id() {
+        let mut rec = CounterSampleRecorder::default();
+        let mut next = ids();
+        let mut sample = |owner: SampleOwner| {
+            let mut d = EbpfRuntimeDiagnostics::default();
+            let reads = CounterReads { tc: Some(read_tc(owner, Ok(TcStats::default()))), ..Default::default() };
+            apply_counter_reads(&mut d, &reads, &mut rec, &mut next);
+            d.counter_samples[0].instance_id.clone()
+        };
+        let old = std::sync::Arc::new([1u64; 8]);
+        let first = sample(owner_of(&old));
+        assert_eq!(sample(owner_of(&old)), first);
+        let old_address = std::sync::Arc::as_ptr(&old) as usize;
+        drop(old);
+        let new = std::sync::Arc::new([2u64; 8]);
+        assert_ne!(std::sync::Arc::as_ptr(&new) as usize, old_address, "the recorded allocation is kept");
+        let second = sample(owner_of(&new));
+        assert_ne!(second, first);
+        assert_eq!(sample(owner_of(&new)), second);
     }
 }
