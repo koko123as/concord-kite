@@ -5,6 +5,9 @@
 ### 面板
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。
 
+### 配置生成
+- 生成配置的 `profile.store-fake-ip` 改为 `false`（照 NetProxy：只保存所选节点，不持久化假 IP 池；核心默认同样为 false）。重启核心后假 IP 重新分配，改过 fake-ip 网段后不会带回旧段地址。
+
 ## r10（2027-01-02）
 
 > 模块版本 v0.1.2（versionCode 1000）。本版经 CI 与 Android 模拟器（API 34）验证；真机点按清单见 `docs/device-check.md` §8a。

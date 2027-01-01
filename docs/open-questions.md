@@ -423,3 +423,14 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - N1-b：方案③。决定：gen 生成时按 NetProxy inbound/ebpf.go:29-31 查 EBPF_LOCAL_CGROUP_PATH（非空须以 / 开头且本机数据平面为 cgroup，空数据平面按 :95-100 视为 socket_assign），报原文「本机 cgroup 路径必须为绝对路径且使用 cgroup 数据平面」；面板 API 不查（该键面板不能编辑）；不改 settings.def。实现 settings.rs `validate_ebpf_for_gen`，gen.rs `eb_check_settings`。
 - d6：决定：面板保存设置时，若改到 regen 键，先把写入套到候选 settings 文件、完整生成并跑核心 `concord -t --android`，失败不保存并返回错误。参考 NetProxy 保存流程 host/config.go:169-197（候选临时文件 → validateInboundTree = Prepare + `sing-box check`，config_validation.go:20-41、lifecycle_process.go:32-40 → 才 rename）。理由：单键合法的值仍可能让生成（Root/分应用冲突、cgroup 路径）或核心失败，以前会先保存再 apply 失败，settings.ini 与运行配置不一致。只改非 regen 键不检查（生成不读它们）。检查期间 gen 不改 run/mode.json、已存在的 kite-bypass.txt 不重写（推断无其他依赖 settings 的副作用）。
 - d7：决定：EBPF_LOCAL_INCLUDE_ANDROID_USER 每项 0..=42948（(2³²−2−99999)/100000，sing-box protocol/ebpf/config.go:181-185），超出报 `invalid include-android-user: <值>`（docs/ebpf-config.md:115）；非整数仍报 kite 文本；面板 API 与 gen 都查；应用名单「用户ID:包名」≤21473 不变（§109）。
+
+## C6（misc，ck32 2027-01-02）：store-fake-ip 按 NetProxy 定
+
+- C6 store-fake-ip。决定：生成配置 `profile.store-fake-ip` 由 true 改为 false（`store-selected` 仍为 true），模板
+  `files/profile.yaml`、`files/scripts/profile.default.yaml` 同改。NetProxy 引用（确认打开）：dfa0788
+  `src/defaults/config/singbox/config.json:6` 只开 `cache_file.enabled`（sing-box 在其中保存所选出站），从不设
+  `store_fakeip`（默认关）；`tests/module_scripts_test.sh:70-72` 默认配置里出现 `store_fakeip` 即失败。concord 7305c41 默认同为
+  false（`crates/config/src/keys.rs:490`）。理由：对齐宿主；另外存下的假 IP 池在 fake-ip-range / fake-ip-range6 改动后重启会
+  带回旧段地址（推断）。代价（推断）：核心重启后应用缓存里的旧假地址不再映射，核心假 IP 应答 TTL 默认 1 s（concord
+  `crates/dns/src/enhance.rs:53`），影响限于重启后数秒。单测：gen.rs `gen_profile_section_keeps_selected_not_fake_ip`；
+  tests/gen/golden 28 份金样同改。

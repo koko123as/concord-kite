@@ -476,10 +476,7 @@ pub fn build(p: &Params, src: Sources) -> R<String> {
     out.insert("external-ui", Value::str("ui"));
     out.insert("log-level", Value::str(level));
     out.insert("ipv6", Value::Bool(v6));
-    let mut prof = Map::new();
-    prof.insert("store-selected", Value::Bool(true));
-    prof.insert("store-fake-ip", Value::Bool(true));
-    out.insert("profile", Value::Obj(prof));
+    out.insert("profile", profile_section());
     // the panel's exit-address lookup (exitip.rs) goes through the core here: HTTP only,
     // 127.0.0.1 only, the panel token as password, routed by the rules like any app
     if p.probe_port > 0.0 {
@@ -556,6 +553,21 @@ pub fn build(p: &Params, src: Sources) -> R<String> {
 /// bundled QuickJS. It runs as uid/gid 9999 (nobody) from a private copy, so it cannot touch the
 /// module, the subscriptions or anything else that needs root; 15 s and 128 MB at most.
 /// OVERRIDE_NO_DROP=1 (tests) runs it as the caller.
+/// The generated `profile:` section. C6 decision: as NetProxy, the selected outbound is kept
+/// across restarts and the fake-IP pool is not. NetProxy dfa0788
+/// src/defaults/config/singbox/config.json:6 turns on only `cache_file.enabled` (sing-box keeps the
+/// selected outbound there) and never sets `store_fakeip`, whose default is off; its
+/// tests/module_scripts_test.sh:70-72 fails when `store_fakeip` is in the default config. concord
+/// 7305c41 has the same default (crates/config/src/keys.rs:490 `store-fake-ip: false`). A stored
+/// pool would also bring fake addresses from an older fake-ip-range / fake-ip-range6 back after a
+/// restart.
+fn profile_section() -> Value {
+    let mut prof = Map::new();
+    prof.insert("store-selected", Value::Bool(true));
+    prof.insert("store-fake-ip", Value::Bool(false));
+    Value::Obj(prof)
+}
+
 pub fn run_override(lay: &Layout, doc: &Value, script: &Path) -> R<Value> {
     let qjs = lay.bin("qjs");
     if !is_exec(&qjs) {
@@ -1321,6 +1333,14 @@ mod tests {
         let v = json::compact(&ebpf_listener(&s).unwrap());
         assert!(v.contains(r#""ipv6":false"#) && v.contains(r#""bypass-rule-set":["kite-bypass"]"#), "{v}");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// C6: store-selected on, store-fake-ip off (NetProxy dfa0788
+    /// src/defaults/config/singbox/config.json:6 cache_file without store_fakeip;
+    /// tests/module_scripts_test.sh:70-72 forbids store_fakeip in the default config)
+    #[test]
+    fn gen_profile_section_keeps_selected_not_fake_ip() {
+        assert_eq!(json::compact(&profile_section()), r#"{"store-selected":true,"store-fake-ip":false}"#);
     }
 
     #[test]
