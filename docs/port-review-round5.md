@@ -4928,3 +4928,15 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 合并冲突（确认，merge-tree）：tests/entries/golden.txt 与 cgroup-mark-fallback、c6、batch76b 同行冲突（都改 settings.def / settings.ini 哈希）；CHANGELOG 同位追加。因哈希取决于合并后的文件内容，合并时不能取任一侧，须按合并后的 settings.def / settings.ini 用 sha256sum（派生 4 行按 set_ini 复算，迁移行看 CI）重写。
 ### 结论
 - **d2421af：问题**（确认）——补 tests/entries/golden.txt 上述 4 行哈希后重触发含 build 的 run，绿且 Integration tests（settings 金样）过后即可合；代码部分通过。
+
+## §263 审查：核心就绪前退出算启动失败、每次启动记自己的错误（origin/fix/life-start-exit @8badecf = a97f0ed + 8badecf，基于 4f7dcae）（非作者审）
+- 上游核对（确认，NetProxy dfa0788 `src/netproxyd/internal/host/`）：`lifecycle_process.go:103-104` 与 `:121-122` 就绪轮询里进程不在 → `service.core_exit`「sing-box 进程在就绪前退出」；`lifecycle.go:242-243` 先写 starting 态且错误为空、`:247-250` 就绪失败走 failServiceStart 并附 `checkpoint.failure` 日志证据；`lifecycle_diagnostics.go:158-178` coreFailureLine 只取 `FATAL[..]` / `FATAL ` / `panic: ` / `fatal error: `。commit 引用准确。
+- B1（确认，读码）：`start_core` 在 `start_listener_faults` 之后复查 is_running（两次、隔 100 ms，沿用 fix15 的双看法）；已退出 → 记日志、`note_exit_before_ready`、返回 false，不再打「core started」、不 copy 到 profile.good.yaml、不 save_rev。僵尸 / 已退出进程 cmdline 为空，util.rs:114 alive 判 false，检测可靠。start_listener_faults 的等待循环本身遇 !is_running 即退（a7 合入后 30 s 上限也不会空等）。
+- B2（确认）：supervisor.rs on_exit（本分支 :168-180；合入 stop-timeout 后 :156-168）先写通用「核心意外退出」再删 concord.pid；`note_exit_before_ready` 等 pid 文件消失（≤1 s）再写「核心在就绪前退出：<失败行>」，顺序正确。exit_reason 比 coreFailureLine 宽（另收 `[FATAL] `、`Error: `、首个 `[ERROR] ` 行、再退日志末 5 行）——concord 核心是 Rust、日志级别格式不同，作为扩展合理（推断）；经 redact 去 token。
+- B3（确认）：start() 在核心未运行时先删 last_error（对 lifecycle.go:242-243）；端口占用、supervisor 应答非 OK / 无 pid、控制器未监听各写自己的中文原因。核心在跑时保留其错误，合理。
+- 测试（确认）：stub.rs 加 `core.readyexit`（控制器应答后 600 ms 打 `[ERROR] …SO_MARK…` 退出，无 `[INFO] started`）；service.rs 三条新检查（B2「fatal: boom」、B3 端口占用原因替换旧错误、B1 rc 1 + last_error + 修订数与 good 不变）都在 golden transcript 之外，golden 未改。未删/跳测试。
+- 非阻断（确认，读码）：① a97f0ed 把 `/// B1/B2: why a core exited…` 文档插在 listener_faults 原文档注释与函数之间（service.rs:1195-1204，本分支），结果 listener_faults 的说明挂到了 exit_reason 上、listener_faults 自己没文档；应把 exit_reason 整段移到那段注释之上。② 监听器故障分支（核心自己随后退出的罕见情形）写「监听器没有启动」后没等 supervisor，on_exit 的通用文本可能覆盖它（推断，竞态窗口小；核心通常带故障继续跑，start() 的 stop_core 置 stopping，on_exit 不写）。③ B1 测试里 good 不变的断言在同配置下可能恒真，真正起作用的是修订数与「core started」不出现（推断，不影响结论）。
+- 与 a7、stop-timeout 的冲突（确认，git merge-tree / 实际合并模拟）：三者两两 merge-tree 对 service.rs、stub.rs、tests/service.rs **均自动合并无冲突**；唯一文本冲突是 CHANGELOG「未发布」节同位追加（与 batch76b、cgroup-mark-fallback、c3、settings-ini-trim 亦然），保留双方即可。在 batch76b@f0900ae 上依次合 panel-overflow → a7 → stop-timeout → life-start-exit，service.rs 无冲突标记。语义核对：合并后 rejected 分支用 stop-timeout 的 `core_kill`（强杀即失败）、B1/B2 路径后 start() 的 `stop_core()` 对已退出核心返回 Ok 不覆盖原因；残留核心强杀路径在 B3 清空之后写强杀文案，stop-timeout 用例仍成立（推断，需合并后含 build 的 run 证实）。
+- CI（确认）：run 53194066990（8badecf）concordd / panel / core / **build success**（集成测试全过）。
+### 结论
+- **8badecf：通过**（确认；非阻断 ① 文档注释错位建议顺手修，可在合并后小提交）。
