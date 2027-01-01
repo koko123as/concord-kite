@@ -4618,3 +4618,8 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 
 ## 批 71（大批）合入（确认）
 - 0071990 → cb74707：78c4507 dead a5af178 → cb74707 icmp-reply c2 61878f3（含 c1 e0a8349）；merge-tree 零冲突；零 Go；无 Cargo/0005 改动；改动 .rs rustfmt --check 通过。integrate run 53159019487。未含 ⑥（§230 待修）。
+
+## §233 审查：c1 D6a 表状态更正（origin/wip/feat/r29-c1-d6a @9439551，基于 cb74707）（非作者审）
+- 仅改 docs/next-gaps/06 D6a 一行：「gap」→ 已移植。核对（确认）：integrate 上 config/src/fakeip_icmp.rs（`warnIfLocalFakeIPICMPIPv6Unroutable` 早返回条件 + WARN 行）与 ext/src/fakeip_icmp_route.rs（inbound 在 TC 数据面后调用）均在；原「gap」是过时状态。纯文档，无需 CI。
+### 结论
+- **9439551：过**（确认）→ 入批 72。
