@@ -4615,3 +4615,6 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 合入后须跟改（确认，不阻合）：F1 tests/emulator/drive.py:386-390 S1-19「FakeIP ICMP=reply 被拒（本构建无 ICMP 回应程序）」断言拒绝，合入后应改为「reply 起得来」（且 emulator.yml 的 x86_64 对象步骤须同样编 icmp_echo_reply，否则模拟器仍拒绝）；F2 docs/device-check.md S1-19 预期文字；F3 docs/next-gaps/06 N2 行（c1 已改 1 行，复核随批）；F4 D6a warnIfLocalFakeIPICMPIPv6Unroutable 仍未移植（c1 已领）。
 ### 结论
 - **c1 2b1f08c…e0a8349、c2 b52bc0c / bed391f / 61878f3：过**（确认）→ 入批 71（以 c2 头 61878f3 合入，含 c1 全部）。F1/F2 交 c3（emu 线），F4 c1 进行中。
+
+## 批 71（大批）合入（确认）
+- 0071990 → cb74707：78c4507 dead a5af178 → cb74707 icmp-reply c2 61878f3（含 c1 e0a8349）；merge-tree 零冲突；零 Go；无 Cargo/0005 改动；改动 .rs rustfmt --check 通过。integrate run 53159019487。未含 ⑥（§230 待修）。
