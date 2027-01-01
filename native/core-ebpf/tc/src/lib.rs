@@ -95,6 +95,7 @@ pub mod listener;
 pub mod listener_prod;
 pub mod load;
 pub mod localnet_lease;
+pub mod map_count_prod;
 pub mod monitor;
 pub mod native_load;
 pub mod netlink;
