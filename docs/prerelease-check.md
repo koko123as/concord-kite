@@ -59,6 +59,6 @@
 ## 发版前还要做的（本项不做，记给 m / 用户）
 
 - module.prop 的 version / versionCode、update.json（version、versionCode、zipUrl、changelog 的 tag）、
-  CHANGELOG.md 新版本节：当前三处都还是 r9-fix3（v0.1.1+3-r9-fix3 / 903）。build job 的
-  「Check version matches tag」只在 tag 构建时查，Z4/Z7 保证三者彼此一致。
+  CHANGELOG.md 新版本节：r10 已改齐（v0.1.2 / 1000，见 `docs/release-prep.md`）。build job 的
+  「Check release metadata and notes」每次构建都查 tag 与三者对应（`tools/release-notes.sh --check`），Z4/Z7 保证三者彼此一致。
 - 真机按 device-check.md 全表跑一遍（含上面建议补的 S1-18..S1-20）。
