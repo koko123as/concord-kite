@@ -439,10 +439,14 @@ jobs:
       # the probe's success branch (cgroup_mark_integration_test.go's SING_EBPF_TEST_CGROUP_MARK),
       # so a runner kernel that falls back to "bpf_getsockopt(SO_MARK) not supported" fails here
       # instead of passing through the unsupported branch.
+      # R28: KITE_EBPF_TEST_KERNEL_COUNT=required pins mk_privileged_counts_on_this_kernel to the
+      # kernel element-count branch (map_count_integration_test.go's SING_EBPF_TEST_KERNEL_COUNT),
+      # so a runner kernel without the counter BTF / kfunc fails here instead of skipping.
       - name: Privileged core-ebpf-tc tests (sudo)
         working-directory: native/core-ebpf
         env:
           KITE_EBPF_TEST_CGROUP_MARK: required
+          KITE_EBPF_TEST_KERNEL_COUNT: required
         run: |
           rustup toolchain install stable --profile minimal
           # which object the privileged tests below load, printed by the test itself

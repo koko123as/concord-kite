@@ -58,8 +58,8 @@ fn test_map_consume_selection() {
     }
 }
 
-/// SR5: selection.go:127-132 — the four keys, each the batch selection of its mode; the CIDR two
-/// read unknown from the process supports (decision D1).
+/// SR5: selection.go:127-132 — the four keys, each the batch selection of its mode; the process
+/// modes are the four supports, the CIDR two included (policy_runtime.go:35-38; decision c3 r28).
 #[test]
 fn sr5_append_policy_selections() {
     let mut states = BackendSelections::new();
@@ -78,7 +78,13 @@ fn sr5_append_policy_selections() {
     assert!(!states["policy_cidr_update_batch"].verified);
     assert_eq!(states["policy_cidr_delete_batch"].selected, "per_key");
     let current = PolicyBatchModes::current();
-    assert_eq!((current.cidr_update, current.cidr_delete), (SupportMode::Unknown, SupportMode::Unknown));
+    assert_eq!(
+        (current.cidr_update, current.cidr_delete),
+        (
+            crate::populate_sys::BYPASS_CIDR_UPDATE_BATCH_SUPPORT.mode(),
+            crate::populate_sys::BYPASS_CIDR_DELETE_BATCH_SUPPORT.mode()
+        )
+    );
     let mut live = BackendSelections::new();
     append_policy_selections(&mut live);
     assert_eq!(live.len(), 4);

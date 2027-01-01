@@ -115,22 +115,6 @@ impl PolicyVector {
     }
 }
 
-/// `policy_update.go::tcDynamicPolicyFlags`: the TC control bits a runtime policy update
-/// rewrites (destination bypass / force CIDRs, source include / exclude, ports); every other
-/// bit keeps the value `prepareTC` gave it.
-pub const TC_DYNAMIC_POLICY_FLAGS: u32 = tc::BYPASS_IPV4
-    | tc::BYPASS_IPV6
-    | tc::FORCE_INTERCEPT_IPV4
-    | tc::FORCE_INTERCEPT_IPV6
-    | tc::INCLUDE_SOURCE
-    | tc::EXCLUDE_SOURCE
-    | tc::INCLUDE_SOURCE_MAC
-    | tc::EXCLUDE_SOURCE_MAC
-    | tc::LOCAL_BYPASS_PORT
-    | tc::SHARED_BYPASS_PORT
-    | tc::SHARED_BYPASS_IPV4
-    | tc::SHARED_BYPASS_IPV6;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,22 +235,5 @@ mod tests {
         assert_eq!(v.tc_flags(), 0);
         assert_eq!(v.cgroup_flags(), cgroup_flag::BYPASS_MARK);
         assert_eq!(v.shared_flags(), shared::BYPASS_FLOW_CACHE);
-    }
-
-    #[test]
-    fn dynamic_flags_match_upstream_mask() {
-        let want = (1 << 8)
-            | (1 << 9)
-            | (1 << 10)
-            | (1 << 11)
-            | (1 << 12)
-            | (1 << 13)
-            | (1 << 14)
-            | (1 << 15)
-            | (1 << 20)
-            | (1 << 21)
-            | (1 << 22)
-            | (1 << 23);
-        assert_eq!(TC_DYNAMIC_POLICY_FLAGS, want);
     }
 }

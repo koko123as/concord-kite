@@ -117,6 +117,9 @@ def main():
             # (the exit-address 502 and the strict CN direct GET /ebpf 404 went with exitip.rs and
             # cngate.rs in b3, MIGRATION.md: either is now an unexpected answer)
             # the time limit answers the hung-action tests provoke on purpose (counted below)
+            # S1 F3: the mock core's "all proxies timeout" for AUTO's group delay test, on purpose
+            if r.status == 504 and "/group/AUTO/delay" in u:
+                return
             if r.status == 504 and re.search(r"a=(diag|core)\b", u):
                 expected["504"].append(re.search(r"a=(\w+)", u).group(1))
                 return
@@ -227,7 +230,16 @@ def main():
         page.locator(".group-head", has_text="PROXY").first.locator("[aria-label='延迟测试']").click()
         check(wait_for(lambda: ctl(lambda c: c.get("p") == "/group/PROXY/delay")), "proxies: group delay test")
         check(wait_for(lambda: page.locator(".proxy-card", has_text="JP-02").locator(".delay.bad").count() > 0), "proxies: timeout shown for a node without delay")
-        page.locator(".proxy-card", has_text="HK 01").locator(".delay").click()
+        # S1 F3: a group where no member answers (the core's 504 "all proxies timeout") shows its
+        # members as timed out, not an error banner, as a single node's 504 does
+        page.locator(".group-head", has_text="AUTO").first.click()
+        page.wait_for_selector('.proxy-card[data-proxy^="AUTO"]')
+        page.locator(".group-head", has_text="AUTO").first.locator("[aria-label='延迟测试']").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("p") == "/group/AUTO/delay")), "proxies: group delay test (all members time out)")
+        check(wait_for(lambda: page.locator('.proxy-card[data-proxy^="AUTO"]', has_text="US 03").locator(".delay.bad").count() > 0), "proxies: group 504 marks every member timed out")
+        check(page.locator(".banner", has_text="all proxies timeout").count() == 0, "proxies: group 504 is no error banner")
+        page.locator(".group-head", has_text="AUTO").first.click()
+        page.locator(".proxy-card", has_text="HK 01").first.locator(".delay").click()
         check(wait_for(lambda: ctl(lambda c: c.get("p") == "/proxies/HK 01/delay")), "proxies: single node delay test")
         check(wait_for(lambda: page.locator(".proxy-card", has_text="HK 01").locator(".delay", has_text="88 ms").count() > 0), "proxies: delay value shown")
         page.locator(".proxy-card", has_text="US 03").click()
@@ -302,6 +314,26 @@ def main():
         page.locator(".save-bar .btn", has_text="保存").click()
         check(wait_for(lambda: page.locator(".row", has_text="e2e.example").count() > 0), "profiles: custom rules saved")
         check("DOMAIN-SUFFIX,e2e.example,DIRECT" in read(os.path.join(DATA, "profiles", pid[0], "rules")), "profiles: rules file written")
+        # S1 F4: the group names cannot be read (a=groups answers no JSON): adding a rule still
+        # works, the target is typed in (it used to be an empty list, a dead end)
+        groups_route = re.compile(r"/cgi-bin/api\?a=groups")
+        page.route(groups_route, lambda route: route.fulfill(status=200, content_type="application/json", body="not json"))
+        back()
+        page.locator(".profile-item", has_text="E2E-2").locator("[aria-label='更多']").click()
+        page.locator(".sheet .row", has_text="自定义规则").click()
+        page.wait_for_selector(".bar-title >> text=自定义规则")
+        check(banner("读取策略组名失败"), "profiles: rules page says the group names could not be read")
+        page.locator(".bar-btn[aria-label='添加规则']").click()
+        page.locator(".sheet .row", has=page.locator(".row-title", has_text=re.compile("^DOMAIN-SUFFIX$"))).first.click()
+        page.locator(".dialog input").first.fill("f4.example")
+        page.locator(".dialog .btn", has_text="确定").click()
+        page.wait_for_timeout(300)
+        check(page.locator(".dialog", has_text="策略组名").count() > 0, "profiles: rule target typed in when the group names are missing")
+        page.locator(".dialog input").first.fill("DIRECT")
+        page.locator(".dialog .btn", has_text="确定").click()
+        check(wait_for(lambda: "DOMAIN-SUFFIX,f4.example,DIRECT" in read(os.path.join(DATA, "profiles", pid[0], "rules"))), "profiles: rule with a typed target saved")
+        idle()
+        page.unroute(groups_route)
         shot("09-rules")
         back()
         # script
@@ -337,6 +369,15 @@ def main():
         check(wait_for(lambda: page.locator(".profile-item", has_text="Pasted").count() == 0), "profiles: delete (profile_delete)")
         idle()
         shot("06b-profiles")
+        # S1 F2: the dashboard's profile card update says when applying the update failed (it
+        # used to say success), as the profiles page does
+        flag("apply.fail")
+        tab("仪表盘")
+        page.locator(".card [aria-label='更新']").first.click()
+        check(wait_for(lambda: page.locator(".banner.error", has_text="生成配置失败").count() > 0), "dashboard: profile update whose apply failed is an error")
+        idle()
+        flag("apply.fail", False)
+        tab("配置")
 
         # ------------------------------------------------------------ tools: requests / rules / resources / logs
         tab("工具")
@@ -417,6 +458,10 @@ def main():
         check(wait_for(lambda: page.locator(".dialog", has_text="不支持通配").count() > 0, 5) and page.locator(".dialog .btn", has_text="确定").is_disabled(), "settings: 共享网卡 wildcard refused (exact names, was HOTSPOT_IFACES ap+)")
         page.locator(".dialog .btn", has_text="取消").click()
         idle()
+        # S1 F1: an optional list (settings.def default "") can be cleared again; concordd takes the
+        # empty value (settings.rs validate), the dialog used to keep 确定 disabled for it
+        text_setting("网络", "绕过排除", "EBPF_LOCAL_BYPASS_EXCLUDE", "10.0.0.0/8")
+        text_setting("网络", "绕过排除", "EBPF_LOCAL_BYPASS_EXCLUDE", "")
         n0 = applies()
         toggle("网络", "IPv6", "EBPF_LOCAL_IPV6")  # was IPv6 透明代理, IPV6_TPROXY
         check(applies() > n0, "settings: EBPF_LOCAL_IPV6 regenerates the profile (was: IPV6_TPROXY restarts the core)")

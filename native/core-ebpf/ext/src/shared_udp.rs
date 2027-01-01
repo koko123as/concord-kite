@@ -21,6 +21,7 @@
 //! | SU-E5 | each started UDP listener of the shared set runs its read loop; each datagram is `NewPacket` | listener.go (loopUDPIn); :70-72 |
 //! | SU-E6 | the listeners' send: the listener of the token's family, `sendmsg` (`core_ebpf_tc::udp_send::send_msg`, shared with the cgroup path) to the client with the token's packet info; none for a family without a started listener | listener.go:339-351 |
 //! | SU-E8 | R26 ②c LC4/LC6 (sing-box 8fcc403, c1 C-S7/C-S8): the shared rewrite has the batch interface, so each listener's loop is `loopUDPIn`'s batch branch; each batch is `NewOOBPacketBatch`: mismatched lengths drop it, otherwise each datagram is `handlePacket(…, takeOwnership=true)`, the bound one handed to the NAT by `NewPacketBuffer`, the rest dropped (`Release`) | common/listener/listener_udp.go:131-143; shared_rewrite_connection.go:74-128 |
+//! | SU-E9 | a reply batch goes out per family through the listener's OOB batch writer (`udp4Batch` / `udp6Batch`, made when the listener starts with `udpgso.Disabled(nil)`): sendmmsg with the UDP_SEGMENT offload; one `sendmsg` per datagram only for a listener without one; no open listener of the family is the batch-family error (shared with the cgroup set, [`listener_set_send_batch`]) | listener.go:161-169, :353-410 |
 //! | SU-E7 | `GET /ebpf` adds the shared table's count to `udp.session_count` and the shared NAT's diagnostics to `udp.nat` (`addUDPNATDiagnostics`); a NAT that is gone adds nothing | diagnostics_snapshot.go:329-333; diagnostics_model.go:68-92 |
 //!
 //! Decisions (推断):
@@ -41,8 +42,6 @@
 //! - the read loop takes the interfaces lock for every datagram (`sharedBackendInstance()` in
 //!   [`SharedUdpDeps::bind_packet`]) and the listener set's lock for the selected port, where Go
 //!   reads an atomic pointer and the set under a read lock;
-//! - replies go out one `sendmsg` per datagram: no `sendmmsg` batch writer
-//!   (listener.go:353-410's `WriteOOBPacketBatch` branch), see udp-nat `shared_packet` SH9;
 //! - the listener set is a `Mutex` (not Go's `RWMutex`), so a reply's send ([`ListenerSend`])
 //!   and the read loop's per-datagram `selected_port` serialize on it.
 
@@ -59,17 +58,22 @@ use core_ebpf_config::udp::UdpSessionKey;
 use core_ebpf_config::warning_limiter::WarningLimiter;
 use core_ebpf_tc::cgroup_socket::PROTOCOL_UDP;
 use core_ebpf_tc::shared_network::FlowHandle;
+use core_ebpf_tc::tc_listeners::{InternalListenerSet, ProdListener};
 use core_ebpf_tc::tc_udp_loop::spawn_udp_in_loop;
-use core_ebpf_tc::udp_oob_batch::OobPacketBatch;
+use core_ebpf_tc::udp_oob_batch::{OobPacketBatch, OobPacketBatchWriter};
 use core_ebpf_tc::udp_send::send_msg;
-use core_ebpf_udp_nat::service::{NewSession, OnClose, Prepared, UdpNatConn, UdpNatPacketHandler, UdpNatService};
+use core_ebpf_udp_nat::service::{
+    collect_write_drops, NewSession, OnClose, Prepared, UdpNatConn, UdpNatPacketHandler, UdpNatService, WriteDrops,
+    WriteError,
+};
 use core_ebpf_udp_nat::shared_packet::{
-    close_shared_session, shared_packet_binding, LookedUpFlow, SharedListenerSend, SharedPacketWriter,
-    SharedUdpBackend, SharedUdpBackendSource,
+    close_shared_session, shared_packet_binding, write_group_per_packet, LookedUpFlow, SharedListenerSend,
+    SharedPacketWriter, SharedUdpBackend, SharedUdpBackendSource, ERR_BATCH_FAMILY_UNAVAILABLE,
 };
 use core_ebpf_udp_nat::shared_udp_state::SharedUdpClientTable;
 
 use crate::shared_rewrite_prod::{FlowBackendSource, SharedListeners};
+use crate::tc_udp::reply_batch_error;
 
 /// `sharedRewrite.sharedUDPClientTable`
 pub type SharedTable = SharedUdpClientTable<FlowHandle>;
@@ -121,6 +125,63 @@ impl SharedListenerSend for ListenerSend {
         let fd = listener.socket()?.as_raw_fd();
         Some(send_msg(fd, payload, packet_info, client))
     }
+
+    /// SU-E9: listener.go:372-397 `writeGroup` under the set's lock ([`listener_set_send_batch`]).
+    fn send_batch(
+        &self,
+        payloads: &[&[u8]],
+        packet_infos: &[&[u8]],
+        client: SocketAddr,
+        sources: &[IpAddr],
+    ) -> (WriteDrops, Option<WriteError>) {
+        let set = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        listener_set_send_batch(&set, payloads, packet_infos, client, sources)
+    }
+}
+
+/// A started UDP listener as `writeUDPBatch` reads it: its batch writer (`udp4Batch` /
+/// `udp6Batch`, listener.go:161-169) and its socket (`current.UDPConn()`).
+pub trait UdpBatchListener {
+    fn batch_writer(&self) -> Option<&OobPacketBatchWriter>;
+    fn socket_fd(&self) -> Option<i32>;
+}
+
+impl UdpBatchListener for ProdListener {
+    fn batch_writer(&self) -> Option<&OobPacketBatchWriter> {
+        self.udp_batch_writer()
+    }
+    fn socket_fd(&self) -> Option<i32> {
+        self.socket().map(|f| f.as_raw_fd())
+    }
+}
+
+/// SU-E9: listener.go:372-397 `writeGroup` for one family's group (the shared and the cgroup
+/// listener sets): no open listener of the family is :382-384's error; with the listener's batch
+/// writer, `WriteOOBPacketBatch(buffers, packetInfos, destinations)` (:386-388: sendmmsg, the
+/// UDP_SEGMENT offload grouping same-size datagrams with the same packet info); without one,
+/// one `sendmsg` per datagram (:389-396). The group's drops and its fatal error.
+pub fn listener_set_send_batch<L: UdpBatchListener>(
+    set: &InternalListenerSet<L>,
+    payloads: &[&[u8]],
+    packet_infos: &[&[u8]],
+    client: SocketAddr,
+    sources: &[IpAddr],
+) -> (WriteDrops, Option<WriteError>) {
+    let Some(first) = sources.first() else { return (WriteDrops::default(), None) };
+    let listener = if first.is_ipv6() { set.udp6.as_ref() } else { set.udp4.as_ref() };
+    let Some((listener, fd)) = listener.and_then(|l| l.socket_fd().map(|fd| (l, fd))) else {
+        return (WriteDrops::default(), Some(WriteError::Fatal(io::Error::other(ERR_BATCH_FAMILY_UNAVAILABLE))));
+    };
+    if let Some(writer) = listener.batch_writer() {
+        let destinations = vec![client; payloads.len()];
+        let mut drops = WriteDrops::default();
+        let fatal = match writer.write_oob_packet_batch(payloads, packet_infos, &destinations) {
+            Ok(()) => None,
+            Err(e) => collect_write_drops(Some(reply_batch_error(e)), &mut drops).map(WriteError::Fatal),
+        };
+        return (drops, fatal);
+    }
+    write_group_per_packet(&mut |p, i, _| Some(send_msg(fd, p, i, client)), payloads, packet_infos, sources)
 }
 
 /// What the shared UDP path needs from the shared rewrite (`*sharedRewrite`).

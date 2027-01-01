@@ -19,7 +19,7 @@
 //! | W4 | `ensureReplyBinding`: an existing binding is used; otherwise the client must have a binding of the address's family with alias budget left, the alias is installed (`setDirectReplyBinding`) and read back; each failure has its error text | :251-270 |
 //! | W5 | without a caller-supplied socket factory (`newReplySocket == nil`) and no retained return route on the binding, the return route is retained from a same-family original over the current backend; no backend is "TC eBPF backend is closed" | :271-279 |
 //! | W6 | an empty batch is `os.ErrInvalid`, nothing sent (a slice of pairs cannot have differing lengths) | :282-286 |
-//! | W7 | a batch is grouped by `destination` in first-seen order (udp_batch_scratch.go:128-142); per group: binding failure or full pool rejects each of its packets and the next group goes on, another pool error joins the result; a fatal send stops its group (W-1, review §158: the sendmmsg writer returns at the first fatal error); all drops (busy, too large, rejected) are one count joined after the fatal errors | :287-312; common/udpio sendmmsg writer |
+//! | W7 | a batch is grouped by `destination` in first-seen order (udp_batch_scratch.go:128-142); per group: binding failure or full pool rejects each of its packets and the next group goes on, another pool error joins the result; each group is one `ReplySend::send_batch` (`entry.writer.WritePacketBatch`, sendmmsg + UDP_SEGMENT offload in ext); a fatal send stops its group (W-1, review §158: the sendmmsg writer returns at the first fatal error); all drops (busy, too large, rejected) are one count joined after the fatal errors | :287-312; common/udpio sendmmsg writer |
 
 use std::io;
 use std::net::SocketAddr;
@@ -30,11 +30,40 @@ use core_ebpf_config::warning_limiter::WarningLimiter;
 
 use crate::client_state::{TcAssignment, TcBackend, UdpClientState, UdpClientTable};
 use crate::reply_socket_pool::{is_reply_socket_capacity, Cleanup, UdpReplySocketPool};
-use crate::service::{UdpNatWriter, WriteDrops, WriteError};
+use crate::service::{collect_write_drops, UdpNatWriter, WriteDrops, WriteError};
 
 /// The reply socket's send (`WriteToUDPAddrPort`; the batch is `entry.writer.WritePacketBatch`).
 pub trait ReplySend: Send + Sync {
+    /// W3: tc_connection.go:246 `entry.conn.WriteToUDPAddrPort`.
     fn send_to(&self, data: &[u8], destination: SocketAddr) -> io::Result<()>;
+
+    /// W7: tc_connection.go:310 `entry.writer.WritePacketBatch(group.buffers, group.destinations)`,
+    /// every datagram to `destination`. The error is the writer's: drops (busy / too large) and
+    /// at most one fatal error, after which the rest of the batch is not sent (the sendmmsg
+    /// writer, common/udpio/oob_batch_linux.go:430-484). The pooled sockets of ext send the batch
+    /// with sendmmsg and the UDP_SEGMENT offload (udp_reply_socket_pool.go:81, 108-116); this
+    /// default sends one datagram at a time with the same result.
+    fn send_batch(&self, data: &[&[u8]], destination: SocketAddr) -> Result<(), WriteError> {
+        let mut drops = WriteDrops::default();
+        let mut errs = Vec::new();
+        for d in data {
+            match datagram_write_result(self.send_to(d, destination)) {
+                Ok(()) => {}
+                Err(WriteError::Drops(x)) => {
+                    drops.busy += x.busy;
+                    drops.too_large += x.too_large;
+                }
+                Err(e) => {
+                    errs.push(e);
+                    break;
+                }
+            }
+        }
+        if drops.busy + drops.too_large > 0 {
+            errs.insert(0, WriteError::Drops(drops));
+        }
+        join(errs)
+    }
 }
 
 impl ReplySend for std::net::UdpSocket {
@@ -198,18 +227,9 @@ where
                 )));
                 continue;
             };
-            for data in group {
-                match datagram_write_result(socket.send_to(data, self.key.source)) {
-                    Ok(()) => {}
-                    Err(WriteError::Drops(d)) => {
-                        drops.busy += d.busy;
-                        drops.too_large += d.too_large;
-                    }
-                    Err(e) => {
-                        fatal.push(e);
-                        break;
-                    }
-                }
+            // tc_connection.go:310: one batch write per group
+            if let Some(err) = collect_write_drops(socket.send_batch(&group, self.key.source).err(), &mut drops) {
+                fatal.push(WriteError::Fatal(err));
             }
         }
         if drops.busy + drops.too_large + drops.rejected > 0 {

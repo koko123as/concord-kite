@@ -18,6 +18,8 @@ name = "core_ebpf_tc"
 # aya_load: the TcObjectLoader over aya and the object rewriter (b.2)
 aya = { version = "0.16", default-features = false }
 core-ebpf-abi = { path = "../abi" }
+# map_count_prod: the hand-built sb_map_count iterator program (map_count.go:29-67)
+core-ebpf-asm = { path = "../asm" }
 core-ebpf-config = { path = "../config" }
 core-ebpf-loader = { path = "../loader" }
 core-ebpf-maps = { path = "../maps" }

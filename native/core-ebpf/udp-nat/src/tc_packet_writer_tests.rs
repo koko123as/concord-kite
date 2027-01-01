@@ -253,3 +253,108 @@ fn writer_is_a_nat_writer() {
     w.write_packets(&[(b"y", a(DEST))]).unwrap();
     assert_eq!(f.log.lock().unwrap().len(), 2);
 }
+
+/// A reply socket whose sends follow a script of errnos (0 = sent).
+struct ScriptSock {
+    script: Mutex<Vec<i32>>,
+    sent: Mutex<Vec<Vec<u8>>>,
+}
+
+impl ReplySend for ScriptSock {
+    fn send_to(&self, data: &[u8], _destination: SocketAddr) -> io::Result<()> {
+        let mut script = self.script.lock().unwrap();
+        let errno = if script.is_empty() { 0 } else { script.remove(0) };
+        if errno != 0 {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        self.sent.lock().unwrap().push(data.to_vec());
+        Ok(())
+    }
+}
+
+/// W7 — `ReplySend::send_batch` default (tc_connection.go:310 over common/udpio/oob_batch_linux.go:
+/// 430-484, write_error.go:25-35): drops are one count and skip only their datagram; a fatal
+/// error stops the rest and is joined after the drops.
+#[test]
+fn w7_send_batch_default_drops_then_fatal() {
+    let s = ScriptSock { script: Mutex::new(vec![0, ENOBUFS, EMSGSIZE, 0]), sent: Mutex::default() };
+    let d = drops(s.send_batch(&[b"a", b"b", b"c", b"d"], a(CLIENT)));
+    assert_eq!(d, WriteDrops { busy: 1, too_large: 1, ..Default::default() });
+    assert_eq!(*s.sent.lock().unwrap(), vec![b"a".to_vec(), b"d".to_vec()]);
+
+    let s = ScriptSock { script: Mutex::new(vec![ENOBUFS, 111, 0]), sent: Mutex::default() };
+    match s.send_batch(&[b"a", b"b", b"c"], a(CLIENT)) {
+        Err(WriteError::Joined(errs)) => {
+            assert!(matches!(errs[0], WriteError::Drops(WriteDrops { busy: 1, too_large: 0, rejected: 0 })));
+            assert!(matches!(&errs[1], WriteError::Fatal(e) if e.raw_os_error() == Some(111)));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(s.sent.lock().unwrap().is_empty(), "nothing after the fatal error");
+    assert!(s.send_batch(&[b"x"], a(CLIENT)).is_ok());
+}
+
+/// A reply socket that records each batch write and answers it with a fixed result.
+struct BatchSock {
+    calls: Arc<Mutex<Vec<(SocketAddr, usize, SocketAddr)>>>,
+    source: SocketAddr,
+    fatal: bool,
+}
+
+impl ReplySend for BatchSock {
+    fn send_to(&self, _data: &[u8], _destination: SocketAddr) -> io::Result<()> {
+        panic!("a batch must go through send_batch");
+    }
+    fn send_batch(&self, data: &[&[u8]], destination: SocketAddr) -> Result<(), WriteError> {
+        self.calls.lock().unwrap().push((self.source, data.len(), destination));
+        let d = WriteError::Drops(WriteDrops { busy: 1, too_large: 1, ..Default::default() });
+        if self.fatal {
+            Err(WriteError::Joined(vec![d, WriteError::Fatal(io::Error::from_raw_os_error(111))]))
+        } else {
+            Err(d)
+        }
+    }
+}
+
+/// W7 — tc_connection.go:287-312: each destination group is one `entry.writer.WritePacketBatch`
+/// to the client (so the batch writer's GSO grouping sees the whole group, udp_reply_socket_pool.go:
+/// 81); the writer's drops add to the batch's one count and its fatal error is joined first.
+#[test]
+fn w7_each_group_is_one_batch_write() {
+    for fatal in [false, true] {
+        let key =
+            UdpSessionKey { source: a(CLIENT), scope: UdpSessionScope::LocalTc, socket_cookie: 7, interface_index: 0 };
+        let table: Arc<UdpClientTable<Asg, u32>> = Arc::new(UdpClientTable::default());
+        let state = table.claim_nat_state(&key);
+        let backend = Arc::new(Backend::default());
+        state.bind_tc_assignment(&backend, a(CLIENT), a(DEST), 0, &Asg(7)).unwrap();
+        let calls: Arc<Mutex<Vec<(SocketAddr, usize, SocketAddr)>>> = Arc::default();
+        let c = calls.clone();
+        let writer = TcPacketWriter {
+            key,
+            client_state: state,
+            table,
+            sockets: Arc::new(UdpReplySocketPool::new(0, Duration::from_secs(60))),
+            factory: Arc::new(move |source| Ok((BatchSock { calls: c.clone(), source, fatal }, None))),
+            custom_factory: false,
+            backend: Arc::new(move || Some(backend.clone())),
+            capacity_warning: Arc::new(WarningLimiter::default()),
+            warn: Arc::new(|_| {}),
+        };
+        let v6 = a("[2001:db8::1]:53");
+        let r = writer.write_batch(&[(b"1", a(DEST)), (b"2", a(DEST)), (b"3", v6), (b"4", a(DEST))]);
+        assert_eq!(*calls.lock().unwrap(), vec![(a(DEST), 3, a(CLIENT))]);
+        let want = WriteDrops { busy: 1, too_large: 1, rejected: 1 };
+        if fatal {
+            match r {
+                Err(WriteError::Joined(errs)) => {
+                    assert!(matches!(&errs[0], WriteError::Fatal(e) if e.raw_os_error() == Some(111)));
+                    assert!(matches!(&errs[1], WriteError::Drops(d) if *d == want));
+                }
+                other => panic!("{other:?}"),
+            }
+        } else {
+            assert_eq!(drops(r), want);
+        }
+    }
+}

@@ -9,11 +9,12 @@
 //! - RP2 a program's info by fd: type, id, name and its map ids (a second info call sized by
 //!   `nr_map_ids`, as cilium `ProgramInfo.MapIDs`).
 //! - RP3 `open_map(id)` opens the map by id and walks its keys to the end (`ENOENT`).
-//! - RP4 decision (not upstream yet here): the kernel element-count iterator (`map_count.go:29-67`,
-//!   the hand-built `core_ebpf_asm::map_count` program) is not loaded; the request fails with
-//!   [`KERNEL_COUNTS_NOT_WIRED`], so each Hash / LRUHash map reports the
-//!   `kernel_count_unavailable` fallback and is enumerated within the bounded budget — what
-//!   sing-ebpf does on a kernel without the BTF / kfunc (map_count.go:16-18).
+//! - RP4 the kernel element counts: `map_count.go:19-91` through [`crate::map_count_prod`] (the
+//!   hand-built `core_ebpf_asm::map_count` iterator program on this kernel's BTF). A kernel
+//!   without the BTF / kfunc fails the request, so each Hash / LRUHash map reports the
+//!   `kernel_count_unavailable` fallback and is enumerated within the bounded budget
+//!   (map_count.go:16-18); otherwise the counted maps are `kernel_count` mode. (R27 left this
+//!   unwired; R28 c2 wires it.)
 
 use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -22,9 +23,6 @@ use core_ebpf_maps::sys::{map_operation, BPF_MAP_GET_NEXT_KEY};
 use core_ebpf_maps::{Errno, MapFd, ScanSource};
 
 use crate::runtime_resources::{InspectedMap, RuntimeKernel, RuntimeMapInfo, RuntimeProgram};
-
-/// RP4
-pub const KERNEL_COUNTS_NOT_WIRED: &str = "kernel map counts are not available in this build";
 
 const BPF_MAP_GET_FD_BY_ID: i64 = 14;
 const BPF_OBJ_GET_INFO_BY_FD: i64 = 15;
@@ -151,8 +149,8 @@ impl RuntimeKernel for ProdRuntimeKernel {
         open_map_by_id(id)
     }
     /// RP4
-    fn kernel_map_counts(&self, _ids: &[u32]) -> Result<BTreeMap<u32, u32>, String> {
-        Err(KERNEL_COUNTS_NOT_WIRED.into())
+    fn kernel_map_counts(&self, ids: &[u32]) -> Result<BTreeMap<u32, u32>, String> {
+        crate::map_count_prod::read_kernel_map_counts_with(&crate::map_count_prod::ProdCounterLoader, ids)
     }
 }
 
@@ -194,14 +192,20 @@ mod tests {
         let mut budget = InspectionBudget::new(&ctx, std::time::Instant::now() + std::time::Duration::from_secs(60));
         let scan = crate::runtime_resources::inspect_map_entries_budget(&opened, 4, 16, false, &mut budget);
         assert_eq!(scan, (3, vec![], None));
-        // RP4 through the whole inspection: no kernel count, bounded enumeration instead
+        // RP4 through the whole inspection: a kernel count where the kernel BTF has the counter,
+        // bounded enumeration instead where it does not
         let mut owner = RuntimeResources::default();
         owner.add_map(Ok(Some((id, info))), MapMetadata::RUNTIME);
         let state = crate::runtime_resources::inspect_runtime_resources_context(&ctx, &ProdRuntimeKernel, vec![owner]);
         let m = &state.map_occupancy.maps[0];
+        let counted = crate::map_count_prod::kernel_map_count_btf().is_ok();
         assert_eq!(
-            (m.entries, m.observation_fallback.as_str(), m.pressure.as_str()),
-            (3, "kernel_count_unavailable", "healthy")
+            (m.entries, m.occupancy_mode.as_str(), m.observation_fallback.as_str(), m.pressure.as_str()),
+            if counted {
+                (3, "kernel_count", "", "healthy")
+            } else {
+                (3, "exact_scan", "kernel_count_unavailable", "healthy")
+            }
         );
         assert_eq!(state.map_occupancy.status, "pass");
     }
@@ -257,9 +261,9 @@ mod tests {
         assert_eq!(kernel_name(&[b'a'; 16]), "a".repeat(16), "a full-width name has no NUL");
     }
 
-    // RP4 — the production kernel reports no element counts
+    // RP4 — the production kernel asks nothing for no id (map_count.go:23-25)
     #[test]
-    fn rp4_kernel_counts_not_wired() {
-        assert_eq!(ProdRuntimeKernel.kernel_map_counts(&[1]), Err(KERNEL_COUNTS_NOT_WIRED.to_string()));
+    fn rp4_kernel_counts_wired_no_id_asks_nothing() {
+        assert_eq!(ProdRuntimeKernel.kernel_map_counts(&[]), Ok(BTreeMap::new()));
     }
 }

@@ -67,8 +67,8 @@ use crate::cgroup_prepare_open::{prepare_cgroup_open, CgroupOpenConfig, CgroupOp
 use crate::cgroup_program::CgroupLoadState;
 use crate::cgroup_runtime_prod::ProdCgroupRuntime;
 use crate::error::KernelError;
-use crate::policy_update::{TcCidrMap, TcPortMap};
 use crate::populate::populate_compiled_policy_maps;
+use crate::populate::{TcCidrMap, TcPortMap};
 use crate::populate_sys::{FdPolicyMaps, FdPrefixSet, CIDR_TARGETS, PORT_TARGETS};
 use crate::{LpmCheck, TcError};
 

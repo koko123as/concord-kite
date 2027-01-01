@@ -204,11 +204,14 @@ export function EnumSetting(props: { k: string; title: string; sub?: string; opt
   return <ListItem title={props.title} subtitle={props.sub} value={cur ? cur.label.replace('（推荐）', '') : v} chevron disabled={!s || saving || props.disabled} onClick={pick} />;
 }
 
-const cidrs = (v: string) => (v.trim().split(/\s+/).every((x) => /^[0-9A-Fa-f:.]+\/\d{1,3}$/.test(x)) ? '' : '空格分隔的 CIDR，例如 10.0.0.0/8 fd00::/8');
-const ports = (v: string) => (v.trim().split(/\s+/).every((x) => /^\d{1,5}$/.test(x) && +x > 0 && +x < 65536) ? '' : '空格分隔的端口 1–65535');
-const portRanges = (v: string) => (v.trim().split(/\s+/).every((x) => /^\d{1,5}:\d{1,5}$/.test(x)) ? '' : '空格分隔的端口范围，例如 1000:2000');
-const macs = (v: string) => (v.trim().split(/\s+/).every((x) => /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(x)) ? '' : '空格分隔的 MAC 地址');
-const exactIfaces = (v: string) => (/^[A-Za-z0-9._ -]+$/.test(v) ? '' : '空格分隔的网卡精确名（不支持通配），例如 wlan2');
+// optional lists (settings.def default ""): an empty value clears the key, as concordd accepts it
+// (settings.rs validate: cidrs / ports / portranges / macs / ifnames split on whitespace)
+const optional = (check: (v: string) => string) => (v: string) => (v.trim() ? check(v) : '');
+const cidrs = optional((v) => (v.trim().split(/\s+/).every((x) => /^[0-9A-Fa-f:.]+\/\d{1,3}$/.test(x)) ? '' : '空格分隔的 CIDR，例如 10.0.0.0/8 fd00::/8'));
+const ports = optional((v) => (v.trim().split(/\s+/).every((x) => /^\d{1,5}$/.test(x) && +x > 0 && +x < 65536) ? '' : '空格分隔的端口 1–65535'));
+const portRanges = optional((v) => (v.trim().split(/\s+/).every((x) => /^\d{1,5}:\d{1,5}$/.test(x)) ? '' : '空格分隔的端口范围，例如 1000:2000'));
+const macs = optional((v) => (v.trim().split(/\s+/).every((x) => /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(x)) ? '' : '空格分隔的 MAC 地址'));
+const exactIfaces = optional((v) => (/^[A-Za-z0-9._ -]+$/.test(v) ? '' : '空格分隔的网卡精确名（不支持通配），例如 wlan2'));
 
 function NetworkPage() {
   const { get } = useSettings();

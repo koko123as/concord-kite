@@ -587,7 +587,14 @@ fn panel_service(args: &[String]) -> i32 {
                 out("stopped\n");
             }
         }
-        "apply" => out("OK 已热重载\n"),
+        // `$STUB_DIR/apply.fail`: the generation fails (the panel shows the apply error)
+        "apply" => {
+            if flag("apply.fail") {
+                out("ERROR 生成配置失败：stub\n")
+            } else {
+                out("OK 已热重载\n")
+            }
+        }
         "start" => start(),
         "stop" => {
             if flag("stop.hang") {

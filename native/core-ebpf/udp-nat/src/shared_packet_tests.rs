@@ -68,6 +68,9 @@ struct FakeSend {
     no_v6: bool,
     /// errnos the next sends return, in order
     errors: Mutex<Vec<i32>>,
+    /// answer `send_batch` itself (the ext batch writer): record the group, report one busy drop
+    batch_writer: bool,
+    batches: Mutex<Vec<(usize, SocketAddr, Vec<IpAddr>)>>,
 }
 
 impl SharedListenerSend for FakeSend {
@@ -87,6 +90,24 @@ impl SharedListenerSend for FakeSend {
         }
         self.sent.lock().unwrap().push((payload.to_vec(), packet_info.to_vec(), client, source));
         Some(Ok(()))
+    }
+    fn send_batch(
+        &self,
+        payloads: &[&[u8]],
+        packet_infos: &[&[u8]],
+        client: SocketAddr,
+        sources: &[IpAddr],
+    ) -> (WriteDrops, Option<WriteError>) {
+        if !self.batch_writer {
+            return write_group_per_packet(
+                &mut |p, i, s| self.send_msg(p, i, client, s),
+                payloads,
+                packet_infos,
+                sources,
+            );
+        }
+        self.batches.lock().unwrap().push((payloads.len(), client, sources.to_vec()));
+        (WriteDrops { busy: 1, ..Default::default() }, None)
     }
 }
 
@@ -403,4 +424,53 @@ fn sh10_sh11_reply_binding_recovery() {
     bind(&w2, "1.1.1.1:53", "198.18.0.1", Some(1));
     w2.backend = none_source();
     assert_eq!(w2.ensure_reply_binding(a("8.8.8.8:53")).unwrap_err(), ERR_BACKEND_CLOSED);
+}
+
+/// SH9 — listener.go:389-396 `writeGroup`'s per-packet branch: drops skip their datagram, a fatal
+/// error or a missing listener stops the group.
+#[test]
+fn sh9_write_group_per_packet() {
+    let results = Mutex::new(vec![Some(105), Some(90), None, Some(1), None]);
+    let sent = Mutex::new(Vec::new());
+    let mut send = |d: &[u8], _i: &[u8], _s: IpAddr| {
+        let r = results.lock().unwrap().remove(0);
+        sent.lock().unwrap().push(d.to_vec());
+        Some(r.map_or(Ok(()), |e| Err(io::Error::from_raw_os_error(e))))
+    };
+    let src = [ip("198.18.0.1"); 5];
+    let infos: [&[u8]; 5] = [&[]; 5];
+    let (d, f) = write_group_per_packet(&mut send, &[p(b"1"), p(b"2"), p(b"3"), p(b"4"), p(b"5")], &infos, &src);
+    assert_eq!(d, WriteDrops { busy: 1, too_large: 1, ..Default::default() });
+    assert!(matches!(f, Some(WriteError::Fatal(e)) if e.raw_os_error() == Some(1)));
+    assert_eq!(sent.lock().unwrap().len(), 4, "nothing after the fatal error");
+    let (d, f) = write_group_per_packet(&mut |_, _, _| None, &[p(b"1")], &infos[..1], &src[..1]);
+    assert_eq!(d, WriteDrops::default());
+    assert!(matches!(f, Some(WriteError::Fatal(e)) if e.to_string() == ERR_BATCH_FAMILY_UNAVAILABLE));
+}
+
+/// SH9 — :191-222; listener.go:372-397, :386-388: each family's group is one
+/// `send_batch` (the listener's batch writer), IPv4 first, with every packet's token packet
+/// info; the writer's drops add to the batch's count.
+#[test]
+fn sh9_each_family_is_one_send_batch() {
+    let b = Arc::new(Backend::default());
+    let send = Arc::new(FakeSend { batch_writer: true, ..Default::default() });
+    let (w, _) = writer(&b, send.clone());
+    bind(&w, "[2001:db8::1]:53", "fd00::1", Some(26));
+    bind(&w, "1.1.1.1:53", "198.18.0.1", Some(24));
+    let r = w.write_batch(&[
+        (p(b"6"), a("[2001:db8::1]:53")),
+        (p(b"4"), a("1.1.1.1:53")),
+        (p(b"5"), a("1.1.1.1:53")),
+        (p(b"x"), a("8.8.8.8:53")),
+    ]);
+    match r {
+        Err(WriteError::Drops(d)) => assert_eq!(d, WriteDrops { busy: 2, rejected: 1, ..Default::default() }),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        *send.batches.lock().unwrap(),
+        vec![(2, a(CLIENT), vec![ip("198.18.0.1"), ip("198.18.0.1")]), (1, a(CLIENT), vec![ip("fd00::1")]),]
+    );
+    assert!(send.sent.lock().unwrap().is_empty());
 }
