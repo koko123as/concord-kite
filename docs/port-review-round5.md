@@ -4056,3 +4056,4 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - **批 51 审查：过**（确认逐段读 diff、对照上游 :408-418、:486-507）。SampleOwner 以 Weak 保分配的做法与 Go「map 持有 owner」同构，论证成立；API 变化调用方已全覆盖；fakeip_icmp 由哈希改为逐槽精确比较，更贴近上游。**§198 S2 在此关闭**（确认）。
 - 小建议（不须修）：`SampleOwner::of` 的 `_keep` 可直接存 `Weak<T>` 的类型擦除（现为多一层 `Arc` 包装），属微优化；`Debug` 打印地址仅用于诊断。
 - 合入：integrate/ebpf 177017d ← `merge --no-ff 154b858`，冲突按上文解，预跑 jobs=all 全绿后推。
+- CI 与推送（确认）：合并 177017d → 6129414（merge --no-ff 154b858，冲突按上文解），3 文件 +255/−58；本地 fmt（concordd、core-ebpf、ext rustfmt --check）通过、零 Go、无本机路径。预跑 run 53072257736（wip/ci/m-r25-9 @6129414，jobs=all）七作业全绿（panel、core-ebpf、concordd、core、core-ebpf-ext、core-ebpf-privileged-tc、build），VERDICT: GREEN，第 1 轮即绿。**已推入** integrate/ebpf 177017d → 6129414（只推一次）。编码1 e669215（M4a）/c37f840（T4）/4b45986（M4b）不在本批。下一节 §201。
