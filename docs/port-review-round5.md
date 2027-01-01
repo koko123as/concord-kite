@@ -3943,3 +3943,4 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### 结论
 - **批 48 审查：过**（确认逐段读 diff 并对照上游）。CS1–CS3 与 recordCounterSample 一致，Arc 地址作 owner 在生产中无复用风险；PK12 探测时机、挂载（调用线程 cgroup、multi-only）、清理与失败语义与上游一致；退役用例已登记。合入后预跑 jobs=all 全绿方可推 integrate/ebpf。
+- CI 与推送（确认）：合并 158c9f2 → d559e48（merge 72022a7，无冲突，5 文件 +208/−31）；本地 fmt（concordd、core-ebpf、ext rustfmt --check）通过、零 Go、无本机路径。预跑 run 53062765979（wip/ci/m-r25-6 @d559e48，jobs=all）七作业全绿，VERDICT: GREEN。**已推入** integrate/ebpf 158c9f2 → d559e48（只推一次）。编码1 b55890a（M4 veth+netns E2E）在预跑开始后才到，未纳入，留批 49。下一节 §198。
