@@ -434,6 +434,9 @@ impl<'a> Svc<'a> {
                 }
             }
         }
+        // A7: the start's deadline for `[INFO] started` runs from here, as NetProxy's
+        // serviceReadyTimeout runs from the spawned sing-box (lifecycle.go:248)
+        let spawned = Instant::now();
         let rejected = |t: &str| t.contains("config apply failed") || t.contains("invalid_params");
         let mut i = 0;
         while i < 40 {
@@ -486,7 +489,7 @@ impl<'a> Svc<'a> {
         // (NetProxy dfa0788 lifecycle.go:247-251: the core exits before it is ready, startCore
         // fails with the log evidence and failServiceStart stops it). concord keeps running and
         // only logs the fault, so read the log (cleared above) once the core has started
-        if let Some(why) = self.start_listener_faults() {
+        if let Some(why) = self.start_listener_faults(spawned) {
             self.log(&format!("ERROR: the core started but its listeners did not: {why}"));
             let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
             return false;
@@ -790,10 +793,11 @@ impl<'a> Svc<'a> {
     /// Q-G ④: the services faults of a core just started (its log was cleared before the start).
     /// Its controller answers before the engine has started (bins/desktop standalone.rs run: the
     /// controller first, then start, which ends with `[INFO] started`), so wait for that line
-    /// (at most START_FAULT_WAIT; a core that exits meanwhile has nothing more to say), then read
-    /// as after a reload (FAULT_SETTLE: the fault lines are printed on a task of their own).
-    fn start_listener_faults(&self) -> Option<String> {
-        let until = Instant::now() + START_FAULT_WAIT;
+    /// (until START_FAULT_WAIT after the core was spawned, start_fault_until; a core that exits
+    /// meanwhile has nothing more to say), then read as after a reload (FAULT_SETTLE: the fault
+    /// lines are printed on a task of their own).
+    fn start_listener_faults(&self, spawned: Instant) -> Option<String> {
+        let until = start_fault_until(spawned);
         while Instant::now() < until
             && self.is_running()
             && !read_text(&self.logf()).unwrap_or_default().lines().any(|l| l.trim() == "[INFO] started")
@@ -1122,9 +1126,21 @@ fn cap(secs: u64, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> crate::uti
 // ------------------------------------------------------------------ listener faults (Q-G)
 /// How long after the core's answer a fault line may still arrive (listener_faults_since).
 const FAULT_SETTLE: Duration = Duration::from_millis(300);
-/// How long `service start` waits for the core's `[INFO] started` before it reads the faults
-/// (start_listener_faults); the core's readiness itself is its controller port, as before.
-const START_FAULT_WAIT: Duration = Duration::from_secs(10);
+/// How long after spawning the core `service start` waits for its `[INFO] started` before it
+/// reads the faults (start_listener_faults); the core's readiness itself is its controller port,
+/// as before. A7 decision: NetProxy's value, dfa0788 internal/host/lifecycle.go:23
+/// serviceReadyTimeout = 30 * time.Second, the time waitForServiceReady
+/// (lifecycle_process.go:80-130) gives a spawned sing-box to report it has started, counted from
+/// the spawn (lifecycle.go:248). The old 10 s failed nothing but read the faults too early on a
+/// slow phone: a listener whose fault came after 10 s passed the start.
+const START_FAULT_WAIT: Duration = Duration::from_secs(30);
+
+/// The deadline of start_listener_faults: START_FAULT_WAIT after the core was spawned, the way
+/// NetProxy's probe context (lifecycle_process.go:97 context.WithTimeout(ctx, timeout)) starts
+/// when the core has been spawned, not when its controller first answers.
+fn start_fault_until(spawned: Instant) -> Instant {
+    spawned + START_FAULT_WAIT
+}
 /// At most this much of the log is read after the mark (NetProxy dfa0788
 /// internal/host/lifecycle_diagnostics.go:19 lifecycleEvidenceLimit = 16 << 10).
 const FAULT_EVIDENCE: u64 = 16 << 10;
@@ -1430,6 +1446,18 @@ mod tests {
         std::fs::write(&f, "[INFO] other!!\n[ERROR] a\n").unwrap();
         assert_eq!(log_since(&f, &m1), "");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A7: `service start` gives the core NetProxy's 30 s to report `[INFO] started`
+    /// (NetProxy dfa0788 src/netproxyd/internal/host/lifecycle.go:23 serviceReadyTimeout =
+    /// 30 * time.Second), counted from the spawn (lifecycle.go:248 waitForServiceReady right
+    /// after the start; lifecycle_process.go:97 the probe context starts there)
+    #[test]
+    fn start_fault_wait_is_netproxys_service_ready_timeout() {
+        use std::time::{Duration, Instant};
+        assert_eq!(super::START_FAULT_WAIT, Duration::from_secs(30));
+        let spawned = Instant::now();
+        assert_eq!(super::start_fault_until(spawned) - spawned, Duration::from_secs(30));
     }
 
     #[test]

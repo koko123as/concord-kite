@@ -24,6 +24,9 @@
 - 窄屏（360–412px）各页不再横向溢出：长路径 / URL / 节点名 / 错误换行；仪表盘「上次错误」长文本折叠（展开全部 / 复制）；核心未运行且上次错误是监听器故障时错误卡标题为「启动失败」。
 - 面板去掉已无调用者的 `localPlaneSetting`（把旧值 `tc` 读成 `socket_assign`，唯一调用者是上面去掉的「cgroup 接管状态」行）：concordd 的 `status.localPlane.setting` 自 b3 起报迁移后的 `EBPF_LOCAL_DATA_PLANE`（socket_assign / cgroup），面板与 concordd 同包发布，不会再收到 `tc`。
 
+### 启动
+- `service start` 等核心打出 `[INFO] started` 的上限由 10 秒改为 30 秒，自核心启动起算（照 NetProxy `lifecycle.go:23` `serviceReadyTimeout`）：慢机上晚于 10 秒才报出的监听器故障不再被当成启动成功。
+
 ## r10（2027-01-02）
 
 > 模块版本 v0.1.2（versionCode 1000）。本版经 CI 与 Android 模拟器（API 34）验证；真机点按清单见 `docs/device-check.md` §8a。
