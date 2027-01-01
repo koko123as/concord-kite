@@ -4941,3 +4941,17 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - CI（确认）：run 53194066990（8badecf）concordd / panel / core / **build success**（集成测试全过）。
 ### 结论
 - **8badecf：通过**（确认；非阻断 ① 文档注释错位建议顺手修，可在合并后小提交）。
+
+## §264 审查：batch77 合并修改 + lse 注释 + cmf 三提交 + sit 金样（wip/integrate-batch77@1d70840 / 94c5595、fix/life-start-exit d5c1612、fix/cgroup-mark-fallback 8d29927..3d24fa0、fix/settings-ini-trim e3b299c）（非作者审）
+- **94c5595 stop_if_still_faulty（§258 条件）**（确认，读码 `git show --remerge-diff`）：改为 `if self.stop_core() {""} else {cat(errf)}`；stop_core 失败分支先把 supervisor 的错误（强杀文案）写入 last_error，此处读回并拼在「监听器没有启动：{why}」下一行；答复尾在强杀时为「；回退后监听器仍没有启动：{why}；{强杀文案}」，不再谎称「核心已停止」；日志行照旧。三处调用（:645/:749/:795）共用。符合 §258。
+- **batch77 四个 merge**（确认）：父为 f0900ae→2c836fc(§257)→51ca01d(§254)→de62825(§258)→8badecf(§263)，均为已审 SHA；remerge-diff 只在 MIGRATION.md、open-questions.md、CHANGELOG.md（同位追加）与上条 service.rs 语义修改，无其它代码冲突改动。d5c1612 未并入（后补）。run 53197959595 八作业全 success 含 build。
+- **d5c1612**（确认）：仅把 listener_faults 的文档注释从 exit_reason 注释之上挪到 `fn listener_faults` 之上，7 行原样移动，无代码改动；run 53197419955 core/concordd/panel/build 绿（ebpf 三作业、musl-smoke 按 jobs 设计 skipped）。
+- **8d29927**（确认）：tests/service/golden.txt revisions size 3279→3160，与 C1 f0900ae 同因（6fe7be0 删 bypass-mark −119B）。
+- **8013f1f**（确认）：新增 `settings::gen_value`（setting + settings.def 缺省），`fake6_projected` 与 gen 警告的 IPV6_FAKE 判定都走它，与 gen.rs eb_spec 的 `sv/fl`（同样 setting+def_default）一致；`EBPF_LOCAL_ENABLED=` 空值按缺省 1 算已投影、不报警；fake6.rs/gen.rs 各加单测。
+- **3d24fa0**（确认，对照 sing-ebpf runtime/tc_reconcile.go:284-382 filtersAttached / :384 clearStaleAttachments）：refresh 在 concord6 ifindex 未变时按 Local（+LocalIcmp 若启用）查过滤器，齐则不动，缺则 clear_stale_attachments 后 update_interface_attachment 只补缺的（单测 refresh_puts_back_a_removed_filter 只 attach icmp、无 detach）；与上游「查→清陈旧引用→增量补」同序。close 改 close_fake6_egress_then_link：摘过滤器失败仍删 concord6，两者都失败时 `(f | l)` 合并、保留 attachment，任一成功即清空（单测覆盖）。§261 两条非阻断建议已落实。run 53198241530 八作业全绿含 build/ext/privileged-tc。
+- **e3b299c**（确认）：只改 tests/entries/golden.txt 4 行（§262 已复算一致）；run 53196269574 八作业全绿含 build → §262「有条件通过」条件满足。
+### 结论
+- 94c5595（及 batch77@1d70840 合并）：**通过 @1d70840**（确认）。
+- d5c1612：**通过**（确认）。
+- 8d29927、8013f1f、3d24fa0：**通过 @3d24fa0**（确认；§261 d4c62fd 条件项满足）。
+- e3b299c：**通过**（确认；由有条件转通过）。
