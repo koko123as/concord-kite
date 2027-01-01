@@ -1002,7 +1002,7 @@ pub struct EbPath {
     pub cgroup_path: String,
     /// local.netns-filter
     pub netns_filter: bool,
-    /// local.bypass-mark beyond ROUTING_MARK (EBPF_LOCAL_BYPASS_MARK)
+    /// local.bypass-mark beyond ROUTING_MARK (EBPF_LOCAL_BYPASS_MARK; with cgroup the only ones)
     pub bypass_mark: Vec<(u32, u32)>,
     /// shared.allow-default-upstream-interface
     pub allow_default_upstream_interface: bool,
@@ -1022,7 +1022,7 @@ pub struct EbSpec {
     pub tc_priority: f64,
     /// EBPF_FAKEIP_ICMP: off (not written) / reply
     pub fakeip_icmp: String,
-    /// ROUTING_MARK as set (local.bypass-mark {mark, mask} = it)
+    /// ROUTING_MARK as set (local.bypass-mark {mark, mask} = it, socket_assign only)
     pub routing_mark: u32,
     pub local: EbPath,
     pub shared: EbPath,
@@ -1125,6 +1125,29 @@ fn mark_obj(mark: u32, mask: u32) -> Value {
     Value::Obj(bm)
 }
 
+/// `local.bypass-mark`: ROUTING_MARK first (the core's own sockets), then EBPF_LOCAL_BYPASS_MARK;
+/// `None` writes no key.
+///
+/// Decision (fix/cgroup-mark-fallback): with `local.data-plane=cgroup` ROUTING_MARK is not added,
+/// only the user's EBPF_LOCAL_BYPASS_MARK. Reference: NetProxy dfa0788 never injects a bypass_mark
+/// (inbound/ebpf.go validateEBPF / normalizeEBPF, runtime.go BuildWithResolver; android.json has
+/// none), so its cgroup backend never runs the SO_MARK probe (sing-ebpf 57b271b cgroup_mark.go:38-47:
+/// an empty policy is not probed). Reason: a non-empty cgroup mark policy needs the probe
+/// (cgroup_mark_probe.go:22-110), which attaches connect4 multi-program only; Android 15+ netd holds
+/// the root socket-address hooks in single-program mode, which refuses every multi attach in the
+/// whole tree with EPERM (cgroup_netd.go:24-31), so the listener could never start. The core's own
+/// sockets are still exempt through the self-bypass (socket-cookie registration of every core
+/// socket, core-patches 0003), as in NetProxy. socket_assign keeps ROUTING_MARK: the TC programs
+/// read the skb mark from their map (no probe), and that path is unchanged.
+fn local_bypass_marks(s: &EbSpec) -> Option<Value> {
+    let mut marks = Vec::new();
+    if s.local.data_plane != "cgroup" {
+        marks.push(mark_obj(s.routing_mark, s.routing_mark));
+    }
+    marks.extend(s.local.bypass_mark.iter().map(|(m, k)| mark_obj(*m, *k)));
+    (!marks.is_empty()).then_some(Value::Arr(marks))
+}
+
 /// NetProxy validateRootUsers' text (dfa0788 src/netproxyd/internal/inbound/config.go:303,
 /// inbound.root_user_conflict); its `include_android_user` is EBPF_LOCAL_INCLUDE_ANDROID_USER here
 const ROOT_USER_CONFLICT: &str = "接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0";
@@ -1149,10 +1172,9 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
     let (mut local, ldns) = eb_path(&s.local, s.direct, true);
     let (shared, sdns) = eb_path(&s.shared, s.direct, false);
     if s.local.enabled {
-        // ROUTING_MARK first (the core's own sockets), then EBPF_LOCAL_BYPASS_MARK
-        let mut marks = vec![mark_obj(s.routing_mark, s.routing_mark)];
-        marks.extend(s.local.bypass_mark.iter().map(|(m, k)| mark_obj(*m, *k)));
-        local.insert("bypass-mark", Value::Arr(marks));
+        if let Some(marks) = local_bypass_marks(s) {
+            local.insert("bypass-mark", marks);
+        }
         // NetProxy validateSection (dfa0788 inbound/config.go:278-285): validateRootUsers (:301-305,
         // its text :303) before validateAppFilters (filters.go:12-17), so with both wrong the Root
         // one is reported
@@ -1292,6 +1314,23 @@ mod tests {
         assert!(v.contains(r#""data-plane":"socket_assign""#), "{v}");
         assert!(v.contains(r#""bypass-rule-set":["kite-bypass","kite-cn"]"#), "{v}");
         assert!(v.contains(r#""dns-hijack":["any:53"]"#), "{v}");
+    }
+
+    /// fix/cgroup-mark-fallback: the cgroup data plane gets no ROUTING_MARK (NetProxy writes no
+    /// bypass_mark, so the cgroup SO_MARK probe never runs); the user's marks are still written;
+    /// socket_assign is unchanged.
+    #[test]
+    fn gen_cgroup_plane_has_no_routing_mark() {
+        let mut s = spec();
+        s.local.data_plane = "cgroup".into();
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""data-plane":"cgroup""#), "{v}");
+        assert!(!v.contains("bypass-mark"), "{v}");
+        s.local.bypass_mark = vec![(0x100, 0x100)];
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""bypass-mark":[{"mark":256,"mask":256}]"#), "{v}");
+        let v = json::compact(&ebpf_listener(&spec()).unwrap());
+        assert!(v.contains(r#""bypass-mark":[{"mark":33554432,"mask":33554432}]"#), "{v}");
     }
 
     #[test]
