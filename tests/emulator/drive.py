@@ -314,12 +314,16 @@ def main():
     except OSError as e:
         hip = ""
         log(f"resolve {host} on the runner: {e}")
-    sh("rm -f /data/local/tmp/ecurl.out")
+    # the request runs blocking in its own adb shell on a runner thread (a process backgrounded inside
+    # `adb shell` dies with the session) while this thread polls /connections
+    res = []
     if hip:
-        sh(
+        cmd = (
             f"su 2000 /data/local/tmp/ecurl -s -m 25 --limit-rate 100k --resolve {host}:80:{hip} -o /dev/null"
-            f" -w '%{{http_code}}' 'http://{host}/__down?bytes=20000000' </dev/null >/data/local/tmp/ecurl.out 2>&1 &"
+            f" -w '%{{http_code}}' 'http://{host}/__down?bytes=20000000'"
         )
+        t = threading.Thread(target=lambda: res.append(sh(cmd, timeout=40)), daemon=True)
+        t.start()
 
     def live(c):
         hit = [x for x in (c or {}).get("connections") or [] if host in json.dumps(x) or (hip and hip in json.dumps(x))]
@@ -328,8 +332,9 @@ def main():
     conns = wait(lambda: live(ctl("GET", "/connections")[1]), 15, 1) if hip else None
     save("connections.json", json.dumps(ctl("GET", "/connections")[1], indent=1))
     meta = conns[0].get("metadata", {}) if conns else {}
-    sh("pkill -f /data/local/tmp/ecurl")
-    o = sh("cat /data/local/tmp/ecurl.out")[1].strip()
+    if hip:
+        t.join(45)
+    o = f"rc={res[0][0]} {res[0][1][-80:]}" if res else ""
     ok = bool(conns) and meta.get("inboundName") == "kite-ebpf"
     record(
         "接管: uid 2000 的 HTTP 请求出现在核心 /connections（本机 eBPF 入站）",
