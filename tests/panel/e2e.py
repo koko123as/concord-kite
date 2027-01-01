@@ -469,6 +469,21 @@ def main():
         # empty value (settings.rs validate), the dialog used to keep 确定 disabled for it
         text_setting("网络", "绕过排除", "EBPF_LOCAL_BYPASS_EXCLUDE", "10.0.0.0/8")
         text_setting("网络", "绕过排除", "EBPF_LOCAL_BYPASS_EXCLUDE", "")
+        # P2 (user decision 2027-01-01): the listener's udp-fragment / fakeip-icmp (settings.def
+        # EBPF_UDP_FRAGMENT bool 0, EBPF_FAKEIP_ICMP enum:off/reply "off") next to the paths, both
+        # regen keys saved through a=settings
+        check(ini("EBPF_UDP_FRAGMENT") == "0" and ini("EBPF_FAKEIP_ICMP") == "off", "settings: P2 defaults as settings.def (EBPF_UDP_FRAGMENT=0, EBPF_FAKEIP_ICMP=off)")
+        check("on" not in (row("UDP 分片").locator(".switch").get_attribute("class") or "") and row("FakeIP ICMP").locator("text=关闭").count() > 0, "settings: P2 controls show the defaults (UDP 分片 off, FakeIP ICMP 关闭)")
+        n0 = applies()
+        toggle("网络", "UDP 分片", "EBPF_UDP_FRAGMENT")
+        check(applies() > n0, "settings: EBPF_UDP_FRAGMENT regenerates the profile (regen)")
+        toggle("网络", "UDP 分片", "EBPF_UDP_FRAGMENT")  # back to 0
+        n0 = applies()
+        # (the 关闭 option's sub must not contain 本机回应: pick() clicks the first row with the text)
+        check(page.locator(".sheet .row", has_text="本机回应").count() == 0, "settings: FakeIP ICMP sheet closed before picking")
+        pick("网络", "FakeIP ICMP", "本机回应", "EBPF_FAKEIP_ICMP", "reply")
+        check(applies() > n0 and row("FakeIP ICMP").locator("text=本机回应").count() > 0, "settings: EBPF_FAKEIP_ICMP=reply shown and regenerates the profile")
+        pick("网络", "FakeIP ICMP", "关闭", "EBPF_FAKEIP_ICMP", "off")
         n0 = applies()
         toggle("网络", "IPv6", "EBPF_LOCAL_IPV6")  # was IPv6 透明代理, IPV6_TPROXY
         check(applies() > n0, "settings: EBPF_LOCAL_IPV6 regenerates the profile (was: IPV6_TPROXY restarts the core)")
@@ -560,6 +575,19 @@ def main():
             f.write(mode_saved)
         # BLOCK_IPV6 retired in b3 step 4 (eBPF takes IPv6 per path): no switch left
         check(row("阻止 IPv6").count() == 0, "settings: no 阻止 IPv6 switch (BLOCK_IPV6 retired)")
+        # P1 (user decision 2027-01-01, after NetProxy: no floor on DNS servers): DNS_UPSTREAMS can be
+        # cleared and concordd takes it (settings.rs Ipv4List); a non-dotted-quad entry is refused in
+        # the dialog with the same rule as concordd (0-255, no leading zeros)
+        n0 = applies()
+        text_setting("网络", "上游 DNS 地址", "DNS_UPSTREAMS", "")
+        check(applies() > n0, "settings: empty DNS_UPSTREAMS saved and the profile regenerated (P1)")
+        for bad in ["256.1.1.1", "1.2.3", "01.2.3.4"]:
+            row("上游 DNS 地址").click()
+            page.locator(".dialog input, .dialog textarea").first.fill(bad)
+            check(wait_for(lambda: page.locator(".dialog .btn", has_text="确定").is_disabled(), 5), f"settings: DNS_UPSTREAMS {bad} refused in the dialog (P1, as concordd)")
+            page.locator(".dialog .btn", has_text="取消").click()
+            idle()
+        check(ini("DNS_UPSTREAMS") == "", "settings: refused DNS_UPSTREAMS values not written")
         text_setting("网络", "上游 DNS 地址", "DNS_UPSTREAMS", "223.5.5.5 1.12.12.12")
         back()
         open_tool("DNS")

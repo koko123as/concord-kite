@@ -74,7 +74,12 @@ function TextSetting(props: { k: string; title: string; icon?: string; sub?: str
   return <ListItem icon={props.icon} title={props.title} subtitle={props.sub ?? (v || '（空）')} chevron disabled={!s} onClick={edit} />;
 }
 
-const ipv4list = (v: string) => (v.trim() && v.trim().split(/\s+/).every((x) => /^(\d{1,3}\.){3}\d{1,3}$/.test(x)) ? '' : '空格分隔的 IPv4 地址');
+// DNS_UPSTREAMS (P1, docs/interface-sweep.md): empty allowed, as concordd (settings.rs Ipv4List,
+// after NetProxy: no floor on DNS servers); each entry a dotted quad 0-255 without leading zeros,
+// the same check as Rust's Ipv4Addr there
+const octet = '(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
+const ipv4re = new RegExp(`^${octet}(\\.${octet}){3}$`);
+const ipv4list = (v: string) => (!v.trim() || v.trim().split(/ +/).every((x) => ipv4re.test(x)) ? '' : '空格分隔的 IPv4 地址');
 /** Rust char::is_whitespace (Unicode White_Space), as wifidirect.rs parse_ssids uses. */
 const WS = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
 /** Wi-Fi name list (WIFI_BLACKLIST / WIFI_WHITELIST, settings.def type ssids), split exactly as
@@ -131,6 +136,13 @@ const DNS_OPTS = [
   { value: 'hijack', label: '劫持', sub: '所有 53 端口 DNS 交给核心' },
   { value: 'respect_policy', label: '遵循策略', sub: '只劫持会被接管的 DNS（实际模式为直连时临时关闭）' },
   { value: 'off', label: '关闭', sub: '不劫持 DNS' },
+];
+// EBPF_FAKEIP_ICMP (settings.def enum:off/reply, default off; the listener's fakeip-icmp, NetProxy
+// ebpf.go:21-23). reply: this build loads no TC ICMP echo object yet, so the core refuses the TC start
+// (core-ebpf tc prepare_prod.rs ICMP_ECHO_REPLY_UNAVAILABLE, shared_backend_prod.rs), said in its sub
+const FAKEIP_ICMP_OPTS = [
+  { value: 'off', label: '关闭（推荐）', sub: '对 FakeIP 地址的 ping 照常交给核心，不在 eBPF 层应答' },
+  { value: 'reply', label: '本机回应', sub: '在 eBPF 层直接回应对 FakeIP 地址的 ping。需要 TC 数据面（本机 socket_assign 或开启共享）和 FakeIP 网段；当前版本尚未加载 ICMP 回应程序，选此项 eBPF 入站会启动失败' },
 ];
 const LOCAL_PLANE_OPTS = [
   { value: 'socket_assign', label: 'socket_assign（推荐）', sub: 'TC 层直接分配给核心套接字' },
@@ -251,14 +263,18 @@ function NetworkPage() {
         <TextSetting k="EBPF_SHARED_BYPASS_PORT" title="绕过端口" validate={ports} mono />
         <TextSetting k="EBPF_SHARED_BYPASS_PORT_RANGE" title="绕过端口范围" validate={portRanges} mono />
       </Section>
+      <Section title="数据面（本机与共享共用）" icon="settings" footer="对两条路径同时生效；修改后重新生成配置并重载核心。">
+        <Bool k="EBPF_UDP_FRAGMENT" title="UDP 分片" sub="透明 UDP 套接字可把超长数据报分片发送；关闭时不分片" />
+        <EnumSetting k="EBPF_FAKEIP_ICMP" title="FakeIP ICMP" options={FAKEIP_ICMP_OPTS} fallback="off" />
+      </Section>
       <Section title="IPv6" icon="ipv6">
         <Bool k="IPV6_FAKE" title="虚拟 IPv6" sub="实验性：没有 IPv6 的网络上建 concord6 虚拟网卡" />
         <Fake6Prefer />
       </Section>
       <Fake6Status />
       <WifiPolicySection />
-      <Section title="上游 DNS" icon="dns" footer="核心使用的上游 DNS，这些地址始终直连。">
-        <TextSetting k="DNS_UPSTREAMS" title="上游 DNS 地址" hint="空格分隔的 IPv4" validate={ipv4list} mono />
+      <Section title="上游 DNS" icon="dns" footer="这些地址始终直连，不进 eBPF 接管。可以留空：只直连保留网段，核心自己的 DNS 查询仍按路由标记直连。">
+        <TextSetting k="DNS_UPSTREAMS" title="上游 DNS 地址" hint="空格分隔的 IPv4，可留空" validate={ipv4list} mono />
       </Section>
     </Page>
   );

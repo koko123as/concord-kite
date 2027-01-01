@@ -44,7 +44,8 @@ ROUTING_MARK=0x2000000
 
 CORE_GID=3005
 
-# Upstream DNS IPs the core uses; always exempt from redirection (part of the kite-bypass rule set)
+# DNS server IPs exempt from redirection (part of the kite-bypass rule set); empty = none beyond the
+# reserved ranges (the core's own queries stay exempt by its routing mark)
 DNS_UPSTREAMS="223.5.5.5 119.29.29.29 1.12.12.12"
 
 # Which fake IPv6 address concord6 gets, and so whether dual-stack sites use IPv4 or IPv6:
