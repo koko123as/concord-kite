@@ -43,7 +43,7 @@ CORE_GID=3005
 # reserved ranges (the core's own queries stay exempt by its routing mark)
 DNS_UPSTREAMS="223.5.5.5 119.29.29.29 1.12.12.12"
 
-# experimental (needs EBPF_LOCAL_IPV6=1): on networks without IPv6 (most Wi-Fi), kited creates a dummy
+# experimental (needs EBPF_LOCAL_IPV6=1): on networks without IPv6 (most Wi-Fi), the core creates a dummy
 # interface concord6 with a fake IPv6 (FAKE6_PREFER below) and adds an IPv6 default route through it
 # to that network's routing table, so apps use IPv6 through the core, like FlClash's VPN does.
 # Real interfaces are not touched. Needs dummy interface support in the kernel (CONFIG_DUMMY);

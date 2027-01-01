@@ -2,6 +2,9 @@
 
 ## 未发布（r10 之后）
 
+### 设置
+- `settings.ini` 的值按 shell 赋值读：去掉行尾空白和未加引号值后面以空白开头的 `# 注释`，单引号与双引号一样去掉（以前 `EBPF_LOCAL_IPV6=1 ` 会被读成「1 」而静默关掉 IPv6，`EBPF_LOCAL_DATA_PLANE=cgroup ` 会生成报错）；引号内的空白保留。`settings.ini` / `settings.def` 里虚拟 IPv6 的注释不再提已退役的 kited（现由核心创建 concord6）。
+
 ### 面板
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。
 

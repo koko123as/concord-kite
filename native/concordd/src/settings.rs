@@ -499,10 +499,25 @@ pub fn port_value(v: &str, d: u16) -> u16 {
     }
 }
 
-/// gsub(/^"|"$/, "") : a leading and a trailing quote, each independently
+/// A settings.ini value as the shell assignment it is (the file was sourced by concord.sh):
+/// a value in double or single quotes is what the quotes hold (what follows the closing quote,
+/// blanks or a `# comment`, is dropped); an unquoted one ends before a blank-led `# comment` and
+/// loses its trailing blanks (B5: `EBPF_LOCAL_IPV6=1 ` read "1 " and switched IPv6 off
+/// silently). A quote left open keeps the old gsub(/^"|"$/, "") reading: the quote dropped.
 fn unquote_ini(v: &str) -> String {
-    let v = v.strip_prefix('"').unwrap_or(v);
-    v.strip_suffix('"').unwrap_or(v).to_string()
+    for q in ['"', '\''] {
+        if let Some(rest) = v.strip_prefix(q) {
+            return match rest.find(q) {
+                Some(end) => rest[..end].to_string(),
+                None => rest.trim_end().to_string(),
+            };
+        }
+    }
+    let v = match v.find(" #").into_iter().chain(v.find("\t#")).min() {
+        Some(i) => &v[..i],
+        None => v,
+    };
+    v.trim_end().to_string()
 }
 
 /// `KEY="value"` in settings.ini: every line of that key replaced, or appended (api ini_set).
@@ -1080,6 +1095,35 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B5: settings.ini values read as the shell assignments they are (NetProxy has no
+    /// settings.ini, its host reads config.json; concord.sh sourced this file, so POSIX sh
+    /// quoting and comments decide): trailing blanks, a blank-led `# comment` and single quotes
+    #[test]
+    fn b5_ini_values_like_shell_assignments() {
+        let ini = Ini::parse(concat!(
+            "EBPF_LOCAL_IPV6=1 \n",
+            "EBPF_LOCAL_DATA_PLANE=cgroup\t\r\n",
+            "A='socket_assign'\n",
+            "B=\"x y\"  # note\n",
+            "C=1 # one\n",
+            "D='a # b' rest\n",
+            "E=\"open\n",
+            "F=\"  \"\n",
+            "G=https://h/p#frag\n",
+            "H=\n",
+        ));
+        assert_eq!(ini.raw("EBPF_LOCAL_IPV6"), Some("1"));
+        assert_eq!(ini.raw("EBPF_LOCAL_DATA_PLANE"), Some("cgroup"));
+        assert_eq!(ini.raw("A"), Some("socket_assign"));
+        assert_eq!(ini.raw("B"), Some("x y"));
+        assert_eq!(ini.raw("C"), Some("1"));
+        assert_eq!(ini.raw("D"), Some("a # b"));
+        assert_eq!(ini.raw("E"), Some("open"));
+        assert_eq!(ini.raw("F"), Some("  "));
+        assert_eq!(ini.raw("G"), Some("https://h/p#frag"));
+        assert_eq!(ini.raw("H"), Some(""));
+    }
 
     #[test]
     fn controller_port_one_reading() {
