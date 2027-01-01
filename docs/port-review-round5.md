@@ -4588,3 +4588,6 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 其余：版本号格式、versionCode 须 > 903、update.json 须在 zip 发布后随 main 生效的提醒正确（推断，与 module.prop `updateJson` 指向 main 一致）。
 ### 结论
 - **7a62553：需修 N1–N3 后再审**（纯文档，无需 CI；不含版本号，合入不等于发版）。交 c3（或空闲线）在同分支加一提交。
+
+## 批 70 结论（确认）
+- integrate 0071990 run 53155284816 **GREEN**（core-ebpf / core-ebpf-ext / core-ebpf-privileged-tc / core / concordd / panel / build / musl-smoke 全 success）。④ 的 service 用例与 core_listener 在 integrate 上首次同跑通过。
