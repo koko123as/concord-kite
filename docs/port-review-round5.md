@@ -4405,3 +4405,10 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 
 ### 结论
 - **04e1463…29854fd：过，无须修**（确认）→ 以分支头 29854fd 并入批 63（预跑 jobs=all）。
+
+### 批 61–63 合入（第二十八轮机动线，确认）
+- 批 61：ck22-m d18dae0 → a0fd643（`merge: wip/feat/r28-c1 (2efa0c0) into batch61`，无冲突）。预跑 wip/ci/m-r28-4 jobs=all，run 53138656698 七作业全 success，VERDICT GREEN。推送 integrate/ebpf d18dae0 → a0fd643。
+- 批 62：a0fd643 → 9d25c3a（`merge: wip/feat/r28-c3 (7ceabc8) into batch62`，docs/port-baseline-diff.md、tc lib.rs、shared_backend_ops_tests.rs、shared_backend_prod.rs 自动合并无冲突）。预跑 wip/ci/m-r28-5 jobs=all，run 53139126221 GREEN。推送 a0fd643 → 9d25c3a。
+- 批 63：9d25c3a → ff70426（`merge: wip/feat/r28-s1 (29854fd) into batch63`，无冲突）。预跑 wip/ci/m-r28-6 jobs=all，run 53139130212 GREEN。推送 9d25c3a → ff70426。
+- 三批均无 Cargo 依赖改动，0005 补丁 Cargo.lock 段无需同步（core 作业绿即证）。
+- integrate/ebpf 自身 run：a0fd643 的 53141154206 与 9d25c3a 的 53142009645 被并发组取消（后一次推送所致），覆盖三批的是 ff70426 的 run 53142077658。
