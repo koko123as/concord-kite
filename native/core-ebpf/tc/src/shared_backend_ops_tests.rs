@@ -278,13 +278,78 @@ fn bo4_the_ops_are_the_backends_own() {
     assert_eq!(ops.proxy_capacity(), 64);
 }
 
-/// BO5 — shared_network_backend.go:578-595; icmp_echo_reply_backend.go:187-196
+/// A stand-in responder (`b.icmpEchoReply`): shared reply fds 53 (Ethernet) / 54 (raw IP), counters
+/// 300 + index, a close counter, and one runtime-resources error naming it.
+#[derive(Clone, Default)]
+struct Icmp(std::sync::Arc<std::sync::Mutex<usize>>);
+
+impl crate::icmp_echo_reply_prod::IcmpPrograms for Icmp {
+    fn local_reply_program_fd(&self, _: crate::icmp_echo_reply::LinkFraming) -> i32 {
+        -1
+    }
+    fn shared_reply_program_fd(&self, framing: crate::icmp_echo_reply::LinkFraming) -> i32 {
+        use crate::icmp_echo_reply::LinkFraming as F;
+        match framing {
+            F::Ethernet => 53,
+            F::RawIp => 54,
+            F::Other => -1,
+        }
+    }
+    fn stat(&self, index: u32) -> Result<u64, TcError> {
+        Ok(300 + u64::from(index))
+    }
+    fn close(&self) -> Result<(), TcError> {
+        *self.0.lock().unwrap() += 1;
+        Ok(())
+    }
+    fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        let mut r = crate::runtime_resources::RuntimeResources::default();
+        r.errors.push("icmp responder".into());
+        r
+    }
+}
+
+/// BO5 — shared_network_backend.go:578-595; icmp_echo_reply_backend.go:187-196; sing-box
+/// runtime/shared_rewrite_dataplane.go:717: without the responder not enabled and -1; with it
+/// enabled and the plane's ICMP program is its shared reply program for Ethernet framing; closed,
+/// gone again.
 #[test]
-fn bo5_icmp_echo_reply_is_never_enabled() {
-    let (b, _) = backend(Flows::default());
-    let ops: &dyn SharedRewriteBackendOps = &b;
-    assert!(!ops.icmp_echo_reply_enabled());
-    assert_eq!(ops.icmp_program_fd(), -1);
+fn bo5_icmp_echo_reply_follows_the_responder() {
+    let (mut b, _) = backend(Flows::default());
+    {
+        let ops: &dyn SharedRewriteBackendOps = &b;
+        assert!(!ops.icmp_echo_reply_enabled());
+        assert_eq!(ops.icmp_program_fd(), -1);
+    }
+    let icmp = Icmp::default();
+    b.icmp_echo_reply = Some(Box::new(icmp.clone()));
+    {
+        let ops: &dyn SharedRewriteBackendOps = &b;
+        assert!(ops.icmp_echo_reply_enabled());
+        assert_eq!(ops.icmp_program_fd(), 53);
+    }
+    SharedRewriteBackendOps::close(&mut b).expect("close");
+    assert_eq!(*icmp.0.lock().unwrap(), 1);
+    assert!(!SharedRewriteBackendOps::icmp_echo_reply_enabled(&b));
+    assert_eq!(SharedRewriteBackendOps::icmp_program_fd(&b), -1);
+}
+
+/// SI7 — shared_network_backend.go:578-595, 607-630 (each under `b.access.RLock()`): through the
+/// plane's handle ([`SharedBackendRef`], BO9) the same enabled flag, program and counters, and the
+/// handle's close closes the responder.
+#[test]
+fn si7_icmp_through_the_planes_handle() {
+    let (mut b, _) = backend(Flows::default());
+    let icmp = Icmp::default();
+    b.icmp_echo_reply = Some(Box::new(icmp.clone()));
+    let mut plane = SharedBackendRef::new(b);
+    assert!(SharedRewriteBackendOps::icmp_echo_reply_enabled(&plane));
+    assert_eq!(SharedRewriteBackendOps::icmp_program_fd(&plane), 53);
+    assert_eq!(plane.icmp_echo_stat(core_ebpf_abi::icmp::STAT_REWRITE_FAILURE), Ok(302));
+    SharedRewriteBackendOps::close(&mut plane).expect("close");
+    assert_eq!(*icmp.0.lock().unwrap(), 1);
+    assert!(!SharedRewriteBackendOps::icmp_echo_reply_enabled(&plane));
+    assert_eq!(plane.icmp_echo_stat(core_ebpf_abi::icmp::STAT_REPLY).unwrap_err().kind, crate::TcErrorKind::Closed);
 }
 
 /// BO1/BO2 in the kernel — map.go:67-115; shared_network_flow.go:97-158, 421-470: the flow maps
@@ -674,9 +739,8 @@ fn shared_objects(b: &mut SharedRewriteBackend<Runtime>) {
     ]);
 }
 
-/// SH1 — runtime_resources.go:111-122 (add :118, merge of the never-loaded ICMP echo-reply part
-/// :120); shared_network_backend.go:287, 355: through the plane's handle (under the backend's
-/// lock) the runtime's programs and maps, each map with its metadata (an unclassified name the
+/// SH1 — runtime_resources.go:111-122 (add :118; the ICMP echo-reply merge :120 is SI6);
+/// shared_network_backend.go:287, 355: through the plane's handle (under the backend's lock) the runtime's programs and maps, each map with its metadata (an unclassified name the
 /// zero metadata), a failing info joined and skipped.
 #[test]
 fn sh1_shared_runtime_programs_and_maps_with_their_metadata() {
@@ -693,6 +757,24 @@ fn sh1_shared_runtime_programs_and_maps_with_their_metadata() {
         vec![(10, MapMetadata::CRITICAL_RUNTIME), (11, MapMetadata::CONFIGURED_POLICY), (12, MapMetadata::UNKNOWN)]
     );
     assert_eq!(r.errors, vec!["get map info: bad file descriptor"]);
+}
+
+/// SI6 — runtime_resources.go:111-122 (:120 `r.merge(b.icmpEchoReply.RuntimeResources())`): the
+/// responder's resources merged after the runtime's; once closed nothing (the responder dropped).
+#[test]
+fn si6_shared_runtime_resources_merge_the_responder() {
+    let (mut b, _) = backend(Flows::default());
+    shared_objects(&mut b);
+    b.icmp_echo_reply = Some(Box::new(Icmp::default()));
+    let mut plane = SharedBackendRef::new(b);
+    let r = SharedRewriteBackendOps::runtime_resources(&plane);
+    assert_eq!(r.programs.iter().map(|p| p.id).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(r.errors, vec!["get map info: bad file descriptor".to_owned(), "icmp responder".to_owned()]);
+    SharedRewriteBackendOps::close(&mut plane).expect("close");
+    assert_eq!(
+        SharedRewriteBackendOps::runtime_resources(&plane),
+        crate::runtime_resources::RuntimeResources::default()
+    );
 }
 
 /// SH2 — runtime_resources.go:117: once closed (`b.runtime == nil`) nothing, no error.

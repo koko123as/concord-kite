@@ -233,6 +233,11 @@ fn no_explain(e: TcError, _: Option<&io::Error>) -> TcError {
     e
 }
 
+/// SI1: `PrepareICMPEchoReply` is not reached without `ICMPEchoReply`.
+fn no_icmp(_: &IcmpPrepareInputs) -> Result<Box<dyn IcmpPrograms>, TcError> {
+    panic!("PrepareICMPEchoReply called without ICMPEchoReply")
+}
+
 fn lines(h: &Harness) -> Vec<String> {
     h.log.borrow().clone()
 }
@@ -443,6 +448,7 @@ fn bl8_population_order() {
             None
         },
         no_explain,
+        no_icmp,
     )
     .expect("prepared");
     assert!(memlock_called.get());
@@ -514,7 +520,7 @@ fn bl8_population_order() {
 fn bl8_checks_before_load() {
     let (h, mut loader) = harness();
     let bad = SharedRewriteConfig { redirect_ipv4: None, ..config() };
-    let e = prepare_shared_packet_rewrite(&bad, &mut loader, &no_lpm, || None, no_explain).err().unwrap();
+    let e = prepare_shared_packet_rewrite(&bad, &mut loader, &no_lpm, || None, no_explain, no_icmp).err().unwrap();
     assert_eq!(e.message, "missing shared-network redirect address");
     assert!(lines(&h).is_empty());
 }
@@ -525,7 +531,7 @@ fn bl9_failure_closes() {
     let (h, mut loader) = harness();
     loader.fake.as_mut().unwrap().fail_mac = Some(true);
     let cfg = SharedRewriteConfig { policy: full_policy(), ..config() };
-    let e = prepare_shared_packet_rewrite(&cfg, &mut loader, &no_lpm, || None, no_explain).err().unwrap();
+    let e = prepare_shared_packet_rewrite(&cfg, &mut loader, &no_lpm, || None, no_explain, no_icmp).err().unwrap();
     assert_eq!(e.message, "populate shared-network include source MAC policy: boom");
     let l = lines(&h);
     assert_eq!(l[l.len() - 2..], ["mac include 1".to_owned(), "control enabled=0".to_owned()]);
@@ -533,14 +539,14 @@ fn bl9_failure_closes() {
     // the LPM gate refusing the source CIDR: nothing written, closed
     let (h, mut loader) = harness();
     let refuse = |s: &str, _: usize| -> Result<(), String> { Err(format!("{s} refused")) };
-    let e = prepare_shared_packet_rewrite(&cfg, &mut loader, &refuse, || None, no_explain).err().unwrap();
+    let e = prepare_shared_packet_rewrite(&cfg, &mut loader, &refuse, || None, no_explain, no_icmp).err().unwrap();
     assert_eq!((e.kind, e.message.as_str()), (TcErrorKind::LpmRefused, "shared-network source CIDR refused"));
     assert_eq!(lines(&h), ["load", "control enabled=0"]);
     assert!(h.dropped.get());
     // a failed load: nothing to close, the prepare error
     let (h, mut loader) = harness();
     loader.fail = Some(TcError::kernel("create eBPF maps: x").into());
-    let e = prepare_shared_packet_rewrite(&config(), &mut loader, &no_lpm, || None, no_explain).err().unwrap();
+    let e = prepare_shared_packet_rewrite(&config(), &mut loader, &no_lpm, || None, no_explain, no_icmp).err().unwrap();
     assert_eq!(e.message, "prepare shared-network programs: create eBPF maps: x");
     assert_eq!(lines(&h), ["load"]);
 }
@@ -551,7 +557,7 @@ fn bl9_initialize_control_error() {
     let (h, mut loader) = harness();
     loader.fake.as_mut().unwrap().control.fail = true;
     // no source policy: initializeSourceCIDRPolicy still publishes the flags (its own error first)
-    let e = prepare_shared_packet_rewrite(&config(), &mut loader, &no_lpm, || None, no_explain).err().unwrap();
+    let e = prepare_shared_packet_rewrite(&config(), &mut loader, &no_lpm, || None, no_explain, no_icmp).err().unwrap();
     assert_eq!(e.message, "cannot allocate memory");
     assert!(h.dropped.get());
 }
@@ -595,7 +601,7 @@ fn bl11_policy_targets() {
 #[test]
 fn bl12_close() {
     let (h, mut loader) = harness();
-    let mut b = prepare_shared_packet_rewrite(&config(), &mut loader, &no_lpm, || None, no_explain).unwrap();
+    let mut b = prepare_shared_packet_rewrite(&config(), &mut loader, &no_lpm, || None, no_explain, no_icmp).unwrap();
     b.enable().unwrap();
     let before = h.writes.borrow().len();
     b.close().unwrap();
@@ -609,17 +615,231 @@ fn bl12_close() {
     assert_eq!(b.disable(), Ok(()));
 }
 
-/// ICMPEchoReply (module docs): refused at Go's step, after the population, closing the backend.
+/// A stand-in for `b.icmpEchoReply` (shared_network_backend.go:84): shared reply fds 43/44 by
+/// framing, local -1 (the shared prepare passes `localIPv6Enabled=false` and no local force),
+/// counters 200 + index, a recorded close (into the harness log) and an optional close error.
+struct FakeIcmp {
+    closes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    close_err: Option<TcError>,
+}
+
+impl IcmpPrograms for FakeIcmp {
+    fn local_reply_program_fd(&self, _: LinkFraming) -> i32 {
+        -1
+    }
+    fn shared_reply_program_fd(&self, framing: LinkFraming) -> i32 {
+        match framing {
+            LinkFraming::Ethernet => 43,
+            LinkFraming::RawIp => 44,
+            LinkFraming::Other => -1,
+        }
+    }
+    fn stat(&self, index: u32) -> Result<u64, TcError> {
+        Ok(200 + u64::from(index))
+    }
+    fn close(&self) -> Result<(), TcError> {
+        self.closes.lock().unwrap().push("icmp close".into());
+        self.close_err.clone().map_or(Ok(()), Err)
+    }
+    fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        Default::default()
+    }
+}
+
+type Closes = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+fn fake_icmp(closes: &Closes, close_err: Option<TcError>) -> Box<dyn IcmpPrograms> {
+    Box::new(FakeIcmp { closes: closes.clone(), close_err })
+}
+
+fn icmp_config() -> SharedRewriteConfig {
+    let policy = CompiledPolicy {
+        shared_force: DualStackCidrPrefixes { ipv4: vec![p("198.18.0.0/15")], ipv6: vec![p("fc00::/18")] },
+        shared_echo_reply: DualStackCidrPrefixes { ipv4: vec![p("198.18.0.0/16")], ipv6: vec![] },
+        local_force: DualStackCidrPrefixes { ipv4: vec![p("10.0.0.0/8")], ipv6: vec![] },
+        ..CompiledPolicy::default()
+    };
+    SharedRewriteConfig { icmp_echo_reply: true, policy, ..config() }
+}
+
+/// SI1 — shared_network_backend.go:236; shared_network_icmp_echo_reply_test.go:58-74: without
+/// `ICMPEchoReply` the responder is not prepared (`no_icmp` panics), not enabled, fd -1.
 #[test]
-fn icmp_echo_reply_refused_after_population() {
+fn si1_without_icmp_echo_reply_nothing_more_is_prepared() {
+    let (_h, mut loader) = harness();
+    let b = prepare_shared_packet_rewrite(&config(), &mut loader, &no_lpm, || None, no_explain, no_icmp).unwrap();
+    assert!(!b.icmp_echo_reply_enabled());
+    assert_eq!(b.icmp_echo_shared_reply_program_fd(LinkFraming::Ethernet), -1);
+    assert_eq!(b.icmp_echo_stat(core_ebpf_abi::icmp::STAT_REPLY).unwrap_err().kind, TcErrorKind::Closed);
+}
+
+/// SI2 — shared_network_backend.go:236-240; shared_network_icmp_echo_reply_test.go:40-56: after the
+/// last control publish (`initialize shared-network control`), once, with `redirectIPv4.IsValid(),
+/// false, redirectIPv6.IsValid()` and only `sharedForce` / `sharedEchoReply` of the policy; the
+/// backend keeps the responder.
+#[test]
+fn si2_icmp_echo_reply_prepared_last_with_the_shared_inputs() {
     let (h, mut loader) = harness();
-    let cfg = SharedRewriteConfig { icmp_echo_reply: true, ..config() };
-    let e = prepare_shared_packet_rewrite(&cfg, &mut loader, &no_lpm, || None, no_explain).err().unwrap();
-    assert_eq!(e.message, SHARED_ICMP_ECHO_REPLY_UNAVAILABLE);
+    let closes = Closes::default();
+    let cfg = icmp_config();
+    let seen = RefCell::new(Vec::new());
+    let b = prepare_shared_packet_rewrite(
+        &cfg,
+        &mut loader,
+        &no_lpm,
+        || None,
+        no_explain,
+        |inputs| {
+            seen.borrow_mut().push((inputs.clone(), lines(&h).iter().filter(|x| x.starts_with("control")).count()));
+            Ok(fake_icmp(&closes, None))
+        },
+    )
+    .unwrap();
+    let seen = seen.into_inner();
+    assert_eq!(seen.len(), 1, "prepared once");
+    let (inputs, controls_before) = &seen[0];
+    assert_eq!(*controls_before, 3, "after the three flag publishes, initialize control last");
+    assert_eq!((inputs.ipv4, inputs.local_ipv6, inputs.shared_ipv6), (true, false, false));
+    assert_eq!(inputs.policy.shared_force, cfg.policy.shared_force);
+    assert_eq!(inputs.policy.shared_echo_reply, cfg.policy.shared_echo_reply);
+    assert!(inputs.policy.local_force.ipv4.is_empty(), "only sharedForce / sharedEchoReply");
+    assert!(b.icmp_echo_reply_enabled());
+    assert_eq!(b.icmp_echo_shared_reply_program_fd(LinkFraming::Ethernet), 43);
+    assert_eq!(b.icmp_echo_shared_reply_program_fd(LinkFraming::RawIp), 44);
+
+    // redirectIPv6.IsValid() alone
+    let (_h6, mut loader6) = harness();
+    let cfg6 = SharedRewriteConfig { redirect_ipv4: None, redirect_ipv6: Some(p("fd00:7f::/64")), ..icmp_config() };
+    let mut flags = None;
+    prepare_shared_packet_rewrite(
+        &cfg6,
+        &mut loader6,
+        &no_lpm,
+        || None,
+        no_explain,
+        |i| {
+            flags = Some((i.ipv4, i.local_ipv6, i.shared_ipv6));
+            Ok(fake_icmp(&closes, None))
+        },
+    )
+    .unwrap();
+    assert_eq!(flags, Some((false, false, true)));
+}
+
+/// SI3 — shared_network_backend.go:241-244; shared_network_icmp_echo_reply_test.go:76-96: the
+/// responder's error closes the backend (one disable write, the runtime dropped) and is returned as
+/// is, not joined with the close.
+#[test]
+fn si3_icmp_echo_reply_error_closes_the_backend() {
+    let (h, mut loader) = harness();
+    let refusal = TcError::invalid("ICMP echo reply requires a configured force-intercept prefix");
+    let e = prepare_shared_packet_rewrite(
+        &icmp_config(),
+        &mut loader,
+        &no_lpm,
+        || None,
+        no_explain,
+        |_| Err(refusal.clone()),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(e, refusal);
     let l = lines(&h);
-    // three flag publishes (source CIDR, source MAC, initialize) then Close's disable
+    // three flag publishes then Close's disable
     assert_eq!(l.iter().filter(|x| x.starts_with("control")).count(), 4);
+    assert_eq!(h.writes.borrow().last().unwrap().enabled, 0);
     assert!(h.dropped.get());
+}
+
+/// SI4 — shared_network_backend.go:505-522: Close disables and drops the runtime, then closes the
+/// responder and joins its error; the responder is dropped (not enabled, fd -1) and a second Close
+/// closes nothing.
+#[test]
+fn si4_close_closes_the_responder_after_the_runtime_and_joins() {
+    let (h, mut loader) = harness();
+    let closes = Closes::default();
+    let mut b = prepare_shared_packet_rewrite(
+        &icmp_config(),
+        &mut loader,
+        &no_lpm,
+        || None,
+        no_explain,
+        |_| Ok(fake_icmp(&closes, Some(TcError::kernel("icmp gone")))),
+    )
+    .unwrap();
+    let before = h.writes.borrow().len();
+    let e = b.close().unwrap_err();
+    assert_eq!(e.message, "icmp gone");
+    assert_eq!(h.writes.borrow().len(), before + 1);
+    assert!(h.dropped.get() && b.is_closed());
+    assert_eq!(*closes.lock().unwrap(), vec!["icmp close".to_owned()]);
+    assert!(!b.icmp_echo_reply_enabled());
+    assert_eq!(b.icmp_echo_shared_reply_program_fd(LinkFraming::Ethernet), -1);
+    assert_eq!(b.close(), Ok(()));
+    assert_eq!(closes.lock().unwrap().len(), 1, "a second close closes nothing");
+
+    // a responder that closes cleanly: Close answers nothing
+    let (_h2, mut loader2) = harness();
+    let mut ok = prepare_shared_packet_rewrite(
+        &icmp_config(),
+        &mut loader2,
+        &no_lpm,
+        || None,
+        no_explain,
+        |_| Ok(fake_icmp(&closes, None)),
+    )
+    .unwrap();
+    assert_eq!(ok.close(), Ok(()));
+    assert_eq!(closes.lock().unwrap().len(), 2);
+}
+
+/// SI5 — shared_network_backend.go:607-630; icmp_echo_reply_backend.go:225-228: the counters are
+/// the responder's by stat index; `errBackendClosed` once it is gone.
+#[test]
+fn si5_icmp_counters_are_the_responders() {
+    use core_ebpf_abi::icmp::{STAT_PASS_THROUGH, STAT_REPLY, STAT_REWRITE_FAILURE};
+    let (_h, mut loader) = harness();
+    let closes = Closes::default();
+    let mut b = prepare_shared_packet_rewrite(
+        &icmp_config(),
+        &mut loader,
+        &no_lpm,
+        || None,
+        no_explain,
+        |_| Ok(fake_icmp(&closes, None)),
+    )
+    .unwrap();
+    assert_eq!(b.icmp_echo_stat(STAT_REPLY), Ok(200 + u64::from(STAT_REPLY)));
+    assert_eq!(b.icmp_echo_stat(STAT_PASS_THROUGH), Ok(200 + u64::from(STAT_PASS_THROUGH)));
+    assert_eq!(b.icmp_echo_stat(STAT_REWRITE_FAILURE), Ok(200 + u64::from(STAT_REWRITE_FAILURE)));
+    b.close().unwrap();
+    assert_eq!(b.icmp_echo_stat(STAT_REPLY).unwrap_err().kind, TcErrorKind::Closed);
+}
+
+/// SI8 (decision, module docs) — a build without the ICMP echo-reply object refuses
+/// `ICMPEchoReply` after the checks and before any load (no pin directory is created); the checks
+/// still come first.
+#[test]
+fn si8_missing_icmp_object_refused_before_any_load() {
+    let pin_dir_calls = Cell::new(0);
+    let pin_dir = || -> Result<crate::pin_dir::ReplacementPinDir, TcError> {
+        pin_dir_calls.set(pin_dir_calls.get() + 1);
+        Err(TcError::invalid("no pin directory in this test"))
+    };
+    let object: &[u8] = b"not loaded";
+    let e = prepare_shared_packet_rewrite_with_objects(&icmp_config(), Some(object), None, &no_lpm, &pin_dir)
+        .err()
+        .unwrap();
+    assert_eq!(e.message, SHARED_ICMP_ECHO_REPLY_UNAVAILABLE);
+    assert_eq!(pin_dir_calls.get(), 0, "refused before any load");
+    // the config checks first
+    let bad = SharedRewriteConfig { listener_port: 0, ..icmp_config() };
+    let e = prepare_shared_packet_rewrite_with_objects(&bad, Some(object), None, &no_lpm, &pin_dir).err().unwrap();
+    assert_ne!(e.message, SHARED_ICMP_ECHO_REPLY_UNAVAILABLE);
+    // without ICMPEchoReply the missing ICMP object is not a refusal (the load goes on)
+    let e = prepare_shared_packet_rewrite_with_objects(&config(), Some(object), None, &no_lpm, &pin_dir).err().unwrap();
+    assert_eq!(e.message, "no pin directory in this test");
+    assert_eq!(pin_dir_calls.get(), 1);
 }
 
 /// `SharedControlRaw` is the 40-byte value the object reads.
@@ -760,7 +980,7 @@ fn bl_plans_fit_the_built_in_object() {
 
 fn prepared() -> (Harness, SharedRewriteBackend<Fake>) {
     let (h, mut loader) = harness();
-    let b = prepare_shared_packet_rewrite(&config(), &mut loader, &no_lpm, || None, no_explain).unwrap();
+    let b = prepare_shared_packet_rewrite(&config(), &mut loader, &no_lpm, || None, no_explain, no_icmp).unwrap();
     h.log.borrow_mut().clear();
     (h, b)
 }
@@ -888,7 +1108,7 @@ fn bl15_update_host_addresses() {
 fn bl16_bypass_cidr_count() {
     let (h, mut loader) = harness();
     let cfg = SharedRewriteConfig { policy: full_policy(), ..config() };
-    let b = prepare_shared_packet_rewrite(&cfg, &mut loader, &no_lpm, || None, no_explain).unwrap();
+    let b = prepare_shared_packet_rewrite(&cfg, &mut loader, &no_lpm, || None, no_explain, no_icmp).unwrap();
     assert_eq!(b.bypass_cidr_count(), (2, 0));
     drop(h);
 }
