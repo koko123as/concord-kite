@@ -4097,3 +4097,4 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - **批 52 审查：过**（确认）。无须修项。
 - 可选：O1 用例文件名 shared_udp_netns_e2e_tests.rs 现含 TCP，可在无关批次改名（需同步 MIGRATION/测试标识）；O2 T4 旧内核分支如上。
 - 合入：integrate/ebpf 6129414 ← `merge --no-ff 4b45986`，预跑 jobs=all（含 core、privileged-tc），在 privileged-tc 日志确认 e2e_shared_tcp_* 与 e2e_shared_udp_* ok 后推。
+- CI 与推送（确认）：合并 6129414 → 97a64c5（merge --no-ff 4b45986，无冲突），2 文件 +425/−22；本地 fmt（concordd、core-ebpf、ext rustfmt --check）通过、零 Go、无本机路径。预跑 run 53075602304（wip/ci/m-r25-10 @97a64c5，jobs=all）七作业全绿，VERDICT: GREEN，第 1 轮即绿。privileged-tc job 164356419328：built objects（shared_network.o 359544 bytes，TC objects built in: true）、KITE_EBPF_TEST_CGROUP_MARK: required、e2e_shared_tcp_* 与 e2e_shared_udp_* ok、pk12 ok、54 passed + 15；core-ebpf job 164353125704：T4 env 生效，pk12 与 cgroup_bypass_mark_capability ok，两条 netns 用例 ok。**已推入** integrate/ebpf 6129414 → 97a64c5（只推一次）。下一节 §202。
