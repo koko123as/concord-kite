@@ -334,12 +334,24 @@ impl<'a> Svc<'a> {
         if !self.make_profile() {
             return false;
         }
-        // kill stale cores (e.g. started twice) that would hold the ports
+        // kill stale cores (e.g. started twice) that would hold the ports, each given its own
+        // teardown as a stop gives it (NetProxy terminateService, supervisor::terminate): the old
+        // 500 ms after SIGTERM let the new core start beside a core still taking its eBPF inbound
+        // down. A stale core that had to be killed fails the start, as a forced stop fails
+        // NetProxy's StopService (its inbounds and routes may still be there)
         let pat = format!("{} run", self.p.bin("concord").display());
         let me = std::process::id();
         for pid in procs_matching(&pat) {
-            if pid != me {
-                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            if pid == me {
+                continue;
+            }
+            if let crate::supervisor::Stopped::Forced { gone } =
+                crate::supervisor::terminate(pid, crate::supervisor::stop_timeout())
+            {
+                let why = crate::supervisor::forced_message(gone);
+                self.log(&format!("ERROR: stale core (pid {pid}) did not exit after SIGTERM, killed: {why}"));
+                let _ = fs::write(self.errf(), format!("{why}\n"));
+                return false;
             }
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -462,7 +474,12 @@ impl<'a> Svc<'a> {
                 let l = redact(l, &self.tok);
                 self.tee(&l);
                 let _ = fs::write(self.errf(), format!("{l}\n"));
-                self.core_kill();
+                if let Err(e) = self.core_kill() {
+                    // the refused core had to be killed: no retry beside what it may have left
+                    let _ = fs::write(self.errf(), format!("{e}\n"));
+                    self.log(&format!("ERROR: core stop failed: {e}"));
+                    return false;
+                }
                 if self.sv("SUB_DNS") == "1" && !self.no_sub_dns && !self.use_good {
                     self.log("retrying with the built-in DNS");
                     self.no_sub_dns = true;
@@ -502,27 +519,45 @@ impl<'a> Svc<'a> {
         true
     }
 
-    /// the core down: through its supervisor when concordd runs it, by pid otherwise
-    fn core_kill(&mut self) {
+    /// the core down: through its supervisor when concordd runs it, by pid otherwise, each with
+    /// NetProxy terminateService's SIGTERM, timeout, SIGKILL (supervisor::terminate). Err: it had
+    /// to be killed (ErrForcedTermination) or the supervisor said why it could not stop it.
+    fn core_kill(&mut self) -> Result<(), String> {
+        let mut r = Ok(());
         if web::running(self.p).is_some() {
-            let _ = web::ctl(self.p, "core-stop");
-        }
-        if self.is_running() {
-            let pid: i32 = cat(&self.pidf()).trim().parse().unwrap_or(0);
-            if pid > 0 {
-                unsafe { libc::kill(pid, libc::SIGTERM) };
-                std::thread::sleep(Duration::from_secs(1));
-                if self.is_running() {
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
+            if let Ok(a) = web::ctl(self.p, "core-stop") {
+                if let Some(e) = a.strip_prefix("ERROR ") {
+                    r = Err(e.to_string());
                 }
             }
         }
+        if self.is_running() {
+            let pid: u32 = cat(&self.pidf()).trim().parse().unwrap_or(0);
+            if let crate::supervisor::Stopped::Forced { gone } =
+                crate::supervisor::terminate(pid, crate::supervisor::stop_timeout())
+            {
+                r = Err(crate::supervisor::forced_message(gone));
+            }
+        }
         let _ = fs::remove_file(self.pidf());
+        r
     }
 
-    fn stop_core(&mut self) {
-        self.core_kill();
-        self.log("core stopped");
+    /// NetProxy lifecycle.go:285-317 StopService: a core that had to be killed is a failed stop
+    /// (service.stop_failed: the reason in the log and the state, status 1), which
+    /// customize.sh's "a failed stop updates nothing" and `restart` read.
+    fn stop_core(&mut self) -> bool {
+        match self.core_kill() {
+            Ok(()) => {
+                self.log("core stopped");
+                true
+            }
+            Err(e) => {
+                let _ = fs::write(self.errf(), format!("{e}\n"));
+                self.log(&format!("ERROR: core stop failed: {e}"));
+                false
+            }
+        }
     }
 
     fn start(&mut self) -> i32 {
@@ -559,11 +594,12 @@ impl<'a> Svc<'a> {
     }
 
     fn stop(&mut self) -> i32 {
-        if web::running(self.p).is_some() {
-            let _ = web::ctl(self.p, "core-stop");
+        // (core_kill asks the supervisor first, as this did twice before)
+        if self.stop_core() {
+            0
+        } else {
+            1
         }
-        self.stop_core();
-        0
     }
 
     // ------------------------------------------------------------------ apply / reload / rollback
@@ -1289,11 +1325,14 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
     let code = match cmd {
         "start" => s.start(),
         "stop" => s.stop(),
-        "restart" => {
-            s.me(&["service", "stop"], false);
-            std::thread::sleep(Duration::from_secs(1));
-            s.me(&["service", "start"], false)
-        }
+        // NetProxy lifecycle.go:100-103: a failed stop (the core had to be killed) starts nothing
+        "restart" => match s.me(&["service", "stop"], false) {
+            0 => {
+                std::thread::sleep(Duration::from_secs(1));
+                s.me(&["service", "start"], false)
+            }
+            rc => rc,
+        },
         "apply" => s.apply(),
         "check-settings" => s.check_settings(arg),
         "reload" => s.reload(),

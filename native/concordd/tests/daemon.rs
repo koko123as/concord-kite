@@ -371,6 +371,8 @@ fn daemon() {
         ("CONCORDD_LIMIT_DIAG", "6".into()),
         ("CONCORDD_LIMIT_CHECK", "3".into()),
         ("CONCORDD_LIMIT_STOP", "4".into()),
+        // the supervisor's SIGTERM grace (NetProxy serviceStopTimeout, 10 s) cut to 1 s here
+        ("CONCORDD_STOP_TIMEOUT_MS", "1000".into()),
         ("CURL_NO_DOH", "1".into()),
     ] {
         m.setenv(k, v);
@@ -487,6 +489,13 @@ fn daemon() {
     sleep(0.3);
     let zombie = read(format!("/proc/{p}/stat")).contains(") Z ");
     c.check(!(proc_alive(&p) && !zombie), "core killed (SIGKILL after 1 s)", "core survived the stop");
+    // NetProxy ErrForcedTermination: the forced kill is said, not passed off as a clean stop
+    c.has(&slog, "watchdog: core did not exit within 1s of SIGTERM, killed", "forced kill logged");
+    c.check(
+        read(d.join("run/last_error")).contains("核心已强制终止，无法确认入站及路由清理"),
+        "forced kill in run/last_error",
+        format!("last_error: {}", read(d.join("run/last_error"))),
+    );
     c.check(m.no_lock(), "lock released after the stop", "lock left after the stop");
     // stop whose script hangs (kited / data plane down stuck): 504 at the limit, lock free
     m.api("POST", "a=core&op=start");

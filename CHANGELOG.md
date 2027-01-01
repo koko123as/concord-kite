@@ -5,6 +5,9 @@
 ### 面板
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。
 
+### 停止、重启
+- 停止核心时给它 10 秒自己收尾（拆 eBPF 入站、路由等），超时才强杀，照 NetProxy `serviceStopTimeout`；以前 1 秒就强杀，核心自己的退出清理（3 秒）常被打断，留下的残留会让下次启动失败。强杀时 `service stop` 返回失败并写 `run/last_error`「核心已强制终止，无法确认入站及路由清理，请重启设备后重试」（NetProxy `ErrForcedTermination`），`service restart` 此时不再启动新核心；启动前清理的残留核心也同样等待，强杀则本次启动失败。
+
 ## r10（2027-01-02）
 
 > 模块版本 v0.1.2（versionCode 1000）。本版经 CI 与 Android 模拟器（API 34）验证；真机点按清单见 `docs/device-check.md` §8a。

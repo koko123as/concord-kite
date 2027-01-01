@@ -783,3 +783,10 @@ CI：release.yml core 作业删「eBPF object (aarch64)」「Inspect the eBPF ob
 | `fake6::tests::status_from_files` | 从 state.json / ebpf.features / ebpf.probe.json 组出状态 | 改为 `fake6::tests::status_from_settings`（三个设置键）+ 反向 `no_kited_era_keys`、`reads_no_retired_files` |
 | `tests/panel/e2e.py` "fake6: current fake address shown"、"networks with the fake default route shown"、"dummy link support shown"、"feature state shown"、"pending address change shown" | 面板显示 kited 应用结果 | 改为 "fake6: configured fake address shown"、反向 "fake6: no kited-era rows"、"the address follows 优先 IPv6" |
 | `tests/api/golden/{status,status-running,status-wifi-hidden,status-wifi-policy,auth-localhost,auth-origin-ok}.body` 的 `fake6` 对象 | 十个键 | 三个键（只删键，不改其余） |
+
+## 停止超时（fix/audit-life-stop-timeout）
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| `tests/daemon.rs`「stop while the core ignores SIGTERM」：supervisor 1 秒后 SIGKILL，`CONCORDD_LIMIT_STOP=4` 内答复 | 同处 | supervisor 的 SIGTERM 宽限改为 NetProxy `serviceStopTimeout` 10 秒（`lifecycle.go:24`），该段经新增的仅测试用 `CONCORDD_STOP_TIMEOUT_MS=1000` 仍为 1 秒，原断言不变；新增断言强杀写入 service.log 与 `run/last_error`（`ErrForcedTermination`） |
+| 无（新增） | `tests/service.rs` 金样之后一段、`src/supervisor.rs` `terminate_*` 单测 | 强杀的 `service stop` 返回 1、`restart` 不再启动、残留核心需强杀时启动失败 |
