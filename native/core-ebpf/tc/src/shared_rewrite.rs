@@ -9,7 +9,8 @@
 //!
 //! | # | behaviour | Go source |
 //! |---|---|---|
-//! | K2-1 | new: the interfaces copied, the map capacity of P8 (compact on Android; bypass 1 without a bypass rule set, source CIDR or MAC policy), the inbound's TC priority, a UDP NAT service only with UDP | shared_rewrite.go:47-67 |
+//! | K2-1 | new: the interfaces copied, the map capacity of P8 (compact on Android; bypass 1 without a bypass flow cache, K2-1a), the inbound's TC priority, a UDP NAT service only with UDP | shared_rewrite.go:47-67 |
+//! | K2-1a | the bypass flow cache is possible with shared bypass-private-address (8fcc403), a bypass rule set, a source CIDR or a source MAC policy; otherwise the bypass map has 1 entry | e04d310 shared_rewrite.go:52-57; 8fcc403 shared_rewrite.go:55, :69-75 (the `sharedBypassPrivate` term only) |
 //! | K2-2 | Start: listeners first (an error is joined with closing them); then a new runtime is the data plane and reconciled (an error is joined with Close); then the janitor starts; without a backend yet `shared_waiting` with the interfaces is logged | shared_rewrite.go:80-95 |
 //! | K2-3 | prepareBackend's config: the selected listener port, TCP / UDP, the IPv4 redirect prefix, the IPv6 one only when shared IPv6 is enabled, the compiled policy, the capacity, the UDP timeout and fakeip ICMP reply | shared_rewrite.go:97-113 |
 //! | K2-4 | prepareBackend: a prepared backend takes the starting policy (UpdateDestinationDecisions); a starting-policy or update error is joined with closing the backend | shared_rewrite.go:114-126 |
@@ -21,6 +22,18 @@
 //! | K3-3 | a queued ready is `sharedRewriteReady(attachments)` (K2-5) | shared_runtime.go:23 |
 //! | K3-4 | a queued purge warning goes through the janitor's warning limiter as `purge shared packet-rewrite state for <n>: <e>` | shared_runtime.go:24-26; warning_limiter.go:104-113 |
 //! | K2-8 | the production runtime is the `sharedKernelRuntime`: Reconcile, Close and IsClosed are the data plane's, `State().Enabled` its enabled flag, a backend present while the plane holds one; one value serves the lifecycle and the interface loop | shared_runtime.go:9-17; api.go:296-357 |
+//!
+//! Deviation E1 (decided 2027-01-01, A+B1): the shared rewrite stays on the e04d310 policy model.
+//! `prepareBackend` (K2-3/K2-4) prepares the backend with the policy compiled from the inbound's
+//! own options and then applies the starting policy (`UpdateDestinationDecisions`), as e04d310
+//! shared_rewrite.go:98-127 does; 8fcc403 shared_rewrite.go:134-154 instead prepares with
+//! `currentCompiledPolicy()` of its dynamic policy (pre-match, router static rules) and has no
+//! starting-policy step. Only one 8fcc403 change is followed: the `sharedBypassPrivate` term of
+//! `sharedBypassFlowCachePossible` (K2-1a), so bypass-private-address alone no longer leaves the
+//! bypass flow cache at 1 entry (each private-destination packet was re-decided through the LPM).
+//! Reference NetProxy: it ships e04d310 and does not depend on a dynamically compiled policy;
+//! stability first. The whole dynamic policy (B2) is a separate project: removing only the starting
+//! policy without it would proxy traffic that must bypass. Registered in docs/port-baseline-diff.md.
 
 use std::net::IpAddr;
 
@@ -135,6 +148,8 @@ pub struct SharedRewrite<P: SharedRewriteParts> {
 pub struct SharedRewriteOptions {
     pub interfaces: Vec<String>,
     pub android: bool,
+    /// `inbound.sharedBypassPrivate` (8fcc403 shared_rewrite.go:70, E1-B1)
+    pub bypass_private: bool,
     pub bypass_rule_sets: usize,
     pub include_source_cidr: usize,
     pub exclude_source_cidr: usize,
@@ -144,17 +159,29 @@ pub struct SharedRewriteOptions {
     pub enable_udp: bool,
 }
 
+impl SharedRewriteOptions {
+    /// K2-1a (E1-B1): whether the shared bypass flow cache can be used, so the bypass map gets its
+    /// full capacity instead of 1 entry: e04d310 shared_rewrite.go:52-57 (rule sets, source CIDR,
+    /// source MAC) plus only the `sharedBypassPrivate` term of 8fcc403 shared_rewrite.go:69-75
+    /// `sharedBypassFlowCachePossible` (called at :55). The pre-match and router static-rule terms
+    /// of 8fcc403 (:73-101) belong to the dynamic policy (B2) and are not followed (see the module
+    /// header, "Deviation E1").
+    pub fn bypass_flow_cache_possible(&self) -> bool {
+        self.bypass_private
+            || self.bypass_rule_sets > 0
+            || self.include_source_cidr > 0
+            || self.exclude_source_cidr > 0
+            || self.include_mac > 0
+            || self.exclude_mac > 0
+    }
+}
+
 impl<P: SharedRewriteParts> SharedRewrite<P> {
-    /// K2-1: shared_rewrite.go:47-67 `newSharedRewrite`.
+    /// K2-1: shared_rewrite.go:47-67 `newSharedRewrite` (capacity by K2-1a).
     pub fn new(options: &SharedRewriteOptions, parts: P) -> Self {
-        let cache = options.bypass_rule_sets > 0
-            || options.include_source_cidr > 0
-            || options.exclude_source_cidr > 0
-            || options.include_mac > 0
-            || options.exclude_mac > 0;
         Self {
             interfaces: options.interfaces.clone(),
-            map_capacity: shared_map_capacity(options.android, cache),
+            map_capacity: shared_map_capacity(options.android, options.bypass_flow_cache_possible()),
             tc_priority: options.tc_priority,
             udp_nat: options.enable_udp,
             parts,
