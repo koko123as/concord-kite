@@ -4789,3 +4789,13 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - CI（确认）：run 53188027227（9722a7f）panel / core / concordd **success**，build 作业审查时仍 in_progress（e2e 结论待 integ 跟进）。
 ### 结论
 - **9722a7f：需改**（确认）——误报的「监听器故障」徽章；按 ① 改后复审（只看 dashboard.tsx / e2e.py 的差异即可放行）。
+
+## §252 审查：停核心给 10 秒、强杀即停止失败（origin/fix/audit-life-stop-timeout @fb53d68，基于 4f7dcae）（非作者审）
+- 上游核对（确认，NetProxy dfa0788 `src/netproxyd/internal/host/`）：`lifecycle.go:24` serviceStopTimeout = 10s；`lifecycle_process.go:132` ErrForcedTermination 文案、`:134-157` terminateService（SIGTERM → 每 100 ms 轮询至 10 s → SIGKILL → `waitServiceExit(pid, 1s)`，返回 Join(ErrForcedTermination, …)）；`lifecycle.go:285-317` StopService 把 terminate 错误作为 service.stop_failed 返回；`:100-103` restart 仅在 stop 成功后 start。commit 引用准确。
+- 实现（确认，读码）：`supervisor::terminate` 与 terminateService 同构（50 ms 轮询、僵尸算已退出，可接受）；文案把「sing-box」换成「核心」，其余逐字。`stop_core` → bool、`service stop` 失败 rc 1、`restart` 失败不 start、启动前残留核心同样 terminate、强杀则本次启动失败，supervisor `Ev::Stop` 回 `ERROR …`，`core_kill` 解析 `ERROR ` 前缀。web.rs:48 core-stop 读超时 20 s > 10 s + 1 s，不会在 supervisor 还在等时退回 pid 直杀（确认）。
+- 与 §246 的合并（确认）：§246 的 `stop_if_still_faulty` 调 `self.stop_core();` 忽略返回值——本分支把 stop_core 改为返回 bool，合并后能编译（bool 非 `#[must_use]`），但强杀时 last_error 会被 §246 随后写的「监听器没有启动：…」覆盖，丢失 ErrForcedTermination。integ 合并时在 `stop_if_still_faulty` 里：stop_core 返回 false 则保留强杀文案（或两者拼接）再返回答复尾。（推断为小冲突修补，不单独开分支。）
+- **CI（确认）：run 53187141148（fb53d68）build 作业 FAIL**「Integration tests (cargo, against the packed concordd)」：tests/service.rs 新增两条失败——「stale core that had to be killed: the start fails」（rc 1 但 stale 仍活着，输出是 `port 41005 already in use by another app`）与「stale core kill logged」。日志存 /workspace/work/ck32-review-stop-build.txt。早先 run 53186519974 只跑了 concordd 作业（success），不覆盖 build 的集成测试。
+- 原因（确认，读码）：`procs_matching("<bin>/concord run")` 按 /proc/*/cmdline 找残留；替身 `core_loader`（tests/common/stub.rs:467-470）以 `arg0("concord-fake-core")` exec 自身，残留进程 cmdline 变成 `concord-fake-core run -c x -d y`，匹配不到，于是没被 terminate，随后端口检查（service.rs:359-365）报端口占用。产品代码对真核心（cmdline 以 bin 路径开头）无此问题（推断），是测试替身与新用例不匹配。
+- 需改：让这个用例的残留进程 cmdline 含 `<d>/bin/concord run`（例如 stub 在某个测试专用变量下 exec 时 `arg0(me)` 保留原路径，或用例直接 spawn 不经 loader 改名的进程），然后重跑含 build 的完整 dispatch（jobs=all 或至少 concordd+build）至 GREEN。其余设计可合。
+### 结论
+- **fb53d68：需改**（确认）——build 集成测试红（新用例的替身 cmdline 问题）；修后只需复核 stub / 用例差异与 CI。
