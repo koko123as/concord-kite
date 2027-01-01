@@ -69,12 +69,14 @@ use core_ebpf_tc::tc_conn::{
 };
 use core_ebpf_tc::tc_start::CurrentTcBackend;
 use core_ebpf_tc::tc_udp_loop::spawn_udp_in_loop;
-use core_ebpf_tc::udp_oob_batch::OobPacketBatch;
-use core_ebpf_tc::udp_reply_socket::{new_tc_udp_reply_socket, register_reply_socket};
+use core_ebpf_tc::udp_oob_batch::{BatchWriteError, OobPacketBatch};
+use core_ebpf_tc::udp_reply_socket::{new_tc_udp_reply_socket, register_reply_socket, UdpReplyBatchSocket};
 use core_ebpf_udp_nat::client_state::{self as cs, ClientStateError, TcAssignmentCleanup, UdpClientTable};
 use core_ebpf_udp_nat::reply_socket_pool::{Cleanup, UdpReplySocketPool};
-use core_ebpf_udp_nat::service::{NewSession, OnClose, Prepared, UdpNatConn, UdpNatPacketHandler, UdpNatService};
-use core_ebpf_udp_nat::tc_packet_writer::TcPacketWriter;
+use core_ebpf_udp_nat::service::{
+    NewSession, OnClose, Prepared, UdpNatConn, UdpNatPacketHandler, UdpNatService, WriteDrops, WriteError,
+};
+use core_ebpf_udp_nat::tc_packet_writer::{ReplySend, TcPacketWriter};
 
 use crate::interfaces::InboundWorkers;
 use crate::process_owner::FlowOwners;
@@ -177,7 +179,7 @@ pub struct TcUdpDeps {
     pub runtime: tokio::runtime::Handle,
     /// `i.udpClientTable`, `i.udpReplySockets`
     pub table: Arc<Table>,
-    pub sockets: Arc<UdpReplySocketPool<UdpSocket>>,
+    pub sockets: Arc<UdpReplySocketPool<TcReplySocket>>,
     /// `udpWarnings.replySocketCapacity`, `udpWarnings.cleanup`
     pub capacity_warning: Arc<WarningLimiter>,
     pub cleanup_warning: WarningLimiter,
@@ -185,12 +187,60 @@ pub struct TcUdpDeps {
     pub owners: Arc<FlowOwners>,
 }
 
+/// A pooled TC reply socket with its batch writer: `udpReplySocketEntry{conn, writer}`
+/// (udp_reply_socket_pool.go:28-32, 78-87), the writer being `newUDPReplyBatchWriter(socket,
+/// source.Addr().Is6(), udpgso.Disabled(nil))` (:81, 108-116): the OOB sendmmsg sender with the
+/// UDP_SEGMENT offload unless `SING_BOX_DISABLE_GSO` is set. A single reply is
+/// `entry.conn.WriteToUDPAddrPort` (tc_connection.go:246), a batch group
+/// `entry.writer.WritePacketBatch` (:310).
+pub struct TcReplySocket(pub UdpReplyBatchSocket);
+
+impl TcReplySocket {
+    /// udp_reply_socket_pool.go:81
+    pub fn for_source(socket: UdpSocket, source: SocketAddr) -> Self {
+        TcReplySocket(UdpReplyBatchSocket::for_source(socket, source))
+    }
+}
+
+impl ReplySend for TcReplySocket {
+    /// tc_connection.go:246-248
+    fn send_to(&self, data: &[u8], destination: SocketAddr) -> io::Result<()> {
+        self.0.send_to(data, destination)
+    }
+
+    /// tc_connection.go:310 over common/udpio/oob_batch_linux.go:526-529
+    fn send_batch(&self, data: &[&[u8]], destination: SocketAddr) -> Result<(), WriteError> {
+        let destinations = vec![destination; data.len()];
+        self.0.write_packet_batch(data, &destinations).map_err(reply_batch_error)
+    }
+}
+
+/// common/udpio/oob_batch_linux.go:430-436, 477-483: the OOB writer's error as the NAT's
+/// [`WriteError`]: `os.ErrInvalid`; else `errors.Join(&DatagramWriteDrops{..}, sendmmsg err)`
+/// (the drops first, then the fatal errno).
+pub fn reply_batch_error(e: BatchWriteError) -> WriteError {
+    if e.invalid {
+        return WriteError::Fatal(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let drops = (!e.drops.is_empty())
+        .then(|| WriteError::Drops(WriteDrops { busy: e.drops.busy, too_large: e.drops.too_large, rejected: 0 }));
+    let fatal = e.errno.map(|n| WriteError::Fatal(io::Error::from_raw_os_error(n)));
+    match (drops, fatal) {
+        (Some(d), Some(f)) => WriteError::Joined(vec![d, f]),
+        (Some(d), None) => d,
+        (None, Some(f)) => f,
+        (None, None) => WriteError::Drops(WriteDrops::default()),
+    }
+}
+
 impl TcUdpDeps {
     /// `newTCUDPReplySocket` (R1-R4, self-bypass S1-S4) as the pool's factory.
-    fn reply_socket(&self, source: SocketAddr) -> io::Result<(UdpSocket, Option<Cleanup>)> {
+    /// The entry carries the reply batch writer (udp_reply_socket_pool.go:74-87, [`TcReplySocket`]).
+    fn reply_socket(&self, source: SocketAddr) -> io::Result<(TcReplySocket, Option<Cleanup>)> {
         let ns = self.namespace.lock().unwrap_or_else(|e| e.into_inner()).clone();
         new_tc_udp_reply_socket(ns.as_deref(), source, self.udp_fragment)
             .and_then(|s| register_reply_socket(self.self_bypass.as_ref(), s))
+            .map(|(socket, cleanup)| (TcReplySocket::for_source(socket, source), cleanup))
             .map_err(|e| io::Error::other(e.message))
     }
 
@@ -390,12 +440,12 @@ pub struct TcUdpResets(Arc<Mutex<Option<UdpResetTargets>>>, Arc<Mutex<Option<std
 
 struct UdpResetTargets {
     nat: std::sync::Weak<TcUdpNat>,
-    sockets: Arc<UdpReplySocketPool<UdpSocket>>,
+    sockets: Arc<UdpReplySocketPool<TcReplySocket>>,
 }
 
 impl TcUdpResets {
     /// What the started UDP path registers (B1d D6).
-    pub fn set(&self, nat: &Arc<TcUdpNat>, sockets: &Arc<UdpReplySocketPool<UdpSocket>>) {
+    pub fn set(&self, nat: &Arc<TcUdpNat>, sockets: &Arc<UdpReplySocketPool<TcReplySocket>>) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(UdpResetTargets { nat: Arc::downgrade(nat), sockets: sockets.clone() });
     }
@@ -469,7 +519,7 @@ pub struct TcUdpStats(Arc<Mutex<Option<UdpStatTargets>>>, Arc<Mutex<Option<Cgrou
 struct UdpStatTargets {
     nat: std::sync::Weak<TcUdpNat>,
     table: Arc<Table>,
-    sockets: Arc<UdpReplySocketPool<UdpSocket>>,
+    sockets: Arc<UdpReplySocketPool<TcReplySocket>>,
 }
 
 /// The cgroup UDP path's NAT and table (`crate::cgroup_udp_packet`).
@@ -495,7 +545,7 @@ pub struct UdpStatsView {
 
 impl TcUdpStats {
     /// What the started TC UDP path registers (B1d D6).
-    pub fn set(&self, nat: &Arc<TcUdpNat>, table: &Arc<Table>, sockets: &Arc<UdpReplySocketPool<UdpSocket>>) {
+    pub fn set(&self, nat: &Arc<TcUdpNat>, table: &Arc<Table>, sockets: &Arc<UdpReplySocketPool<TcReplySocket>>) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(UdpStatTargets { nat: Arc::downgrade(nat), table: table.clone(), sockets: sockets.clone() });
     }
@@ -606,6 +656,51 @@ mod tests {
     use super::*;
     use core_ebpf_udp_nat::client_state::TcAssignment as _;
 
+    /// common/udpio/oob_batch_linux.go:430-436, 477-483 — the OOB writer's error as the NAT's.
+    #[test]
+    fn reply_batch_error_joins_drops_then_fatal() {
+        use core_ebpf_tc::udp_oob_batch::DatagramWriteDrops;
+        let inv = reply_batch_error(BatchWriteError { invalid: true, ..Default::default() });
+        assert!(matches!(inv, WriteError::Fatal(e) if e.kind() == io::ErrorKind::InvalidInput));
+        let drops = DatagramWriteDrops { busy: 2, too_large: 1 };
+        let d = reply_batch_error(BatchWriteError { invalid: false, errno: None, drops });
+        assert!(matches!(d, WriteError::Drops(WriteDrops { busy: 2, too_large: 1, rejected: 0 })));
+        let f =
+            reply_batch_error(BatchWriteError { invalid: false, errno: Some(libc::EPERM), drops: Default::default() });
+        assert!(matches!(f, WriteError::Fatal(e) if e.raw_os_error() == Some(libc::EPERM)));
+        match reply_batch_error(BatchWriteError { invalid: false, errno: Some(libc::EPERM), drops }) {
+            WriteError::Joined(v) => {
+                assert!(matches!(v[0], WriteError::Drops(WriteDrops { busy: 2, too_large: 1, rejected: 0 })));
+                assert!(matches!(&v[1], WriteError::Fatal(e) if e.raw_os_error() == Some(libc::EPERM)));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// udp_reply_socket_pool.go:81, tc_connection.go:246, :310 — the pooled reply socket sends a
+    /// single reply and a same-client batch (equal segments then a short tail, the shape the
+    /// UDP_SEGMENT grouping merges) that arrives as separate datagrams in order.
+    #[test]
+    fn tc_reply_socket_sends_single_and_batch() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        let client = receiver.local_addr().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let from = socket.local_addr().unwrap();
+        let reply = TcReplySocket::for_source(socket, from);
+        reply.send_to(b"single", client).unwrap();
+        let (a, b, c, tail) = (vec![1u8; 100], vec![2u8; 100], vec![3u8; 100], vec![4u8; 40]);
+        reply.send_batch(&[&a, &b, &c, &tail], client).unwrap();
+        let mut buf = [0u8; 256];
+        let mut got = Vec::new();
+        for _ in 0..5 {
+            let (n, src) = receiver.recv_from(&mut buf).unwrap();
+            assert_eq!(src, from);
+            got.push(buf[..n].to_vec());
+        }
+        assert_eq!(got, vec![b"single".to_vec(), a, b, c, tail]);
+    }
+
     /// D4 (W-3) — tc_connection.go:215: no cleanup warning for any EBADF, warned otherwise.
     #[test]
     fn d4_delete_assignment_ebadf_is_quiet() {
@@ -660,9 +755,12 @@ mod tests {
             |_: &UdpSessionKey, _, _, _: &()| None,
             std::time::Duration::from_secs(60),
         ));
-        let sockets: Arc<UdpReplySocketPool<UdpSocket>> = Arc::new(UdpReplySocketPool::default());
-        let lease =
-            sockets.get("127.0.0.1:0".parse().unwrap(), |_| Ok((UdpSocket::bind("127.0.0.1:0")?, None))).unwrap();
+        let sockets: Arc<UdpReplySocketPool<TcReplySocket>> = Arc::new(UdpReplySocketPool::default());
+        let lease = sockets
+            .get("127.0.0.1:0".parse().unwrap(), |a| {
+                Ok((TcReplySocket::for_source(UdpSocket::bind("127.0.0.1:0")?, a), None))
+            })
+            .unwrap();
         assert!(lease.value().socket().is_some());
         r.set(&nat, &sockets);
         r.purge_udp_nat();
@@ -684,7 +782,7 @@ mod tests {
             |_: &UdpSessionKey, _, _, _: &()| None,
             std::time::Duration::from_secs(60),
         ));
-        let sockets: Arc<UdpReplySocketPool<UdpSocket>> = Arc::new(UdpReplySocketPool::default());
+        let sockets: Arc<UdpReplySocketPool<TcReplySocket>> = Arc::new(UdpReplySocketPool::default());
         r.set(&nat, &sockets);
         r.release_socket(7);
         assert_eq!(nat.diagnostics().socket_release_events, 1);
@@ -761,7 +859,7 @@ mod tests {
             std::time::Duration::from_secs(60),
         ));
         let table: Arc<Table> = Arc::default();
-        let sockets: Arc<UdpReplySocketPool<UdpSocket>> = Arc::new(UdpReplySocketPool::default());
+        let sockets: Arc<UdpReplySocketPool<TcReplySocket>> = Arc::new(UdpReplySocketPool::default());
         stats.set(&nat, &table, &sockets);
         let v = stats.read();
         assert_eq!((v.session_count, v.reply_sockets.count), (0, 0));
@@ -774,8 +872,11 @@ mod tests {
             interface_index: 0,
         };
         let _state = table.load_or_create(&key);
-        let _lease =
-            sockets.get("127.0.0.1:0".parse().unwrap(), |_| Ok((UdpSocket::bind("127.0.0.1:0")?, None))).unwrap();
+        let _lease = sockets
+            .get("127.0.0.1:0".parse().unwrap(), |a| {
+                Ok((TcReplySocket::for_source(UdpSocket::bind("127.0.0.1:0")?, a), None))
+            })
+            .unwrap();
         let v = stats.read();
         assert_eq!((v.session_count, v.reply_sockets.count, v.reply_sockets.peak), (1, 1, 1));
         drop(nat);
@@ -814,7 +915,7 @@ mod tests {
         assert_eq!(v.reply_sockets, EbpfUdpReplySocketDiagnostics::default());
         // both paths: counts and NAT counters added
         let (tc_nat, tc_table): (Arc<TcUdpNat>, Arc<Table>) = (idle(), Arc::default());
-        let sockets: Arc<UdpReplySocketPool<UdpSocket>> = Arc::new(UdpReplySocketPool::default());
+        let sockets: Arc<UdpReplySocketPool<TcReplySocket>> = Arc::new(UdpReplySocketPool::default());
         stats.set(&tc_nat, &tc_table, &sockets);
         let _b = tc_table.load_or_create(&key(UdpSessionScope::LocalTc, 5001));
         let _c = tc_table.load_or_create(&key(UdpSessionScope::LocalTc, 5002));
@@ -840,7 +941,7 @@ mod tests {
         let local = crate::local_udp_nat::LocalUdpNat::default();
         let (nat, table) = local.acquire(std::time::Duration::from_secs(60));
         let (cg_nat, cg_table) = local.acquire(std::time::Duration::from_secs(60));
-        let sockets: Arc<UdpReplySocketPool<UdpSocket>> = Arc::new(UdpReplySocketPool::default());
+        let sockets: Arc<UdpReplySocketPool<TcReplySocket>> = Arc::new(UdpReplySocketPool::default());
         let mut r = TcUdpResets::default();
         r.set(&nat, &sockets);
         r.set_cgroup(&cg_nat);

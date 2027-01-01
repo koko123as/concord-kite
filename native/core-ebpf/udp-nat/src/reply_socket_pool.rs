@@ -4,9 +4,11 @@
 //! and kept in a [`DeadlinePool`] (4096 sockets, closed after 5 minutes idle, sharded by
 //! `shardIndexForAddrPort`).
 //!
-//! The socket type is generic: ext pools the core's / std UDP sockets and builds the reply batch
-//! writer over them (`newUDPReplyBatchWriter`: the OOB sender without GSO, so congestion drops one
-//! datagram and keeps the rest) — that writer depends on the core's UDP I/O and is not here.
+//! The socket type is generic: ext pools the reply sockets together with their batch writer
+//! (`newUDPReplyBatchWriter(socket, is6, udpgso.Disabled(nil))`, udp_reply_socket_pool.go:81,
+//! 108-116: the OOB sendmmsg sender, so congestion drops one datagram and keeps the rest, with the
+//! UDP_SEGMENT offload unless `SING_BOX_DISABLE_GSO`) — `core_ebpf_tc::udp_reply_socket::
+//! UdpReplyBatchSocket`, which depends on the kernel's UDP I/O and is not here.
 //!
 //! Closing an entry runs its cleanup (the inbound's route/assignment release) and drops the
 //! pool's handle to the socket; a write already holding the socket finishes on it (Go closes the
