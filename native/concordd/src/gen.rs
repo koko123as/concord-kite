@@ -905,9 +905,23 @@ fn hex_or_dec(s: &str) -> Option<u32> {
 /// the actual mode (mode.rs), and actual mode direct projects dns-mode off (§12.3).
 fn eb_from_settings(lay: &Layout, ini: &Ini, profile_mode: &str) -> R<Value> {
     eb_check_settings(ini)?;
+    if let Some(w) = fake6_not_projected_warning(ini) {
+        warn(w);
+    }
     let mut s = eb_spec(lay, ini);
     s.direct = crate::mode::direct_for_gen(&lay.run, ini, profile_mode);
     ebpf_listener(&s)
+}
+
+/// B4 (Q11): IPV6_FAKE=1 with the local path off writes no `local.fake6` (ebpf_listener writes local
+/// fields only for an enabled path); say so instead of dropping it silently. Same predicate as the
+/// status API's `fake6.projected` (settings::fake6_projected).
+pub const FAKE6_NOT_PROJECTED: &str =
+    "WARN: 假 IPv6（IPV6_FAKE=1）未生效：本机路径已关闭（EBPF_LOCAL_ENABLED=0），不写 local.fake6";
+
+fn fake6_not_projected_warning(ini: &Ini) -> Option<&'static str> {
+    (crate::settings::gen_value(ini, "IPV6_FAKE") == "1" && !crate::settings::fake6_projected(ini))
+        .then_some(FAKE6_NOT_PROJECTED)
 }
 
 /// The checks NetProxy BuildWithResolver runs before it builds the inbound (dfa0788
@@ -1363,6 +1377,50 @@ mod tests {
         s.local.bypass_mark = vec![(0x100, 0x100), (0x10, 0x30)];
         let v = json::compact(&ebpf_listener(&s).unwrap());
         assert!(v.contains(r#""bypass-mark":[{"mark":256,"mask":256},{"mark":16,"mask":48}]"#), "{v}");
+    }
+
+    /// B4 (Q11): the warning exactly when IPV6_FAKE=1 is not projected, and the listener then has no
+    /// local.fake6 (the local path is off). No upstream counterpart (NetProxy dfa0788 has no fake6).
+    #[test]
+    fn gen_fake6_with_local_off_warns() {
+        let ini = Ini::parse("IPV6_FAKE=1\nEBPF_LOCAL_ENABLED=0\nEBPF_SHARED_ENABLED=1\n");
+        assert_eq!(fake6_not_projected_warning(&ini), Some(FAKE6_NOT_PROJECTED));
+        assert!(!crate::settings::fake6_projected(&ini));
+        assert_eq!(fake6_not_projected_warning(&Ini::parse("IPV6_FAKE=1\n")), None);
+        assert_eq!(fake6_not_projected_warning(&Ini::parse("IPV6_FAKE=0\nEBPF_LOCAL_ENABLED=0\n")), None);
+        // §261: an empty EBPF_LOCAL_ENABLED is settings.def's default (1) for eb_spec, so it is
+        // projected and there is no warning (the predicate reads what gen reads).
+        let empty = Ini::parse("IPV6_FAKE=1\nEBPF_LOCAL_ENABLED=\n");
+        assert!(crate::settings::fake6_projected(&empty));
+        assert_eq!(fake6_not_projected_warning(&empty), None);
+        let d = std::env::temp_dir().join(format!("concordd-gen-f6off-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let lay = Layout::at(d.clone(), |_, v| PathBuf::from(v));
+        let v = json::compact(&ebpf_listener(&eb_spec(&lay, &ini)).unwrap());
+        assert!(!v.contains("fake6"), "{v}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The reported device's settings (EBPF_LOCAL_DATA_PLANE=socket_assign, IPV6_FAKE=1,
+    /// EBPF_LOCAL_IPV6=1, quoted as the panel writes them) give a socket_assign local plane with
+    /// no bypass-mark, so the core's cgroup SO_MARK probe (only PrepareCgroup runs it) cannot run
+    /// from this profile. NetProxy dfa0788 src/defaults/inbound/android.json:18 (data_plane
+    /// socket_assign, no bypass_mark).
+    #[test]
+    fn gen_device_socket_assign_settings_never_reach_cgroup() {
+        let d = std::env::temp_dir().join(format!("concordd-gen-dev-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let lay = Layout::at(d.clone(), |_, v| PathBuf::from(v));
+        let ini = "EBPF_LOCAL_DATA_PLANE=\"socket_assign\"\nIPV6_FAKE=\"1\"\nEBPF_LOCAL_IPV6=\"1\"\n";
+        let s = eb_spec(&lay, &Ini::parse(ini));
+        assert_eq!(s.local.data_plane, "socket_assign");
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        // shared is off by default, so the one data-plane is local's
+        assert!(v.contains(r#""data-plane":"socket_assign""#), "{v}");
+        assert!(!v.contains(r#""data-plane":"cgroup""#) && !v.contains("cgroup-path"), "{v}");
+        assert!(!v.contains("bypass-mark"), "{v}");
+        assert!(v.contains(r#""fake6":"fd00:c0c0::1""#), "{v}");
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

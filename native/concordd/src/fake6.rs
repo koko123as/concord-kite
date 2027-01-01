@@ -13,14 +13,21 @@
 //! core ("concordd 不碰 fake6"), and Q6 keeps no FAKE6_DROP counter in the BPF programs.
 //! Reason: there is no data source to rewire to in concordd (the core exposes no fake6 state), so
 //! reading dead files would only show "not active" forever; the keys are dropped instead of faked.
-use crate::settings::{fake6_configured, Ini};
+use crate::settings::{fake6_configured, fake6_projected, Ini};
 use crate::util::json_str;
 
 /// The `fake6` object of the status API (all keys always present).
 pub fn status_json(ini: &Ini) -> String {
     let enabled = ini.get("IPV6_FAKE") == "1";
     let prefer = if ini.get("FAKE6_PREFER") == "ipv6" { "ipv6" } else { "ipv4" };
-    format!("{{\"enabled\":{},\"prefer\":\"{}\",\"configured\":{}}}", enabled, prefer, json_str(&fake6_configured(ini)))
+    // projected: whether the profile gen writes carries local.fake6 (the local path can be off)
+    format!(
+        "{{\"enabled\":{},\"prefer\":\"{}\",\"configured\":{},\"projected\":{}}}",
+        enabled,
+        prefer,
+        json_str(&fake6_configured(ini)),
+        fake6_projected(ini)
+    )
 }
 
 #[cfg(test)]
@@ -38,7 +45,7 @@ mod tests {
     #[test]
     fn status_from_settings() {
         let s = parse(&status_json(&Ini::parse("IPV6_FAKE=1\n"))).unwrap();
-        assert_eq!(keys(&s), ["enabled", "prefer", "configured"]);
+        assert_eq!(keys(&s), ["enabled", "prefer", "configured", "projected"]);
         let Value::Obj(m) = &s else { unreachable!() };
         assert_eq!(m.get("enabled"), Some(&Value::Bool(true)));
         assert_eq!(m.get("prefer"), Some(&Value::Str("ipv4".into())));
@@ -48,6 +55,22 @@ mod tests {
         assert_eq!(m.get("enabled"), Some(&Value::Bool(false)));
         assert_eq!(m.get("prefer"), Some(&Value::Str("ipv6".into())));
         assert_eq!(m.get("configured"), Some(&Value::Str("2001:db8:c0c0::1".into())));
+    }
+
+    /// B4 (Q11): `projected` follows gen (IPV6_FAKE=1 and the local path on), not IPV6_FAKE alone.
+    /// No upstream counterpart (NetProxy dfa0788 has no fake6).
+    #[test]
+    fn projected_needs_the_local_path() {
+        let m = |ini: &str| match parse(&status_json(&Ini::parse(ini))).unwrap() {
+            Value::Obj(m) => (m.get("enabled").cloned(), m.get("projected").cloned()),
+            v => panic!("{v:?}"),
+        };
+        let (t, f) = (Some(Value::Bool(true)), Some(Value::Bool(false)));
+        assert_eq!(m("IPV6_FAKE=1\n"), (t.clone(), t.clone()));
+        assert_eq!(m("IPV6_FAKE=1\nEBPF_LOCAL_ENABLED=0\n"), (t.clone(), f.clone()));
+        assert_eq!(m("IPV6_FAKE=0\nEBPF_LOCAL_ENABLED=1\n"), (f.clone(), f.clone()));
+        // §261: an empty EBPF_LOCAL_ENABLED takes settings.def's default (1), as gen's eb_spec does
+        assert_eq!(m("IPV6_FAKE=1\nEBPF_LOCAL_ENABLED=\n"), (t.clone(), t.clone()));
     }
 
     /// The kited-era keys (address, state, dummyLink, tables, nets, fake6Drop, redirected6) had no

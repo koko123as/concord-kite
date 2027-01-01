@@ -247,7 +247,7 @@ pub fn attach_cgroup_program(
 /// multi.go:24-38): a nested multi-error expanded, a repeated text dropped (one error is itself),
 /// else `(a | b)`. The attach error's errno and kind stay reachable as before.
 fn join_link_and_attach_errors(link_err: io::Error, attach_err: io::Error) -> io::Error {
-    let (kind, code) = (attach_err.kind(), attach_err.raw_os_error());
+    let (kind, code) = (attach_err.kind(), errno_of(&attach_err));
     let joined = crate::error::join([Some(link_err), Some(attach_err)]).unwrap_or_else(|| io::Error::from(kind));
     match code {
         Some(code) => io::Error::new(kind, ErrnoMessage { code, message: joined.to_string() }),

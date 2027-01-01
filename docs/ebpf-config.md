@@ -195,8 +195,11 @@ local:
 - 删除：ip6tables 链兜底；concordd 不碰 fake6。
 - 实现（fix/cgroup-mark-fallback）：`core_ebpf_tc::fake6_runtime`（F1–F8）+ ext `fake6.rs`：listener 启动成功后建
   concord6 与路由（hook 资源，Close 时先拆），核心的协调切网回调里重算路由；上行 = 带 IPv4 默认路由的 up 接口，
-  存在 main/local/default 以外的每网络表时只用这些表（netd 布局），否则用 main。local=socket_assign 时 Q8 需要的
-  concord6 egress 挂载尚未移植：fake6 不应用并记一条 warn（否则应用的 IPv6 会进 dummy 被丢弃）。
+  存在 main/local/default 以外的每网络表时只用这些表（netd 布局），否则用 main。local=socket_assign 时（Q8）
+  同一资源再把本次启动 TC 后端的 local egress 程序（Ethernet 分帧；开了 ICMP 回应时连同本机回应过滤器）以 clsact
+  egress 挂到 concord6（槽 0、listener 的 tc-priority），拆除时先摘过滤器再拆链路；切网时若 concord6 被重建（ifindex
+  变了）就重挂。挂载失败即启动失败（`local.fake6: attach TC eBPF interface concord6: …`）。诊断 attachments 的
+  `fake6` role 尚未单列。
 
 - 校验（kite，报错前缀 `local.fake6`）：
   - local 未启用 → `local.fake6 requires local interception`（§4 第 2 步）
