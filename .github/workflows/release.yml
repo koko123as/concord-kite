@@ -9,8 +9,9 @@ on:
     inputs:
       # CI fast lane: `all` runs every job (the same as a push or pull request); otherwise a
       # comma-separated list, no spaces, of job ids to run: core, core-ebpf, core-ebpf-ext (or
-      # ext), core-ebpf-privileged-tc (or privileged-tc), concordd, panel, build. core and build
-      # run only when named or with `all`; build also needs core, concordd and panel to succeed.
+      # ext), core-ebpf-privileged-tc (or privileged-tc), concordd, panel, musl-smoke, build. core
+      # and build run only when named or with `all`; build also needs core, concordd and panel to
+      # succeed; musl-smoke needs core and concordd to succeed (jobs=core,concordd,musl-smoke).
       # Push and pull_request runs are unaffected: every condition below is true for them.
       jobs:
         description: 'jobs to run: all, or e.g. ext,privileged-tc,concordd,panel'
@@ -543,6 +544,52 @@ jobs:
             native/concordd/dist/concordd
             native/concordd/dist/concordd.sha256
           if-no-files-found: error
+
+  # musl smoke (docs/musl-smoke.md): the two static aarch64 musl binaries just built, run
+  # on a musl userland they were not built on (Alpine, busybox only, no network), through
+  # tests/smoke/musl-smoke.sh: --version, the core's config check, a minimal core start
+  # (controller + mixed port) and a minimal concordd start (panel API with / without the token).
+  # Its own job, not in build's needs: the release path is unchanged. The checkout and the
+  # artifact downloads run on the runner (GitHub's JavaScript actions do not run inside an Alpine
+  # container on arm64 runners), the script in `docker run` of a digest-pinned Alpine.
+  musl-smoke:
+    needs: [core, concordd]
+    if: >-
+      ${{ !cancelled() && needs.core.result == 'success' && needs.concordd.result == 'success' &&
+      (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' ||
+      contains(format(',{0},', inputs.jobs), ',musl-smoke,')) }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      # alpine:3.21.3, the linux/arm64 image of this index digest
+      ALPINE_IMAGE: alpine@sha256:a8560b36e8b8210634f77d9f7f9efd7ffa463e380b75e2e74aff4511df3ef88c
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-arm64
+          path: smoke-bin
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: concordd-arm64
+          path: smoke-bin
+
+      - name: Checksums
+        working-directory: smoke-bin
+        run: |
+          sha256sum -c concord.sha256
+          sha256sum -c concordd.sha256
+          chmod +x concord concordd
+
+      - name: Smoke in Alpine (busybox, no network)
+        run: |
+          docker run --rm --network none --platform linux/arm64 \
+            -v "$GITHUB_WORKSPACE:/src:ro" -w /src "$ALPINE_IMAGE" \
+            sh tests/smoke/musl-smoke.sh smoke-bin/concord smoke-bin/concordd /src
 
   # web panel (panel/): built from source with a pinned Node, shipped as files/run/ui
   panel:
