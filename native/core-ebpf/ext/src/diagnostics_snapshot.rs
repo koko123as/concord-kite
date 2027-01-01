@@ -117,11 +117,16 @@
 //!   is the same (`diagnosticsCounterSources`), and redrawn when the owner changes.
 //! - CS3 the owner is the published backend's stat reader (one per published backend).
 //!
+//! The other counter sources (`shared_rewrite`, `fakeip_icmp`, `tc`, `process`, :379-446) are
+//! `crate::diagnostics_counters` CR1–CR5, read by [`read_counters`] (CR6 below) from the running
+//! shared backend, TC backend and process tracker.
+//! - CR6 [`read_counters`]: no owner, no source; the shared backend's four counters and the TC
+//!   backend's `Stats()` are read with their owners; ICMP echo reply is not loaded here, so no
+//!   `fakeip_icmp`.
+//!
 //! Not wired yet (left at their zero value until their owners report them):
 //! - the `cgroup.` selections (:103; decision in `core_ebpf_tc::cgroup_diagnostics`);
 //! - `udp.receive` (the read loops keep no batch statistics yet, :326-327, :331);
-//! - the counters other than `shared_reconcile_failures`, the recovery and the cgroup admission
-//!   ones, with their samples (:378-447);
 //! - the last error from the warning limiters (:170-204);
 //! - the kernel-runtime owners (S10, [`OWNERS_NOT_WIRED`]).
 
@@ -216,6 +221,8 @@ pub struct RuntimeView {
     pub shared_reconcile_failures: u64,
     /// C1: `runtime.cgroupBackend.Diagnostics()` (None: no backend, Go's nil receiver, closed).
     pub cgroup: Option<CgroupDiagnostics>,
+    /// CR1–CR5: the other counter sources (`crate::diagnostics_counters`, :379-446).
+    pub counters: crate::diagnostics_counters::CounterReads,
 }
 
 impl Default for RuntimeView {
@@ -236,6 +243,7 @@ impl Default for RuntimeView {
             cgroup_stats: None,
             shared_reconcile_failures: 0,
             cgroup: None,
+            counters: Default::default(),
         }
     }
 }
@@ -431,6 +439,8 @@ pub fn build_snapshot_sampled(
         let sample_error = apply_cgroup_admission_stats(&mut d.udp.nat, |stat| (read.0)(stat));
         samples.record(&mut d, "cgroup", cgroup_sample_owner(read), sample_error.as_deref(), rand_text);
     }
+    // CR1-CR5: :379-446, after `i.counters.snapshot()` (:378, K5 above)
+    crate::diagnostics_counters::apply_counter_reads(&mut d, &view.counters, samples, rand_text);
     finish_diagnostics(&mut d);
     d
 }
@@ -609,6 +619,8 @@ pub struct RuntimeParts {
     pub cgroup: Option<CgroupDiagnostics>,
     /// C3: `runtime.cgroupBackend != nil` (:294-296)
     pub cgroup_backend: bool,
+    /// CR1–CR5
+    pub counters: crate::diagnostics_counters::CounterReads,
 }
 
 /// S13: diagnostics_snapshot.go:125, 152-156 (attachments of the TC and shared data planes, TC
@@ -648,6 +660,30 @@ pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socke
         cgroup_stats: parts.cgroup_stats,
         shared_reconcile_failures: parts.shared_reconcile_failures,
         cgroup: parts.cgroup,
+        counters: parts.counters,
+    }
+}
+
+/// CR1–CR4: diagnostics_snapshot.go:379-446 over the listener's running owners: the shared
+/// packet-rewrite backend (`sharedBackendInstance()`), the TC backend (`tcBackend()`) and the
+/// process tracker, each identified by its allocation.
+pub fn read_counters(
+    tc: Option<&Arc<core_ebpf_tc::backend::TcBackend>>,
+    shared: Option<&Arc<dyn core_ebpf_tc::shared_backend_ops::SharedFlowBackend>>,
+    tracker: Option<&Arc<core_ebpf_selfbypass::process_tracker::ProcessTracker>>,
+) -> crate::diagnostics_counters::CounterReads {
+    use crate::diagnostics_counters as dc;
+    let not_loaded = dc::IcmpEchoReplyNotLoaded;
+    let tc_owner = tc.map(dc::owner_of);
+    let shared_owner = shared.map(dc::owner_of);
+    dc::CounterReads {
+        shared_rewrite: shared.map(|b| dc::read_shared_rewrite(dc::owner_of(b), &dc::FlowBackendCounters(&**b))),
+        fakeip_icmp: dc::read_fakeip_icmp(
+            tc_owner.and_then(|o| dc::icmp_source(o, &not_loaded)),
+            shared_owner.and_then(|o| dc::icmp_source(o, &not_loaded)),
+        ),
+        tc: tc.map(|b| dc::read_tc(dc::owner_of(b), b.stats().map_err(|e| e.to_string()))),
+        process: tracker.map(|t| dc::read_process(dc::owner_of(t), t.stats().map_err(|e| e.to_string()))),
     }
 }
 
@@ -673,6 +709,8 @@ pub struct ListenerRuntime {
     pub shared_udp: crate::shared_udp::SharedUdpStats,
     /// C1: the cgroup backend's `Diagnostics()` (None: not a cgroup listener).
     pub cgroup: Option<crate::cgroup_dataplane::CgroupDiagnosticsReader>,
+    /// CR4: `i.processTracker` (None: the listener keeps no slot).
+    pub process_tracker: Option<crate::tc_dataplane::SharedTracker>,
 }
 
 impl ListenerRuntime {
@@ -683,6 +721,7 @@ impl ListenerRuntime {
             ..Default::default()
         };
         let mut cgroup_recovery = None;
+        let (mut tc_backend, mut shared_flow) = (None, None);
         if let Some(interfaces) = &self.interfaces {
             let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
             // N10: `runtime.cgroupBackend != nil` (diagnostics_snapshot.go:334)
@@ -693,6 +732,13 @@ impl ListenerRuntime {
             parts.shared_attachments = i.shared.as_ref().and_then(|p| p.attachment_diagnostics());
             parts.tc_backend = i.tc_backend.get().is_some();
             parts.shared_rewrite_backend = i.shared.as_ref().is_some_and(|p| !p.state().0);
+            // CR1-CR3: the owners, read after this lock is released
+            tc_backend = i.tc_backend.get();
+            shared_flow = i
+                .shared
+                .as_ref()
+                .filter(|p| !p.state().0)
+                .and_then(|p| core_ebpf_tc::shared_rewrite::SharedKernelRuntime::flow_backend(p.as_ref()));
             // X3-X5: `i.diagnostics` and `runtime.networkGeneration` (:33, :205-220)
             parts.tc_extra.history = Some(i.state.history.clone());
             parts.tc_extra.network_generation = i.state.generation.current();
@@ -715,6 +761,10 @@ impl ListenerRuntime {
         parts.cgroup_recovery = cgroup_recovery.and_then(|slot| slot.diagnostics());
         // C1: the backend's own lock, taken alone
         parts.cgroup = self.cgroup.as_ref().and_then(|r| (r.0)());
+        // CR1-CR4: each owner's own lock, taken alone
+        let tracker =
+            self.process_tracker.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        parts.counters = read_counters(tc_backend.as_ref(), shared_flow.as_ref(), tracker.as_ref());
         runtime_view(parts, self.local_socket_assign, self.shared_socket_assign)
     }
 }
@@ -997,6 +1047,7 @@ mod tests {
             cgroup_stats: None,
             shared_udp: Default::default(),
             cgroup: None,
+            process_tracker: None,
         };
         let v = r.view();
         assert_eq!(v.attachments.len(), 0);
@@ -1034,6 +1085,7 @@ mod tests {
             cgroup_stats: None,
             shared_udp: shared,
             cgroup: None,
+            process_tracker: None,
         };
         let v = r.view();
         assert_eq!(v.udp.session_count, 1);
@@ -1123,6 +1175,7 @@ mod tests {
             cgroup_stats: None,
             shared_udp: Default::default(),
             cgroup: None,
+            process_tracker: None,
         };
         assert!(r.view().cgroup_recovery.is_none());
     }
@@ -1220,6 +1273,46 @@ mod tests {
         assert_ne!(y, z);
     }
 
+    /// CR6 — diagnostics_snapshot.go:379-446: the owners the listener hands in become the counter
+    /// reads, each with its allocation as the owner.
+    #[test]
+    fn cr6_read_counters_from_the_running_owners() {
+        let none = read_counters(None, None, None);
+        assert!(none.shared_rewrite.is_none() && none.fakeip_icmp.is_none());
+        assert!(none.tc.is_none() && none.process.is_none());
+
+        struct Flows;
+        impl core_ebpf_tc::shared_backend_ops::SharedFlowBackend for Flows {
+            fn lookup_flow(
+                &self,
+                _: u8,
+                _: std::net::SocketAddr,
+                _: std::net::SocketAddr,
+            ) -> Result<(std::net::SocketAddr, Vec<u8>, core_ebpf_tc::shared_network::FlowHandle), core_ebpf_tc::TcError>
+            {
+                Err(core_ebpf_tc::TcError::kernel("unused"))
+            }
+            fn release_flow(&self, _: &core_ebpf_tc::shared_network::FlowHandle) {}
+            fn token_reservation_failures(&self) -> Result<u64, core_ebpf_tc::TcError> {
+                Ok(4)
+            }
+        }
+        let flows: Arc<dyn core_ebpf_tc::shared_backend_ops::SharedFlowBackend> = Arc::new(Flows);
+        let reads = read_counters(None, Some(&flows), None);
+        let shared = reads.shared_rewrite.clone().unwrap();
+        assert_eq!(shared.owner, crate::diagnostics_counters::owner_of(&flows));
+        assert_eq!(shared.value.token_reservation_failures, Some(4));
+        assert!(reads.fakeip_icmp.is_none(), "ICMP echo reply is not loaded by this port");
+        let d = build_snapshot(
+            &spec(DataPlaneKind::Disabled, DataPlaneKind::PacketRewrite),
+            "",
+            RuntimeView { counters: reads, ..Default::default() },
+        );
+        assert_eq!(d.counters.token_reservation_failures, 4);
+        assert_eq!(d.counter_samples.len(), 1);
+        assert_eq!(d.counter_samples[0].source, "shared_rewrite");
+    }
+
     /// K5 (review §153) — counters.go:22-23, :49; interface_reconcile.go:147;
     /// diagnostics_snapshot.go:378: the failed shared reconcile passes the interface loop counted
     /// are the snapshot's `shared_reconcile_failures`; no listener reads 0.
@@ -1254,6 +1347,7 @@ mod tests {
             cgroup_stats: None,
             shared_udp: Default::default(),
             cgroup: None,
+            process_tracker: None,
         };
         let view = r.view();
         assert_eq!(view.shared_reconcile_failures, 2);

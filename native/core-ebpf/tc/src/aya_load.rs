@@ -455,6 +455,12 @@ impl TcObjects for AyaTcObjects {
     ) -> Result<crate::destination_backend::DestinationTrieMaps, TcError> {
         self.0.as_ref().ok_or_else(TcError::closed)?.destination_tries(which)
     }
+    /// TS3: tc.go:1057-1072 over the attempt's `tc_stats`.
+    fn tc_stat(&self, index: u32) -> Result<u64, TcError> {
+        let maps = self.0.as_ref().ok_or_else(TcError::closed)?;
+        let fd = maps.map_fd("tc_stats").ok_or_else(TcError::closed)??;
+        crate::tc_stats::read_tc_stat_fd(fd.raw(), index)
+    }
 }
 
 /// The kernel side of `loadTCResources` over aya.
