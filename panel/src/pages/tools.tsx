@@ -1,7 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
 import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, localPlaneSetting, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart } from '../api';
-// (own line, kept apart from the import above so concurrent edits of that line merge cleanly)
-import { applyFailed } from '../api';
 import { refreshStatus, useRunning } from '../data';
 import { back, go } from '../router';
 import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
@@ -13,6 +11,8 @@ import { Access } from './access';
 import { Logs } from './logs';
 import { Requests, RulesView } from './requests';
 import { Resources } from './resources';
+// (own line, away from the '../api' import above so edits of that line on other branches merge)
+import { applyFailed } from '../api';
 
 // ---------------------------------------------------------------- tools list (FlClash's ToolsView)
 export function Tools() {
