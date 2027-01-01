@@ -88,6 +88,7 @@ pub mod error;
 pub mod flow;
 pub mod host_policy;
 pub mod icmp_echo_reply;
+pub mod icmp_echo_reply_prod;
 pub mod interface_lock;
 pub mod interfaces;
 pub mod janitor;
