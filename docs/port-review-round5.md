@@ -4358,3 +4358,19 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 重跑 run 53129907414 @d18dae0：七作业全 success，VERDICT: GREEN（第 2 轮）。
 - 推送：integrate/ebpf 6d0b7a7 → d18dae0（快进，只推一次）；integrate/ebpf 自身 run 53132536012（pull_request，推送时进行中）。
 - 提醒各编码线：tc/ext 等被核心引用的 crate 加依赖时，须同步 0005 补丁的 Cargo.lock 段；快通道不跑 core 作业时发现不了。下一节 §212（待审：c1 d5339b1）。
+
+## §212 批 61 审查：c1 kernel-runtime owners 的 RuntimeResources（TC / cgroup / shared，K4–K6）（第二十八轮机动线，非作者审）
+范围：origin/wip/feat/r28-c1 @2efa0c0，相对 f56d6b7 六个提交（864ad18+d5339b1 TC/K4，86373f1+f57d1bf cgroup/K5，95c680b+2efa0c0 shared/K6）；28 文件 +1388/−28，无 Cargo.toml / Cargo.lock 改动（不涉 0005 补丁）。上游（确认打开）：sing-ebpf 57b271b internal/core/runtime_resources.go:32-133、runtime/api.go:55-72、cgroup_maps.go:71-152、loader.go:295-311；sing-box e04d310 protocol/ebpf/diagnostics_api.go:78-94、kernel_runtime_adapter.go:14-25。
+作者快通道（ck-cgi14 复查，确认）：run 53127492818、53129498038、53131471771（core-ebpf,ext,privileged-tc）均 GREEN。
+
+- `add`（:32-60）→ `add_owner_infos`：info 失败 join 进 Error 并跳过，无 id 跳过不报错，先 programs 后 maps，缺元数据取 normalized 零值（`MapMetadata::UNKNOWN`）（确认）。
+- TC（:68-98、api.go:57-72）：无 backend 空；backend 的资源 + 仅当前 `d.delivery`（不含 retired）的 netkit 程序、private lookup 的程序与 map（private_control_map←tc_control、private_listeners←tc_listener_sockets、private_entry_map=ConfiguredPolicy）；backend 关闭时只加 netkit 程序（:88）；ICMP echo-reply 部分恒空（本移植 prepare 拒绝 ICMPEchoReply）（确认逐行）。元数据 = `tc_map_metadata(map_inputs)`（tc.go:417 `mapMetadataFromOverrides`）（确认）。
+- cgroup（:100-110、cgroup_maps.go:71-152）：`cgroup_map_metadata` 逐键对照 overrides 表——cgroup_control / release_stats 无元数据；tcp_redirect/recovery/flow = runtime cache；udp_redirect/token/token_reverse/socket_bypass = critical；bypass_port/uid/bypass4/6/host4/6/force4/6 = configured policy；sk_storage 分支 peer_storage=runtime，否则 tcp_peer=cache、udp_peer=critical；shared self-bypass 时 socket_bypass=self-bypass；release_watch 恒 runtime（确认：:85-87 该键总在 overrides 里，`setMapMetadata`（loader.go:303-311）只改已有键，故 :136/:146 总生效）。元数据取重试成功那组 inputs（:141-152）（确认）。
+- shared（:111-122）：两条 classifier + 全部 map，元数据含 fallback bypass（BL3 既有分歧，shared_network_backend.go:355）；关闭/无 backend 为空（确认）。
+- ext kernel_owners（diagnostics_api.go:81-93）：cgroup 取 owner、资源在扫描时于 backend 自身锁下读（与 Go 锁外调用一致）；TC / shared 在接口锁下快照资源、锁外扫描（D1：本移植 plane 无自身锁，接口锁即 `d.access`；info 取值是 owned fd 上的 OBJ_GET_INFO，在接口锁内的开销可接受）（确认实现，推断等价）。有 shared plane 即 wired（无 backend 报空）与 Go「typed-nil owner → 空资源」等价（确认）。cgroup reader 缺失时仍列 unwired：Go 无此态，仅为保守兜底（推断不可达于生产装配）。
+- 决定 1–7（c1.md）均有参考 + 理由，单测 RT1–RT6、RD1–RD3、DP1、CG1–CG3、SH1–SH4、K4–K6 注上游行号（确认）。程序集合差异（Go 下标切片含 nil vs 此处在用集合）由检查阶段按 id 排序去重吸收（runtime_resources.go:178-189）（推断不可观测）。
+- 规则：零 Go、无本机路径、无删测试；trait 默认实现只供 test doubles（生产路径均覆写，确认 grep）。
+
+### 结论
+- **864ad18 / d5339b1 / 86373f1 / f57d1bf / 95c680b / 2efa0c0：过，无须修**（确认）→ 以分支头 2efa0c0 并入批 61（预跑 jobs=all）。
+- 非阻塞备注：剩余 SelfBypass（:134-145）、ProcessTracker（:146-162）owner 仍 unwired，留空闲可领。
