@@ -3986,3 +3986,35 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 ### 结论
 - **批 49 审查：过**（确认逐段读 diff 并对照上游）。b55890a 走生产 runtime reconcile/close 路径，E2E1–E2E8 覆盖并严于上游 UDP 段，netns/route_localnet 全在私有 netns 内、无残留；987a54e TS/CR 行为与上游一致，S1、S2 为诊断层须修项，不阻塞。合入顺序 b55890a → 987a54e，合入后预跑 jobs=all 全绿方可推 integrate/ebpf。
 - CI 与推送（确认）：合并 d559e48 → 0cb9a0d（merge b55890a，无冲突）→ 0815031（merge 987a54e，tc/src/lib.rs 自动合并无冲突），10 文件 +1218/−2；本地 fmt（concordd、core-ebpf、ext rustfmt --check）通过、零 Go、无本机路径。预跑 run 53066412756（wip/ci/m-r25-7 @0815031，jobs=all）七作业全绿，VERDICT: GREEN。**已推入** integrate/ebpf d559e48 → 0815031（只推一次）。编码1 的 79f6b4b（P1）、3bd4e96（R1）等不在本批。下一节 §199。
+
+## §199 批 50 审查（编码1 r19-b6-dataplane 0815031..89d4a3c：79f6b4b P1 privileged-tc 测 CI 构建对象、3bd4e96 R1 钉 pk12 成功分支、89d4a3c JB5/CR1 shared_stat 暴露与计数真读；另两个合并提交 5461ba6 = integrate/ebpf d559e48、bac978a = 编码2 987a54e，均已在 0815031；基于 integrate/ebpf 0815031；机动线非作者审）
+
+- CI（确认 ck-cgi14）：快通道 run 53066289366（wip/ci/c1-r25-14 @89d4a3c，jobs=ext,core-ebpf,privileged-tc）GREEN；jobs=all run 53065846264（wip/ci/c1-r25-13 @3bd4e96）七作业 GREEN；单跑回退 run 53063188742（@79f6b4b，jobs=privileged-tc）GREEN（编码1 报告所列，core-ebpf skipped 时 privileged-tc 照跑）。
+- 两个合并提交：`git log 0815031..89d4a3c --no-merges` 只有上述三个提交；5461ba6/bac978a 合入的 d559e48、987a54e 均为 0815031 的祖先，合批不引入未审内容（确认）。
+
+### 79f6b4b P1（release.yml + tc 测试支撑）
+- **作业组合**（确认读 89d4a3c:.github/workflows/release.yml:386-440）：`needs: [core-ebpf]` + `if: !cancelled() && (…原条件…)`。
+  - jobs=all / push / PR：core-ebpf 成功 → download-artifact `bpf-objects` → 「Object source」步 find shared_network.o 所在目录、核对 tc/tc_storage/private_lookup/shared_network 四个 .o 非空、写 `CORE_EBPF_TC_OBJ_DIR` 入 GITHUB_ENV，后续两个 cargo test 步均生效；tc/build.rs:11 `rerun-if-env-changed=CORE_EBPF_TC_OBJ_DIR` 保证嵌入被重建（确认）。
+  - 单跑 privileged-tc：core-ebpf skipped，默认 success() 会连带跳过，`!cancelled()` 覆盖之；下载步 `if: needs.core-ebpf.result == 'success'` 不执行，回退 fixture 并打 notice（确认逻辑；run 53063188742 佐证）。
+  - core-ebpf 失败：privileged-tc 仍以 fixture 跑；整体已因 core-ebpf 红而红，不会掩盖（确认）。workflow 被取消：不跑（确认）。
+  - artifact 上传（:315-322）为 `always()`、`if-no-files-found: warn`，路径为 KITE_EBPF_OBJ_DIR/*.o 与 KITE_CORE_BPF_OBJ 两处，upload-artifact 取公共祖先，故下载后目录层级不定——用 find 定位是必要且正确的（确认）。若 core-ebpf 成功而 artifact 内缺对象，Object source 步 exit 1（显式红，不静默回退，确认）。
+  - `build` 仍只 needs [core, core-ebpf, concordd, panel]，不等 privileged-tc；privileged-tc 由并行改为排在 core-ebpf（timeout 75 分）之后，jobs=all 墙钟增加约 privileged-tc 本身时长（推断），可接受。
+- **po_privileged_object_source_is_reported**（shared_backend_prod_tests.rs）：三分支——运行时有 CORE_EBPF_TC_OBJ_DIR 且内置 ⇒ 内置对象与该目录 shared_network.o 逐字节相等、TC 对象已嵌入；内置而无运行时变量 ⇒ 来源为 built；无内置 ⇒ 运行时不得设该变量且与 fixture 逐字节相等。钉住了「下载成功但未嵌入」这一最可能的静默退化（确认）。该用例非 #[ignore]，也会在 core-ebpf 作业工作区测试中跑（走分支一），无副作用（确认）。测试支撑函数 `#[cfg(test)]`，无上游对应，已注明（确认）。
+- 小问题（不须修）：Object source 步只核对四个 TC 对象，cgroup 变体对象不核；build.rs 在目录缺 cgroup_*.o 时的行为由 N3 既有用例覆盖（推断）。
+
+### 3bd4e96 R1
+- 只给 privileged-tc 的「Privileged core-ebpf-tc tests (sudo)」步加 `KITE_EBPF_TEST_CGROUP_MARK: required`；runner 为 `sudo -E env KITE_EBPF_PRIV=1`，-E 保留该变量（确认）。tc/src/cgroup_prepare_prod_tests.rs:257-279 读取 required|unsupported，未知值 panic（确认），与上游 cgroup_mark_integration_test.go 的 SING_EBPF_TEST_CGROUP_MARK 同义。run 53065834573/53065846264 日志 pk12 ok（编码1 报告，确认 GREEN）。
+- 备注（不须修）：core-ebpf 作业的特权工作区步（也跑 tc 的 pk12）未钉，仍接受两种结果；selfbypass 的 cgroup_mark_integration_tests 亦未钉。可选 T4：在 core-ebpf 特权步同样设 required。
+
+### 89d4a3c JB5 / CR1（对照 sing-ebpf c897f17 internal/core/shared_network_flow.go:515-566，确认打开，该段在 c897f17 与 fd2e10a 一致）
+- 索引：abi/src/shared_network.rs:14-17 TOKEN_RESERVATION_FAILURE=0、REWRITE_FAILURE=1、INGRESS_FRAGMENT_PASS=2、EGRESS_FRAGMENT_PASS=3 ↔ 上游 :515-518 常量 0..3（确认）。
+- `shared_flow_janitor::shared_stat(backend, index)` ↔ `sharedStat`（:544-566）：runtime None ⇒ EBADF（errBackendClosed）；有 runtime ⇒ `SharedFlowRuntime::shared_stat`，生产 AyaSharedRuntime（shared_backend_prod.rs:819-837）无 `shared_stats` map ⇒ EBADF（上游 statsMap nil ⇒ errBackendClosed），否则 PerCpuArray 逐 CPU wrapping 求和（Go uint64 回绕，同）。`token_reservation_failures` 改为调它（:521-523 同形，确认）。
+- `SharedFlowBackend::shared_stat` 默认 EBADF（nil backend）；唯一实现是 `Mutex<SharedRewriteBackend<R>>`（git grep 确认无其他转发包装会落到默认实现）。上游 RLock、本仓 Mutex 独占——读一次 map，持锁短，可接受（推断，与 §198 TS 同口径）。
+- ext `FlowBackendCounters` 三项改真读，`SHARED_STAT_NOT_EXPOSED` 删除（89d4a3c 树内 git grep 无残留，确认）；模块头决定改写（selections 仍缺，已登记）。
+- 测试：tc jb5（四索引、越界错误、close 后 EBADF、无 map EBADF、nil 默认 EBADF）；ext cr1 新用例（四项按索引、单项失败只缺该项且错误一行、nil 四项失败四行）；cr6 断言 rewrite_failures / shared_egress_fragment_passes 真值与样本 available（确认读 diff）。退役 `cr1_unexposed_shared_counters_read_as_failed` 已登记 MIGRATION.md 新节（确认），符合「不删测试、退役登记」。
+- **§198 S1 关闭**（确认）：shared packet_rewrite 后端在跑时 shared_rewrite 样本四读成功即 available，`available_counters()` 不再整组 None；生产真机未验（推断）。
+- S2（owner 防 Arc 地址复用）不在本批范围，仍开放。
+
+### 结论
+- **批 50 审查：过**（确认逐提交读 diff、对照上游）。无新须修项；可选 T4（core-ebpf 特权步也钉 R1）。开放：S2；M4a/M4b；T2、M5、E1；udp.receive；selections。
+- 合入：integrate/ebpf 0815031 ← `merge --no-ff 89d4a3c`，预跑 jobs=all 全绿并在 privileged-tc 日志确认 built object 来源与 E2E 用例 ok 后方可推。
