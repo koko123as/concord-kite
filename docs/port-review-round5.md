@@ -3944,3 +3944,44 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 ### 结论
 - **批 48 审查：过**（确认逐段读 diff 并对照上游）。CS1–CS3 与 recordCounterSample 一致，Arc 地址作 owner 在生产中无复用风险；PK12 探测时机、挂载（调用线程 cgroup、multi-only）、清理与失败语义与上游一致；退役用例已登记。合入后预跑 jobs=all 全绿方可推 integrate/ebpf。
 - CI 与推送（确认）：合并 158c9f2 → d559e48（merge 72022a7，无冲突，5 文件 +208/−31）；本地 fmt（concordd、core-ebpf、ext rustfmt --check）通过、零 Go、无本机路径。预跑 run 53062765979（wip/ci/m-r25-6 @d559e48，jobs=all）七作业全绿，VERDICT: GREEN。**已推入** integrate/ebpf 158c9f2 → d559e48（只推一次）。编码1 b55890a（M4 veth+netns E2E）在预跑开始后才到，未纳入，留批 49。下一节 §198。
+
+## §198 批 49 审查（编码1 r19-b6-dataplane 9906e72..b55890a：M4 veth+netns shared UDP 真端到端；编码2 r19-cgroup-backend 72022a7..987a54e：CR1–CR6 / TS1–TS3 计数样本；基于 integrate/ebpf d559e48；机动线非作者审）
+
+范围（确认 `git log d559e48..b55890a`、`git log d559e48..987a54e` 各只一个提交）：
+- b55890a：2 文件 +440（tc/src/lib.rs 挂模块、新 tc/src/shared_udp_netns_e2e_tests.rs 437 行），1 条特权用例 `e2e_shared_udp_through_the_tc_rewrite_over_the_kernel`（#[ignore] + KITE_EBPF_PRIV=1，两种校验和模式）+ 1 条非特权单测 `is_token_is_the_upper_half_of_loopback`；不改生产代码。快通道 run 53060271093 VERDICT GREEN，privileged-tc 52 passed（此前 51，新用例真跑，确认 c1 报告与 ck-cgi14）。编码1 分支上其后的 79f6b4b（P1 改 release.yml）及更新提交不在本批。
+- 987a54e：9 文件 +778/−2（新 tc/src/tc_stats.rs + tc_stats_tests.rs、新 ext/src/diagnostics_counters.rs；tc backend.rs / aya_load.rs / lib.rs，ext diagnostics_snapshot.rs / listener.rs / lib.rs），新增单测 9 条（ts1_ts2_*、ts1_first_failed_read_is_the_error、ts3_*、cr1_shared_rewrite_counters_and_sample、cr1_unexposed_shared_counters_read_as_failed、cr2_*、cr3_cr4_*、cr5_*、owner_of_is_the_allocation、cr6_read_counters_from_the_running_owners），删 0。快通道 run 53063362892（jobs=ext,core-ebpf,privileged-tc）VERDICT GREEN（确认）。
+
+### b55890a M4 对照 sing-ebpf c897f17 runtime/shared_rewrite_traffic_netns_test.go（确认打开；该文件 c897f17 与 fd2e10a 无差异，git diff 为空）
+- **生产路径**（确认逐行读）：E2E1 用 `new_prod_shared_runtime` + `SharedKernelRuntime::reconcile(&[router], &[host])`，后端由 `prepare_prod_shared_backend(&config, Some(privileged_shared_network_object()), …)` 经生产 PrepareBackendFn 建；route_localnet 由 reconcile 自己写（测前断言 "0"、后断言 "1"），clsact ingress/egress direct-action 由生产 attach 挂；flow backend 取自 `SharedKernelRuntime::flow_backend`。监听器 `ProdListener::open_at` + `InternalListenerSet::start`、读循环 `spawn_udp_read_loop`、绑定 `shared_packet_binding`、回包 `SharedPacketWriter::write`、关会话 `close_shared_session` 全是生产函数。上游测试是直接 `PrepareSharedPacketRewrite` + `attachSharedRewriteOrSkip` + 手动 `enableSharedRewriteLocalnet` 的后端级测试，本用例走的是更上一层的 runtime reconcile/close，覆盖面大于上游（确认）。
+- 测试内的两个适配器 `Flows`、`ListenerSend` 与 ext/src/shared_udp.rs:78-122 `UdpFlows`、`ListenerSend` 逐行相同（仅 Mutex 中毒处理 unwrap vs into_inner 不同）；tc crate 不能依赖 ext，复制可接受（确认对比）。
+- **E2E1–E2E8 对照**：
+  - E2E1 ↔ :48-98（veth、10.253.0.1/24、客户端 netns、关 tx 校验和、localnet、attach、Enable）：一致；上游 4 例含 tcx/*，本仓库只跑 clsact 两例（TCX 不做，符合定案）。
+  - E2E2/E2E4 ↔ :215-266 `exchangeSharedRewriteUDP` 8 个 64+100·i 字节报文、目的为 127.128.0.0/9 token、回包负载一致：一致；本用例另断言收包 ifindex = router、回包源 = 203.0.113.20:4433（上游用 connected socket 隐式校验源），更严（确认）。
+  - E2E3 走真实后端 LookupFlow 取原目的 + ifindex（上游只在 TCP 段 :164-171 做 LookupFlow），扩展（确认）。
+  - E2E5 ↔ :268-297「no checksum」：上游从客户端 netns 发原始帧（校验和 0），本用例用 SO_NO_CHECK(11) 套接字让内核发 UDP 校验和 0，进入同一 ingress 分支；只断言源 IP 不同端口（上游断言完整 source 40002），可接受（推断：SO_NO_CHECK 在 IPv4 UDP 发送路径确实写 0 校验和，CI 两模式均过为佐证）。
+  - E2E6 另一目的回包预留 reply token：上游无流量测试，本仓库新增（确认）。
+  - E2E7 ↔ :100-113 rewrite failures / token reservation failures = 0：一致；rewrite failures 经 `loaded.shared_stat(STAT_REWRITE_FAILURE)` 读（也说明 shared_stat 在 SharedFlowRuntime 上已有，只是未经 SharedFlowBackend 暴露，见 987a54e S1）。
+  - E2E8 close 后 filter 无 direct-action、route_localnet 回 "0"：上游靠 t.Cleanup，本用例显式断言，更严（确认）。
+  - 未覆盖（已在模块头登记）：TCP 交换 :144-213、页分片帧 :270-282（sendPagedFrame）、TCX。记为待办 M4a（TCP）/M4b（paged frame），不阻塞。
+- **netns / route_localnet 清理**（确认读 delivery_hook_prod_tests.rs:372-381 `isolated`）：整个用例在 `isolated` 的线程里 `unshare(CLONE_NEWNET)`，`ip` 子进程 fork 自该线程继承其 netns；客户端另一线程再 unshare，并以 `/proc/<pid>/task/<tid>/ns/net` 路径移入 veth 对端（iproute2 对含 '/' 的 netns 参数按路径打开）。veth、clsact、route_localnet 都在私有 netns 内，线程退出 netns 即销毁，**宿主 netns 不受影响，失败/panic 也不残留**（确认）。panic 时 scope 闭包捕获的 `done_tx` 随展开 drop，客户端线程 `done.recv()` 返回，不会挂死；客户端线程失败则路由侧 recv_timeout 超时 panic（确认读控制流）。
+- 小问题（不须修）：`set_transmit_checksum_offload` 的 `name.len()` 未限 ≤15（仅测试常量 6 字符）；IfReq 布局 16+8+16=40 = IFNAMSIZ+24 与上游一致（确认）。当前 privileged-tc 用的是 loader fixture 对象（P1 未合），P1 合入后自动改测 CI 构建对象（推断）。
+- 结论：**过**。
+
+### 987a54e CR1–CR6 / TS1–TS3 对照 sing-box 8fcc403 diagnostics_snapshot.go:379-446、:491-507、:595-610 与 sing-ebpf c897f17 internal/core/tc.go:43-76、:1047-1110（确认打开）
+- **TS1–TS3**：`read_tc_stats` 按 tc.go:1075-1107 索引顺序读 11 项、首个失败即返回（无部分结果）；abi `stat::*` 0..10 与 tcStat* iota 一致（确认 abi/src/tc.rs:78-91）；return_lookup_failures = 四项 wrapping 和（Go uint64 溢出回绕，同）；逐 CPU 求和 wrapping（同）。关闭（objects=None）与无 `tc_stats` map 皆 EBADF（tc.go:1049-1059 errBackendClosed），`TcObjects::tc_stat` 默认 closed（确认）。`read_tc_stat_fd` 在 map_fd 已 dup 后又 try_clone 一次，多一次 dup、随即关闭，无泄漏（确认），可接受。Go 取 access.RLock，本仓库 `self.lock()` 互斥——只读 11 次 map，持锁时间短，可接受（推断）。
+- **CR1 shared_rewrite**（:379-407）：四读顺序、成功才赋值、错误 errors.Join（本仓库换行连接，与 §197 CS1 同口径）、sample 不可用：一致。`shared_rewrite.` selections（:384）未接，已登记。
+- **CR2 fakeip_icmp**（:408-418、:595-610）：任一端启用才记；各启用源三读、失败加 0 并 join；owner 为二元组。一致。生产两端 ICMP echo reply 均未加载（ICMP_ECHO_REPLY_ENABLED=false、shared BO5），故生产永不记样本，与上游「未启用不记」一致（确认）。二元组用 DefaultHasher 混成 u64：碰撞概率可忽略（推断）。
+- **CR3/CR4 tc / process**（:420-446）：先记样本再成功才写 12 个 tc_* / 2 个 process_*，一致（确认逐字段对照 :424-435）。
+- **CR5**：位于 cgroup（:375）与 `i.counters.snapshot()`（:378）之后，顺序 shared_rewrite→fakeip_icmp→tc→process，一致（确认 build_snapshot_sampled 调用点）。
+- **CR6 锁**：interfaces 锁内只克隆 Arc（tc_backend.get()、未关闭 shared plane 的 flow_backend），放锁后再读各自的锁；process tracker 槽的锁单独取。无锁嵌套（确认读 diff）。`SharedKernelRuntime::flow_backend` 返回存储 Arc 的克隆（shared_backend_ops.rs:510-512），同一后端多次快照 owner 稳定（确认）。
+- **取舍 1：shared 三项未暴露按读失败处理**（确认 diagnostics_counters.rs FlowBackendCounters）。后果：只要 shared packet_rewrite 后端在跑，shared_rewrite 样本恒 available=false，`available_counters()`（config runtime_diagnostics.rs:554-556，任一样本不可用即 None）整组为 None，diagnostics_render.rs:202-220 把**全部**计数显示为「未知」并列出三行相同的 "not exposed" 错误——包括本可读的 tc/process/cgroup 计数。相比本批之前（无 shared_rewrite 样本、计数可见为 0）是可见的退化；但不编造 0、语义诚实，且修复面很小。判定：**可接受合入，记须修 S1**（见下）。
+- **取舍 2：Arc 地址作来源标识**。§197 CS3 可接受的前提是「recorder 生命周期内 owner 被 ListenerRuntime 持有、地址不可能复用」。本批**前提不成立**：tc backend 与 shared flow backend 是每次快照从 interfaces 现取的，同一 start（同一 recorder）内 shared 后端会在接口全部消失时 close 并置 None（shared_dataplane.rs:785-793），接口回来时 prepare 新后端（:563-569）；tc data plane 亦可经 set_tc_data_plane 替换（ext interfaces.rs:121-130）。旧 Arc 释放后同类型新分配落到同址的概率不低（同尺寸类，推断），此时 recorder 看到相同 owner、不重抽 instance id，而新后端计数已从 0 开始——正是上游 :489-490 注释「reconciliation may replace a source and reset its counter maps」要防的情况。Go 的 map 持有 owner 指针使其不被回收，无此问题。判定：只影响诊断的 instance id（消费方据此判断计数重置），不影响数据面，**不阻塞，记须修 S2**。
+- 结论：**过**（附 S1、S2）。
+
+### 须修项 / 待办（均不阻塞批 49）
+- **S1（须修，编码1 + 编码2）**：编码1 在 `SharedFlowBackend` 暴露 `shared_stat(index)`（或 rewrite_failures / ingress / egress fragment passes 三个 accessor，默认实现可返回错误），内部转 `SharedFlowRuntime::shared_stat`；随后编码2 把 ext/src/diagnostics_counters.rs `FlowBackendCounters` 三个方法改为真读，`cr1_unexposed_shared_counters_read_as_failed` 改写或退役登记 MIGRATION。在此之前 shared packet_rewrite 运行时整组计数显示「未知」。
+- **S2（须修，编码2）**：计数样本 owner 防地址复用。建议二选一：CounterSampleRecorder 在条目里持有 owner 的 Arc/`Arc<dyn Any + Send + Sync>` 克隆（与 Go 保持指针同义），或各后端带单调递增的实例序号作 owner（shared plane 每次 prepare_backend +1、set_tc_data_plane +1）。加单测：释放旧后端、新后端（可构造同址或直接注入相同 u64 + 不同序号）必须重抽 instance id。cgroup（CS3）可顺带统一。
+- 待办：M4a TCP 交换、M4b 页分片帧（上游 :144-213、:270-282）；P1（79f6b4b，下一批）；R1（3bd4e96 已在编码1 分支）；T2、M5、E1；udp.receive（需 batch reader，单独立项）；`shared_rewrite.` / `cgroup.` selections。
+
+### 结论
+- **批 49 审查：过**（确认逐段读 diff 并对照上游）。b55890a 走生产 runtime reconcile/close 路径，E2E1–E2E8 覆盖并严于上游 UDP 段，netns/route_localnet 全在私有 netns 内、无残留；987a54e TS/CR 行为与上游一致，S1、S2 为诊断层须修项，不阻塞。合入顺序 b55890a → 987a54e，合入后预跑 jobs=all 全绿方可推 integrate/ebpf。
