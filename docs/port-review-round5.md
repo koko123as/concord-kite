@@ -4446,3 +4446,10 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 
 ### 结论
 - **ba8c568 / 7a4516e / 48d2f7f：须修 M1，暂不合**（确认）。修后 c3 在 queue 登记新 SHA，m 复审后入批。
+
+### 批 64–66 合入（第二十八轮机动线，确认）
+- 批 64：ff70426 → edfe6b0（`merge: wip/feat/r28-c1b (007e2b5) into batch64`，无冲突）；预跑 wip/ci/m-r28-7 jobs=all run 53143371550 GREEN；推送 integrate ff70426 → edfe6b0。
+- 批 65：edfe6b0 → be52187（`merge: wip/feat/r28-c1b (5c8aea4) into batch65`）；预跑 wip/ci/m-r28-8 run 53144609996 GREEN；推送 → be52187。
+- 批 66：be52187 → ebb30b8（`merge: wip/feat/r28-c2b (855b566) into batch66`）；预跑 wip/ci/m-r28-9 run 53144876561 GREEN；推送 → ebb30b8。
+- 无依赖改动，0005 无需同步。integrate 自身 run：edfe6b0 53145742516、be52187 53147470722 被并发取消，ebb30b8 run 53147511056 覆盖三批（推送时进行中）。批 61–63 的 integrate run 53142077658 GREEN（确认）。
+- 未合：c3b（§217 须修 M1）；c2 r28-s2（作者 run 53141643463 RED，未登记待审）。
