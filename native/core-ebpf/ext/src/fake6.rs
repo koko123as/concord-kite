@@ -11,20 +11,25 @@
 //! the uplink; without it the packets would just be dropped by the dummy. The filter goes with the
 //! resource (before the link; the link goes even when a filter does not detach), and is put back
 //! when a network change finds concord6 re-created or one of its filters missing.
-//! Not done: the diagnostics' own `fake6` attachment role (docs §5) is not reported yet.
+//! GET /ebpf lists concord6's attachment on its own, with role `fake6` (docs §5 Q8;
+//! [`fake6_attachment_diagnostics`], read through [`Fake6Resource::diagnostics_reader`]).
 
+use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex};
 
 use concord_common::ext::{ListenerDeps, Subscription};
 use core_ebpf_config::config::DataPlaneKind;
+use core_ebpf_config::runtime_diagnostics::{EbpfAttachmentDiagnostics, EbpfBackendSelection};
 use core_ebpf_config::tc_cleanup::TcFilterRole;
 use core_ebpf_runtime_core::lifecycle::Resource;
+use core_ebpf_tc::attach::AttachmentType;
 use core_ebpf_tc::attach::{
     close_filters, update_interface_attachment, InterfaceAttachment, InterfaceRole, LinkFraming, ProgramFds, TcLinkOps,
 };
 use core_ebpf_tc::backend::TcBackend;
 use core_ebpf_tc::dataplane_ops_prod::BackendPrograms;
+use core_ebpf_tc::dataplane_prod::framing_string;
 use core_ebpf_tc::dataplane_reconcile::{clear_stale_attachments, filters_attached, TcFilterQuery};
 use core_ebpf_tc::fake6_runtime::{Fake6, SysFake6Kernel, FAKE6_IFNAME};
 use core_ebpf_tc::netlink::{AttachedFilter, NetlinkTcOps};
@@ -124,6 +129,55 @@ pub fn close_fake6_egress_then_link<O: TcLinkOps + ?Sized>(
     }
 }
 
+/// The role concord6's attachment is listed with (docs/ebpf-config.md §5 Q8: 「诊断的 attachments 里单列
+/// role（`fake6`）」), so it is not read as an uplink's `local` attachment (the waiting roles and
+/// `deriveDiagnosticsState` look for `local` on an uplink, runtime_diagnostics.rs
+/// `attachment_has_role`).
+pub const FAKE6_ROLE: &str = "fake6";
+
+/// GET /ebpf's entry for concord6 (kite Q8, no upstream counterpart: NetProxy dfa0788 and
+/// sing-ebpf 57b271b have no fake6). The fields are the TC data plane's own attachment entry
+/// (sing-ebpf 57b271b runtime/tc_dataplane.go:369-404 `attachmentDiagnostics`, ported as
+/// `core_ebpf_tc::dataplane_prod::attachment_diagnostics` S6): name, index, framing (`l2`),
+/// mechanism, ICMP echo reply, slot and the `framing` selection; only the role is `fake6`.
+/// `None` once no filter is attached (closed, or every filter gone).
+pub fn fake6_attachment_diagnostics<F>(a: &InterfaceAttachment<F>) -> Option<EbpfAttachmentDiagnostics> {
+    if !a.has_filters() {
+        return None;
+    }
+    let framing = framing_string(a.framing);
+    // tc_dataplane.go:379-386 (the framing selection every attachment carries)
+    let selections = BTreeMap::from([(
+        "framing".to_string(),
+        EbpfBackendSelection {
+            requested: "auto".into(),
+            probed: "unknown".into(),
+            verified: true,
+            selected: framing.into(),
+            stage: "interface_classification".into(),
+            ..Default::default()
+        },
+    )]);
+    Some(EbpfAttachmentDiagnostics {
+        selections,
+        interface_name: a.interface_name.clone(),
+        interface_index: i64::from(a.interface_index),
+        role: FAKE6_ROLE.into(),
+        framing: framing.into(),
+        mechanism: match a.attachment_type {
+            Some(AttachmentType::Clsact) => "clsact".into(),
+            Some(AttachmentType::Tcx) => "tcx".into(),
+            None => String::new(),
+        },
+        icmp_echo_reply: a.local_icmp.is_some() || a.shared_icmp.is_some(),
+        slot: a.slot as i64,
+    })
+}
+
+/// Reads concord6's GET /ebpf entry of a running [`Fake6Resource`] (`None` without an egress
+/// attachment: cgroup data plane, closed, or no filter attached).
+pub type Fake6DiagnosticsReader = Arc<dyn Fn() -> Option<EbpfAttachmentDiagnostics> + Send + Sync>;
+
 /// The TC data plane's backend and priority the concord6 egress filter is attached with.
 #[derive(Clone)]
 pub struct Fake6Egress {
@@ -196,6 +250,18 @@ impl Fake6Resource {
             }
         }));
         Ok(Fake6Resource { state, subscription: Some(subscription) })
+    }
+}
+
+impl Fake6Resource {
+    /// GET /ebpf's concord6 entry, read under the resource's own lock each time (so a re-attach
+    /// after a network change shows the new index, and a closed resource shows nothing).
+    pub fn diagnostics_reader(&self) -> Fake6DiagnosticsReader {
+        let state = self.state.clone();
+        Arc::new(move || {
+            let state = state.lock().unwrap_or_else(|e| e.into_inner());
+            state.egress.as_ref().and_then(|(_, a)| a.as_ref()).and_then(fake6_attachment_diagnostics)
+        })
     }
 }
 
@@ -306,6 +372,38 @@ mod tests {
         let mut ops = Ops { index: 9, ..Default::default() };
         let a = attach_fake6_egress(&mut ops, &RolePrograms { local_icmp: Some(11), ..PROGS }, 1).unwrap();
         assert!(a.local.is_some() && a.local_icmp.is_some());
+    }
+
+    /// Q8 (docs/ebpf-config.md §5): concord6 is listed with role `fake6` and the fields of the TC
+    /// data plane's own entry (sing-ebpf 57b271b runtime/tc_dataplane.go:369-404); nothing once
+    /// its filters are gone.
+    #[test]
+    fn diagnostics_list_concord6_as_the_fake6_role() {
+        let mut ops = Ops { index: 9, ..Default::default() };
+        let a = attach_fake6_egress(&mut ops, &PROGS, 3).unwrap();
+        let d = fake6_attachment_diagnostics(&a).unwrap();
+        assert_eq!(
+            (d.interface_name.as_str(), d.interface_index, d.role.as_str(), d.framing.as_str()),
+            (FAKE6_IFNAME, 9, "fake6", "l2")
+        );
+        assert_eq!((d.mechanism.as_str(), d.icmp_echo_reply, d.slot), ("clsact", false, FAKE6_SLOT as i64));
+        let framing = &d.selections["framing"];
+        assert_eq!(
+            (framing.requested.as_str(), framing.probed.as_str(), framing.selected.as_str(), framing.verified),
+            ("auto", "unknown", "l2", true)
+        );
+        assert_eq!(framing.stage, "interface_classification");
+        assert_eq!(d.selections.len(), 1);
+        // the ICMP echo-reply filter shows
+        let mut ops = Ops { index: 9, ..Default::default() };
+        let a = attach_fake6_egress(&mut ops, &RolePrograms { local_icmp: Some(11), ..PROGS }, 1).unwrap();
+        assert!(fake6_attachment_diagnostics(&a).unwrap().icmp_echo_reply);
+        // no filter left: not listed
+        let empty: InterfaceAttachment<FilterSpec> =
+            InterfaceAttachment::new(FAKE6_IFNAME, 9, FAKE6_SLOT, LinkFraming::Ethernet);
+        assert!(fake6_attachment_diagnostics(&empty).is_none());
+        // the role does not count as an uplink's `local` attachment
+        assert!(!core_ebpf_config::runtime_diagnostics::attachment_has_role(&[d], "local"));
     }
 
     /// A failure names concord6 under local.fake6; filters already added are detached again.

@@ -44,6 +44,12 @@
 //!   default interface is the interface monitor's (empty while it does not run); rule sets never
 //!   started read as Go's zero state.
 //!
+//! - F6 (kite, docs/ebpf-config.md §5 Q8; no upstream counterpart, NetProxy dfa0788 and sing-ebpf
+//!   57b271b have no fake6) with `local.fake6` on socket_assign, concord6's egress attachment is
+//!   listed after the TC and shared data planes' entries with its own role `fake6`
+//!   (`crate::fake6::fake6_attachment_diagnostics`); it does not count as a `local` attachment
+//!   for S5 / the state, and it is absent while the resource has no filter on concord6.
+//!
 //! - S14 the TC status (:123-150) from the TC data plane's `TCDiagnostics`
 //!   (`core_ebpf_tc::tc_diagnostics`): lookup modes and fallback, attachment mode, the network
 //!   info (delivery interface and index, namespace, routing mark / table / priority / slot), the
@@ -759,6 +765,8 @@ pub struct RuntimeParts {
     pub counters: crate::diagnostics_counters::CounterReads,
     /// LE1
     pub last_error: RecordedWarning,
+    /// F6: concord6's entry with role `fake6` (None: no fake6 egress attachment)
+    pub fake6_attachment: Option<EbpfAttachmentDiagnostics>,
 }
 
 /// S13: diagnostics_snapshot.go:125, 152-156 (attachments of the TC and shared data planes, TC
@@ -768,6 +776,8 @@ pub struct RuntimeParts {
 pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socket_assign: bool) -> RuntimeView {
     let mut attachments = parts.tc_attachments.unwrap_or_default();
     attachments.extend(parts.shared_attachments.unwrap_or_default());
+    // F6 (kite Q8): concord6 after the upstream planes' entries (S4 sorts them all by name)
+    attachments.extend(parts.fake6_attachment);
     let scopes = parts.scopes.unwrap_or_default();
     let mut local_backends = Vec::new();
     if local_socket_assign && parts.tc_backend {
@@ -903,6 +913,8 @@ pub struct ListenerRuntime {
     pub warnings: ListenerWarnings,
     /// LC8: the listener sets whose batch readers `udp.receive` lists.
     pub receive: UdpReceiveListeners,
+    /// F6: the listener's `local.fake6` concord6 entry (None: no fake6 resource).
+    pub fake6: Option<crate::fake6::Fake6DiagnosticsReader>,
 }
 
 /// LE2: reads the running shared packet-rewrite's newest warning (`runtime.sharedRewrite`,
@@ -1004,6 +1016,8 @@ impl ListenerRuntime {
         let tracker =
             self.process_tracker.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone());
         parts.counters = read_counters(tc_backend.as_ref(), shared_flow.as_ref(), tracker.as_ref());
+        // F6: the fake6 resource's own lock, taken alone
+        parts.fake6_attachment = self.fake6.as_ref().and_then(|read| read());
         // LE1/LE2: the shared owner's lock taken alone, last
         parts.last_error = self.warnings.newest(interface_warnings.as_deref());
         runtime_view(parts, self.local_socket_assign, self.shared_socket_assign)
@@ -1493,6 +1507,7 @@ mod tests {
             ListenerRuntime {
                 interfaces: Some(interfaces),
                 workers: Arc::new(Mutex::new(InboundWorkers::default())),
+                fake6: None,
                 local_socket_assign: false,
                 shared_socket_assign: false,
                 udp: TcUdpStats::default(),
@@ -1574,6 +1589,7 @@ mod tests {
             ListenerRuntime {
                 interfaces: Some(interfaces),
                 workers: Arc::new(Mutex::new(InboundWorkers::default())),
+                fake6: None,
                 local_socket_assign: false,
                 shared_socket_assign: false,
                 udp: TcUdpStats::default(),
@@ -1619,6 +1635,7 @@ mod tests {
         let r = ListenerRuntime {
             interfaces: None,
             workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            fake6: None,
             local_socket_assign: false,
             shared_socket_assign: false,
             udp: TcUdpStats::default(),
@@ -1640,12 +1657,65 @@ mod tests {
         assert!(d.programs_error.is_empty(), "{}", d.programs_error);
     }
 
+    /// F6 (kite Q8, docs/ebpf-config.md §5; no upstream counterpart): the fake6 resource's concord6
+    /// entry is read through the listener's reader and listed after the planes' entries, sorted
+    /// with them (S4); it does not satisfy the waiting `local` role (S5), and nothing is listed
+    /// while the reader has no entry.
+    #[test]
+    fn f6_concord6_listed_with_the_fake6_role() {
+        let entry = Arc::new(Mutex::new(Some(att("concord6", "fake6"))));
+        let read = entry.clone();
+        let reader: crate::fake6::Fake6DiagnosticsReader =
+            Arc::new(move || read.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let r = ListenerRuntime {
+            interfaces: None,
+            workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            fake6: Some(reader),
+            local_socket_assign: true,
+            shared_socket_assign: false,
+            udp: TcUdpStats::default(),
+            self_bypass: None,
+            sweep: None,
+            cgroup_overflow: Arc::default(),
+            cgroup_stats: None,
+            shared_udp: Default::default(),
+            cgroup: None,
+            process_tracker: None,
+            warnings: Default::default(),
+            receive: Default::default(),
+        };
+        let v = r.view();
+        let roles: Vec<_> = v.attachments.iter().map(|a| (a.interface_name.as_str(), a.role.as_str())).collect();
+        assert_eq!(roles, [("concord6", "fake6")]);
+        let s = spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled);
+        let d = build_snapshot(&s, "", v);
+        assert_eq!(d.attachments.len(), 1);
+        assert_eq!(d.waiting_roles, ["local"], "concord6 is not the uplink's local attachment");
+        // after the uplinks' entries, then sorted by name with them
+        let parts = RuntimeParts {
+            tc_attachments: Some(vec![att("wlan0", "local")]),
+            shared_attachments: Some(vec![att("ap0", "shared")]),
+            fake6_attachment: Some(att("concord6", "fake6")),
+            ..Default::default()
+        };
+        let v = runtime_view(parts, true, false);
+        let names: Vec<_> = v.attachments.iter().map(|a| a.interface_name.as_str()).collect();
+        assert_eq!(names, ["wlan0", "ap0", "concord6"]);
+        let d = build_snapshot(&s, "", v);
+        let names: Vec<_> = d.attachments.iter().map(|a| a.interface_name.as_str()).collect();
+        assert_eq!(names, ["ap0", "concord6", "wlan0"]);
+        // no entry (closed resource, or no filter on concord6): nothing listed
+        *entry.lock().unwrap() = None;
+        assert!(r.view().attachments.is_empty());
+    }
+
     /// K1 — diagnostics_api.go:81-93 over a listener with nothing running: no owner.
     #[test]
     fn k1_listener_without_running_parts_has_no_owners() {
         let r = ListenerRuntime {
             interfaces: None,
             workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            fake6: None,
             local_socket_assign: false,
             shared_socket_assign: false,
             udp: TcUdpStats::default(),
@@ -1675,6 +1745,7 @@ mod tests {
         let runtime = |tracker: Option<Arc<core_ebpf_selfbypass::process_tracker::ProcessTracker>>| ListenerRuntime {
             interfaces: None,
             workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            fake6: None,
             local_socket_assign: false,
             shared_socket_assign: false,
             udp: TcUdpStats::default(),
@@ -1788,6 +1859,7 @@ mod tests {
         let r = ListenerRuntime {
             interfaces: None,
             workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            fake6: None,
             local_socket_assign: true,
             shared_socket_assign: false,
             udp: TcUdpStats::default(),
@@ -1828,6 +1900,7 @@ mod tests {
         let r = ListenerRuntime {
             interfaces: None,
             workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            fake6: None,
             local_socket_assign: false,
             shared_socket_assign: false,
             udp: TcUdpStats::default(),
@@ -1891,6 +1964,7 @@ mod tests {
         let r = ListenerRuntime {
             interfaces: None,
             workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            fake6: None,
             local_socket_assign: true,
             shared_socket_assign: false,
             udp: TcUdpStats::default(),
@@ -1987,6 +2061,7 @@ mod tests {
         let r = ListenerRuntime {
             interfaces: Some(interfaces),
             workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            fake6: None,
             local_socket_assign: false,
             shared_socket_assign: false,
             udp: TcUdpStats::default(),
@@ -2194,6 +2269,7 @@ mod tests {
         let r = ListenerRuntime {
             interfaces: Some(interfaces),
             workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            fake6: None,
             local_socket_assign: false,
             shared_socket_assign: false,
             udp: TcUdpStats::default(),
