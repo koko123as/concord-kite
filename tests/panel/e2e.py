@@ -553,6 +553,19 @@ def main():
             f.write(mode_saved)
         # BLOCK_IPV6 retired in b3 step 4 (eBPF takes IPv6 per path): no switch left
         check(row("阻止 IPv6").count() == 0, "settings: no 阻止 IPv6 switch (BLOCK_IPV6 retired)")
+        # P1 (user decision 2027-01-01, after NetProxy: no floor on DNS servers): DNS_UPSTREAMS can be
+        # cleared and concordd takes it (settings.rs Ipv4List); a non-dotted-quad entry is refused in
+        # the dialog with the same rule as concordd (0-255, no leading zeros)
+        n0 = applies()
+        text_setting("网络", "上游 DNS 地址", "DNS_UPSTREAMS", "")
+        check(applies() > n0, "settings: empty DNS_UPSTREAMS saved and the profile regenerated (P1)")
+        for bad in ["256.1.1.1", "1.2.3", "01.2.3.4"]:
+            row("上游 DNS 地址").click()
+            page.locator(".dialog input, .dialog textarea").first.fill(bad)
+            check(wait_for(lambda: page.locator(".dialog .btn", has_text="确定").is_disabled(), 5), f"settings: DNS_UPSTREAMS {bad} refused in the dialog (P1, as concordd)")
+            page.locator(".dialog .btn", has_text="取消").click()
+            idle()
+        check(ini("DNS_UPSTREAMS") == "", "settings: refused DNS_UPSTREAMS values not written")
         text_setting("网络", "上游 DNS 地址", "DNS_UPSTREAMS", "223.5.5.5 1.12.12.12")
         back()
         open_tool("DNS")

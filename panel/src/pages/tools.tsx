@@ -74,7 +74,12 @@ function TextSetting(props: { k: string; title: string; icon?: string; sub?: str
   return <ListItem icon={props.icon} title={props.title} subtitle={props.sub ?? (v || '（空）')} chevron disabled={!s} onClick={edit} />;
 }
 
-const ipv4list = (v: string) => (v.trim() && v.trim().split(/\s+/).every((x) => /^(\d{1,3}\.){3}\d{1,3}$/.test(x)) ? '' : '空格分隔的 IPv4 地址');
+// DNS_UPSTREAMS (P1, docs/interface-sweep.md): empty allowed, as concordd (settings.rs Ipv4List,
+// after NetProxy: no floor on DNS servers); each entry a dotted quad 0-255 without leading zeros,
+// the same check as Rust's Ipv4Addr there
+const octet = '(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
+const ipv4re = new RegExp(`^${octet}(\\.${octet}){3}$`);
+const ipv4list = (v: string) => (!v.trim() || v.trim().split(/ +/).every((x) => ipv4re.test(x)) ? '' : '空格分隔的 IPv4 地址');
 /** Rust char::is_whitespace (Unicode White_Space), as wifidirect.rs parse_ssids uses. */
 const WS = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
 /** Wi-Fi name list (WIFI_BLACKLIST / WIFI_WHITELIST, settings.def type ssids), split exactly as
@@ -257,8 +262,8 @@ function NetworkPage() {
       </Section>
       <Fake6Status />
       <WifiPolicySection />
-      <Section title="上游 DNS" icon="dns" footer="核心使用的上游 DNS，这些地址始终直连。">
-        <TextSetting k="DNS_UPSTREAMS" title="上游 DNS 地址" hint="空格分隔的 IPv4" validate={ipv4list} mono />
+      <Section title="上游 DNS" icon="dns" footer="这些地址始终直连，不进 eBPF 接管。可以留空：只直连保留网段，核心自己的 DNS 查询仍按路由标记直连。">
+        <TextSetting k="DNS_UPSTREAMS" title="上游 DNS 地址" hint="空格分隔的 IPv4，可留空" validate={ipv4list} mono />
       </Section>
     </Page>
   );
