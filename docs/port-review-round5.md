@@ -4558,9 +4558,24 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 范围：相对 c1d 0083c68 一提交，5 文件 +102/−4（service.rs、tests/service.rs、stub.rs、open-questions Q-G ④、MIGRATION 202 行）。
 - 行为：控制器端口起来后等日志 `[INFO] started`（≤10 s，核心退出即不等），再以空 LogMark 走 `listener_faults_since`（日志在 start_core 开头已 `fs::write(&logf, "")` 清空，确认）；有故障 → service.log ERROR、run/last_error `监听器没有启动：…`、不拷 good、不存 start 修订、`start()` 走既有 `!start_core()` → `stop_core()` → rc 1（确认）。不走内置 DNS / good 回退：那两条只挂在「核心拒绝配置」分支（确认）。
 - 对照上游（确认打开 np dfa0788）：lifecycle.go:247-251 ready 失败 → failServiceStart；sing-box 起不来 inbound 即退出。concord 核心继续运行只记日志（core_listener 实测），读日志是对齐结果的唯一办法，理由成立。
-- 等待条件：`[INFO] started` 为 standalone.rs:128 无条件 `eprintln!`，默认 `log-level: warning`（gen.rs:376）下也出现，不会每次白等 10 s（确认）。替身核心 `STUB_CORE=controller` 也打印该行；`listen` 模式不打印，但该模式不走控制器就绪路径（推断不受影响；本 run service 测试时长正常）。
+- 等待条件：`[INFO] started` 为 standalone.rs:128 无条件 `eprintln!`，默认 `log-level: warning`（gen.rs:376）下也出现，不会每次白等 10 s（确认）。替身核心 `STUB_CORE=controller` 也打印该行；`listen` 模式不打印；该模式若走到本检查会多等至多 10 s，只影响测试时长、不影响结论（推断，53152399719 全绿）。
 - 注意（推断，不阻合）：N1 启动日志超过 16 KiB 时只读末尾 16 KiB，早期故障行可能漏读——与 NetProxy 同一上限，行为一致，不改。N2 真核心若启动阶段 listener 失败即令 `start()` 返回 Err 退出，则走原「core exits」路径，不经本检查；两条路径结果都是启动失败（推断）。
 - 测试：tests/service.rs 3 条（失败 rc 1 + 文案；last_error / 停核心 / 修订数不变 / good 不变；去掉故障后正常启动并清 last_error），在 golden 之外（确认）。零 Go、无本机路径、无删测试（确认）。
 - CI：wip/ci/c2-r29-2 run 53152399719 GREEN（core / concordd / panel / build，确认）。
 ### 结论
 - **ce79d68：过，无须修**（确认）→ 入批 70（须在 c1d 之后，c1d 已在 integrate）。
+
+## 批 69 结论（确认）
+- integrate 509f9e7 run 53153034261 **GREEN**（core-ebpf / core-ebpf-ext / core-ebpf-privileged-tc / core / concordd / panel / build / musl-smoke 全 success）。build 作业含 core_listener（§227）。
+
+## §229 审查：emu 新头 5cf753e、⑤ devcheck bb12e94（非作者审，与 CI 并行）
+- emu 5cf753e（相对 50a4dc3 仅 tests/emulator/drive.py +10/−5）：接管检查的 curl 改为 runner 线程里阻塞跑一次 `adb shell`（`sh(cmd, timeout=40)`，`threading` 已导入，`sh` 接受 timeout，确认），主线程轮询 /connections，`t.join(45)`；去掉 `&` 后台与 pkill（确认）。不影响 release.yml（确认）。
+  - 其预跑 wip/ci/c2-emu-5 run 53152659550 仍 RED：API34 25 PASS / 1 FAIL / 3 KNOWN / 4 SKIP，FAIL 仍为接管检查 `seen=False … curl=rc=28 200`（curl 本身拿到 200、25 s 超时，请求未经 kite-ebpf）；同一 run 默认 TCP+UDP 启动日志 `listener kite-ebpf is not started: eBPF StartUdpReplySweeper: not available in this build`（确认）——该分支基于 ff83d37，不含 ②。推断：接管检查是 TCP-only 子项，但须在含 ② 的 integrate 头（0071990）上复跑才能判定；交 c3 线用新 wip/ci 名复跑。
+- ⑤ bb12e94（基于 ff83d37，docs/device-check.md）：新行编号 S1-20..S1-22，与 s2b 的 S1-18/S1-19 不撞号（确认）；记录表改 S1-1…S1-22。合并时只在相邻行冲突，保留双方六行 + 表尾 S1-1…S1-22（m 手工解，确认无冲突标记残留）。
+  - 注意（推断，不阻合）：S1-19 写「FakeIP ICMP=reply 本构建预期 eBPF 入站启动失败」——icmp-reply 合入后须改为正常工作的预期，由 icmp 线随改。§8b 结果表仍未写（emulator.yml 未绿）。
+### 结论
+- **5cf753e、bb12e94：过**（确认）→ 已入批 70。
+
+## 批 70（大批）合入（第二十九轮机动线接任者，确认）
+- 509f9e7 → 0071990：3db55db ④ wip/feat/r29-c2-qg-start ce79d68 → b006341 emu 5cf753e → 0071990 ⑤ wip/feat/r29-c3-devcheck bb12e94（device-check 相邻行冲突手工解）。零 Go；无 Cargo 依赖改动；改动 .rs（service.rs、tests/service.rs、tests/common/stub.rs）rustfmt --check 通过。integrate run 53155284816（唯一 CI）。
+- 未含：icmp-reply（c1 local TC 路径 + c2 shared 后端，仍在做，未送审）。
