@@ -40,6 +40,8 @@ struct Owned {
     redirect: Option<core_ebpf_config::redirect::RedirectPrefixes>,
     start: StartState,
     runtime: RuntimeState,
+    /// GET /ebpf's concord6 entry of the running `local.fake6` resource (diagnostics_snapshot.rs F6)
+    fake6_diagnostics: Option<crate::fake6::Fake6DiagnosticsReader>,
 }
 
 struct Inner {
@@ -71,6 +73,7 @@ impl EbpfListener {
                     start
                 },
                 runtime: RuntimeState::default(),
+                fake6_diagnostics: None,
             }),
         }))
     }
@@ -174,6 +177,8 @@ impl Inner {
                 socket_assign: Some(owned.start.tc_listeners.clone()),
                 packet_rewrite: Some(owned.start.shared_listeners.clone()),
             },
+            // F6 (kite Q8): the fake6 resource's concord6 entry
+            fake6: owned.fake6_diagnostics.clone(),
         }
     }
 
@@ -275,9 +280,14 @@ impl Inner {
                     None => Err("local.fake6: the TC data plane has no backend for concord6".to_string()),
                 }),
             };
+            owned.fake6_diagnostics = None;
             match started {
                 None => {}
-                Some(Ok(resource)) => owned.resources.hooks.push(Box::new(resource)),
+                Some(Ok(resource)) => {
+                    // F6: concord6 listed with role `fake6` in GET /ebpf (docs §5 Q8)
+                    owned.fake6_diagnostics = Some(resource.diagnostics_reader());
+                    owned.resources.hooks.push(Box::new(resource))
+                }
                 Some(Err(e)) => result = Err(e),
             }
         }
@@ -402,6 +412,7 @@ mod tests {
             redirect: None,
             start: StartState::default(),
             runtime: RuntimeState::default(),
+            fake6_diagnostics: None,
         };
         let timeout = std::time::Duration::from_secs(60);
         let (nat, table) = owned.start.local_udp.acquire(timeout);
