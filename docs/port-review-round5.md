@@ -4425,3 +4425,13 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 ### 结论
 - **d10f424 / 963f9ad / 007e2b5：过，无须修**（确认）→ 并入批 64（预跑 jobs=all）。
 - 追加（同 §215）：c1 后推 5c8aea4（`CgroupLink::program_fd` 改 `Option<i32>`、MemoryLink 假 fd 改 1000+id、`with_runtime_fds` 以 `unwrap_or(-1)` 保持 −1=nil），与 c3b 48d2f7f 签名逐字一致以免两条 owner 分支冲突；纯签名重构，行为不变（确认）。**过，无须修** → 批 64 已按 007e2b5 预跑，5c8aea4 入批 65。
+
+## §216 审查：c2 LRUHash 内核元素计数特权用例（origin/wip/feat/r28-c2b @855b566）（第二十八轮机动线，非作者审）
+范围：相对 ff70426 一个提交，只改 native/core-ebpf/tc/src/map_count_prod_tests.rs（+22）。上游：57b271b map_count.go:70-72 `kernelCountSupported` = Hash || LRUHash（确认打开）；上游集成测试只覆盖 Hash。作者 run 53141868459（core-ebpf,privileged-tc，privileged 步 `KITE_EBPF_TEST_KERNEL_COUNT=required`）GREEN（ck-cgi14 复查，确认）。
+
+- 新断言位于 `mk_privileged_counts_on_this_kernel` 中 Hash 计数成功之后，故只在计数分支真实执行（缺 BTF 的内核仍按原逻辑 skip / required 时失败）（确认）。
+- LRU_HASH 容量 4096 存 37 项 → 37；覆盖写不变、删一项 → 36。容量远大于条目，避免 per-CPU 空闲链不足触发驱逐造成不确定（推断足够）。补上 §211 遗留的「LRU 更新路径 elem_count」未覆盖项（确认销项）。
+- 规则：只加断言、注上游行号，无删改既有断言（确认）。
+
+### 结论
+- **855b566：过，无须修**（确认）→ 入批 66（预跑 jobs=all）。
