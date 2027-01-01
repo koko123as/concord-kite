@@ -586,7 +586,7 @@ fn panel_service(args: &[String]) -> i32 {
     append(&rec_file("calls"), &format!("service {}", star(args)));
     let pidf = cfg_path("STUB_DATA").join("run/concord.pid");
     let start = || {
-        let pid = Command::new(rec_file("bin/concord"))
+        let pid = Command::new(cfg_path("STUB_DATA").join("bin/concord"))
             .arg("100000")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

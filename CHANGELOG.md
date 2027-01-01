@@ -4,6 +4,7 @@
 
 ### 服务
 - 应用 / 回滚 / 重新加载失败后放回的配置若监听器仍起不来（例如 kite-ebpf 挂载被拒），核心会被停止并在「上次错误」写明原因，面板显示「启动失败」而不是「运行中」（对齐 NetProxy：恢复旧配置也起不来时启动失败）。
+- 核心 / 守护进程是否在跑改为按 `/proc/<pid>/exe` 与 `bin/concord`（启动瞬间 `bin/gidrun`）/ concordd 本体全路径比对、排除自身与僵尸进程，并校验 pid 文件写入时的 boot_id；开机时清掉上次开机留下的 `run/concord.pid`、`run/concordd.pid` 与 `run/api.lock`。以前只看命令行含不含 “concord”，重启后 pid 撞号会把 `concordd boot` 等进程当成核心：开机不启动核心，或停止时误杀（对齐 NetProxy service/control.go processMatches）。
 
 ### 核心 eBPF
 - eBPF 入站关闭时若有钩子卸不掉，不再让下一次应用 / 重载一直报 `eBPF self-bypass tracker is already configured`、kite-ebpf 要到重启核心才恢复：保留项交给下一个入站启动时重试（对齐 sing-box 每次重载新建箱子的行为）。

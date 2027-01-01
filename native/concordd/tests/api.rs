@@ -569,9 +569,12 @@ esac
     }
     write(&calls, "");
     write(t.join("core.running"), "");
-    // a real sleep binary named like the core (status reads /proc/PID/cmdline)
-    copy(first_real("sleep", &t), t.join("bin/concord-fake"));
-    let fake = Bg::spawn(Command::new(t.join("bin/concord-fake")).arg("300"));
+    // a real sleep binary as the core, bin/concord (BUG-3: status takes the pid file's process
+    // only when /proc/PID/exe is bin/concord, NetProxy service/control.go:381-406; it used to read
+    // /proc/PID/cmdline for "concord")
+    copy(first_real("sleep", &t), d.join("bin/concord"));
+    chmod(d.join("bin/concord"), 0o755);
+    let fake = Bg::spawn(Command::new(d.join("bin/concord")).arg("300"));
     write(d.join("run/concord.pid"), format!("{}\n", fake.pid()));
     a.req(&mut c, "status-running", "GET", &q("a=status"), "", "pid");
     // schema 6: no key re-applies helper rules (BLOCK_IPV6, the last dp key, is retired: the panel
@@ -613,6 +616,7 @@ esac
     drop(fake);
     rm(t.join("core.running"));
     rm(d.join("run/concord.pid"));
+    rm(d.join("bin/concord"));
     a.post(&mut c, "settings-crlf", &q("a=settings"), "AUTO_START=0\r");
     c.check(has(&ini, "^AUTO_START=\"0\"$"), "settings: CRLF body", "settings: CRLF body");
 

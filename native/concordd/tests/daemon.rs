@@ -538,8 +538,11 @@ fn daemon() {
     c.check(!exists(d.join("scripts/fetchicon.sh")), "groupicon: no fetchicon.sh needed", "fetchicon.sh present");
     // while the core runs the first try is as root (through the TProxy rules, i.e. the core)
     copy(www.join("icon.png"), www.join("icon2.png"));
-    stub_with(t.join("concord-fake-icon-core"), "sleep", &[]);
-    let fc = Bg::spawn(Command::new(t.join("concord-fake-icon-core")).arg("600"));
+    // (BUG-3: a running core is a process of bin/concord, NetProxy service/control.go:381-406;
+    // the fake core of this test is put back after)
+    let core_bin = std::fs::read(d.join("bin/concord")).unwrap();
+    stub_with(d.join("bin/concord"), "sleep", &[]);
+    let fc = Bg::spawn(Command::new(d.join("bin/concord")).arg("600"));
     write(d.join("run/concord.pid"), format!("{}\n", fc.pid()));
     write(&gc, "");
     sleep(0.3);
@@ -551,6 +554,9 @@ fn daemon() {
     );
     drop(fc);
     rm(d.join("run/concord.pid"));
+    rm(d.join("bin/concord"));
+    write(d.join("bin/concord"), core_bin);
+    chmod(d.join("bin/concord"), 0o755);
     rm(d.join("bin/gidrun"));
     // more than 1 MB is refused (curl --max-filesize), nothing partial kept
     let mut big = b"\x89PNG\r\n\x1a\n".to_vec();

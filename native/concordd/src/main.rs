@@ -110,7 +110,7 @@ fn serve(p: Arc<Paths>) -> i32 {
     let me = std::process::id();
     util::protect_pid(me);
     let _ = std::fs::create_dir_all(&p.run);
-    let _ = std::fs::write(p.run.join("concordd.pid"), format!("{me}\n"));
+    let _ = util::write_pid(&p.run.join("concordd.pid"), me);
     let supervise = std::env::var_os("CONCORD_NO_SUPERVISE").is_none();
     if supervise {
         supervisor::start(p.clone());

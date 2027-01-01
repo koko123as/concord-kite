@@ -110,13 +110,130 @@ pub fn tail_lines(text: &str, n: usize) -> String {
 }
 
 /// pid from a pid file when that process is alive and its command line contains `needle`
-/// (lib.sh alive).
+/// (lib.sh alive). Only for processes of older installs that are not this module's binaries
+/// (r8 busybox httpd / shell updater / watchdog, r9's guard); concordd and the core are checked
+/// by their executable ([`core_alive`], [`daemon_alive`]).
 pub fn alive(pidfile: &Path, needle: &str) -> Option<u32> {
     let s = read_text(pidfile)?;
     let pid: u32 = s.lines().next()?.trim().parse().ok()?;
     let cmd = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let needle = needle.as_bytes();
     cmd.windows(needle.len()).any(|w| w == needle).then_some(pid)
+}
+
+// ------------------------------------------------------------------ pid files (BUG-3)
+// Decision: a pid file names our process only when /proc/<pid>/exe is exactly the binary we start
+// (a " (deleted)" target after an upgrade still counts), the pid is not this process, the process
+// is not a zombie, and the boot the file was written in is this boot (`<pidfile>.boot` holds
+// /proc/sys/kernel/random/boot_id); `concordd boot` drops pid files and api.lock left from an
+// earlier boot. NetProxy reference: service/control.go:381-406 (processMatches: readlink exe ==
+// executable, cmdline argv0 when readlink fails, own pid excluded), host/service_process_unix.go
+// (Z / X are not alive), host/config_transaction.go:344/:364 (boot id recorded and compared).
+// Reason: "cmdline contains concord" also matched `concordd boot|serve|web`, service.sh, so a pid
+// reused after a reboot was adopted as the core (no start at boot) or killed by `service stop`.
+
+/// this boot's id ("" when the kernel has none)
+pub fn boot_id() -> String {
+    read_text(Path::new("/proc/sys/kernel/random/boot_id")).map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+/// `<pidfile>.boot`: the boot a pid file was written in
+pub fn boot_stamp(pidfile: &Path) -> PathBuf {
+    let mut s = pidfile.as_os_str().to_owned();
+    s.push(".boot");
+    PathBuf::from(s)
+}
+
+/// Write a pid file (`PID\n`, the format every reader takes) and its boot stamp.
+pub fn write_pid(pidfile: &Path, pid: u32) -> std::io::Result<()> {
+    let b = boot_id();
+    let stamp = boot_stamp(pidfile);
+    if b.is_empty() {
+        let _ = fs::remove_file(&stamp);
+    } else {
+        let _ = fs::write(&stamp, format!("{b}\n"));
+    }
+    fs::write(pidfile, format!("{pid}\n"))
+}
+
+/// NetProxy executableMatches (service/control.go:396-406): the same path once " (deleted)" is
+/// dropped; a target that is a symlink also matches what it resolves to
+pub fn exe_matches(candidate: &str, target: &Path) -> bool {
+    let c = candidate.strip_suffix(" (deleted)").unwrap_or(candidate);
+    if c.is_empty() || target.as_os_str().is_empty() {
+        return false;
+    }
+    let c = Path::new(c);
+    c == target || fs::canonicalize(target).is_ok_and(|t| t == c)
+}
+
+/// Whether `pid` is a live process (not this one, not a zombie) running one of `exes`
+/// (NetProxy processMatches, service/control.go:381-394).
+pub fn pid_matches(pid: u32, exes: &[&Path]) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let dir = format!("/proc/{pid}");
+    let Some(stat) = read_text(Path::new(&format!("{dir}/stat"))) else { return false };
+    let state = stat.rfind(')').and_then(|i| stat[i + 1..].trim_start().chars().next());
+    if matches!(state, Some('Z' | 'X') | None) {
+        return false;
+    }
+    let cand = match fs::read_link(format!("{dir}/exe")) {
+        Ok(t) => t.to_string_lossy().into_owned(),
+        Err(_) => {
+            let cmd = fs::read(format!("{dir}/cmdline")).unwrap_or_default();
+            String::from_utf8_lossy(cmd.split(|b| *b == 0).next().unwrap_or(&[])).into_owned()
+        }
+    };
+    exes.iter().any(|e| exe_matches(&cand, e))
+}
+
+/// pid from a pid file when it was written in this boot and names a live process running one
+/// of `exes`.
+pub fn alive_exe(pidfile: &Path, exes: &[&Path]) -> Option<u32> {
+    let s = read_text(pidfile)?;
+    let pid: u32 = s.lines().next()?.trim().parse().ok()?;
+    if let Some(b) = read_text(&boot_stamp(pidfile)) {
+        let now = boot_id();
+        if !now.is_empty() && b.trim() != now {
+            return None;
+        }
+    }
+    pid_matches(pid, exes).then_some(pid)
+}
+
+/// The running core (run/concord.pid): bin/concord, or bin/gidrun in the instant between its
+/// exec and the core's (service.rs start: gidrun execs bin/concord).
+pub fn core_alive(p: &Paths) -> Option<u32> {
+    alive_exe(&p.run.join("concord.pid"), &[p.bin("concord").as_path(), p.bin("gidrun").as_path()])
+}
+
+/// The running daemon (run/concordd.pid): the concordd binary `web start` runs (self_exe).
+pub fn daemon_alive(p: &Paths) -> Option<u32> {
+    alive_exe(&p.run.join("concordd.pid"), &[self_exe(p).as_path()])
+}
+
+/// `concordd boot`: pid files and the state lock of an earlier boot are dropped before anything
+/// starts (a reused pid must not be taken for ours). A pid file stamped with this boot stays.
+pub fn clean_stale_run(p: &Paths) {
+    let now = boot_id();
+    for n in ["concord.pid", "concordd.pid"] {
+        let f = p.run.join(n);
+        let stamp = boot_stamp(&f);
+        let this_boot = !now.is_empty() && read_text(&stamp).is_some_and(|b| b.trim() == now);
+        if !this_boot {
+            let _ = fs::remove_file(&f);
+            let _ = fs::remove_file(&stamp);
+        }
+    }
+    // run/api.lock (StateLock / `service` take_lock): its holder is a concordd process; one whose
+    // pid is no concordd any more is left from before the reboot
+    let lock = p.run.join("api.lock");
+    let holder = cat(&lock.join("pid")).trim().parse::<u32>().unwrap_or(0);
+    if lock.exists() && !pid_matches(holder, &[self_exe(p).as_path()]) {
+        let _ = fs::remove_dir_all(&lock);
+    }
 }
 
 /// A socket of /proc/net/<files> bound to local port `port` in state `st` (the local-address
@@ -583,6 +700,101 @@ mod tests {
         assert!(!valid_id("../x"));
         assert!(!valid_id(""));
         assert!(!valid_id("abcdefghijklmnopq"));
+    }
+}
+
+#[cfg(test)]
+mod pid_tests {
+    // BUG-3: NetProxy service/control.go:381-406 (processMatches / executableMatches),
+    // host/service_process_unix.go (Z / X), host/config_transaction.go:344/:364 (boot id)
+    use super::*;
+
+    fn tmp(n: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("concordd-bug3-{n}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn exe_matches_exact_path_only() {
+        let t = Path::new("/data/adb/concord/bin/concord");
+        assert!(exe_matches("/data/adb/concord/bin/concord", t));
+        assert!(exe_matches("/data/adb/concord/bin/concord (deleted)", t));
+        assert!(exe_matches("/data/adb/concord//bin/concord", t));
+        assert!(!exe_matches("/data/adb/concord/bin/concordd", t));
+        assert!(!exe_matches("/system/bin/sh", t));
+        assert!(!exe_matches("concord", t));
+        assert!(!exe_matches("", t));
+        assert!(!exe_matches("/x", Path::new("")));
+    }
+
+    #[test]
+    fn pid_file_names_only_a_live_process_of_that_binary() {
+        let d = tmp("match");
+        let pf = d.join("concord.pid");
+        let sh = fs::canonicalize("/bin/sh").unwrap();
+        let mut ch = Command::new("/bin/sh").args(["-c", "sleep 30"]).spawn().unwrap();
+        let pid = ch.id();
+        write_pid(&pf, pid).unwrap();
+        assert_eq!(read_text(&pf).unwrap(), format!("{pid}\n"));
+        assert_eq!(alive_exe(&pf, &[sh.as_path()]), Some(pid));
+        // another binary (the old check took any cmdline containing the word)
+        assert_eq!(alive_exe(&pf, &[Path::new("/data/adb/concord/bin/concord")]), None);
+        // written in another boot
+        if !boot_id().is_empty() {
+            fs::write(boot_stamp(&pf), "00000000-0000-0000-0000-000000000000\n").unwrap();
+            assert_eq!(alive_exe(&pf, &[sh.as_path()]), None);
+            write_pid(&pf, pid).unwrap();
+            assert_eq!(alive_exe(&pf, &[sh.as_path()]), Some(pid));
+        }
+        // a zombie is not alive
+        ch.kill().unwrap();
+        let t = Instant::now();
+        while !read_text(Path::new(&format!("/proc/{pid}/stat"))).is_some_and(|s| s.contains(") Z"))
+            && t.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!pid_matches(pid, &[sh.as_path()]));
+        let _ = ch.wait();
+        assert_eq!(alive_exe(&pf, &[sh.as_path()]), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn boot_drops_pid_files_and_lock_of_an_earlier_boot() {
+        let d = tmp("boot");
+        let p = Paths::at(d.clone(), |_, v| PathBuf::from(v));
+        fs::create_dir_all(&p.run).unwrap();
+        let (core, daemon, lock) = (p.run.join("concord.pid"), p.run.join("concordd.pid"), p.run.join("api.lock"));
+        // left from an earlier boot: no stamp (older concordd) / another boot's stamp
+        fs::write(&core, "4242\n").unwrap();
+        fs::write(&daemon, "4243\n").unwrap();
+        fs::write(boot_stamp(&daemon), "00000000-0000-0000-0000-000000000000\n").unwrap();
+        fs::create_dir_all(&lock).unwrap();
+        fs::write(lock.join("pid"), "4244\n").unwrap();
+        clean_stale_run(&p);
+        assert!(!core.exists() && !daemon.exists() && !boot_stamp(&daemon).exists());
+        assert!(!lock.exists());
+        // written in this boot: kept
+        if !boot_id().is_empty() {
+            write_pid(&core, 4242).unwrap();
+            clean_stale_run(&p);
+            assert!(core.exists());
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn own_pid_never_matches() {
+        let me = fs::read_link("/proc/self/exe").unwrap();
+        assert!(!pid_matches(std::process::id(), &[me.as_path()]));
+        let d = tmp("self");
+        let pf = d.join("concordd.pid");
+        write_pid(&pf, std::process::id()).unwrap();
+        assert_eq!(alive_exe(&pf, &[me.as_path()]), None);
+        let _ = fs::remove_dir_all(&d);
     }
 }
 
