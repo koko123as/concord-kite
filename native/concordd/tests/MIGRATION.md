@@ -830,3 +830,10 @@ settings.def 的两张表不改。参考：NetProxy dfa0788 `src/defaults/inboun
 | 退役用例 / 期望 | 原锁定的行为 | 去向 |
 |---|---|---|
 | （无自动用例）`docs/device-check.md` S1-21「cgroup 生效时『已生效：本机流量由 cgroup 套接字钩子接管』，挂载失败时写原因」 | 面板显示 `localPlane.state` | S1-21 改为不检查该文字、确认无此行；`tests/panel/e2e.py` 新增反向 "local data plane: no cgroup hook state row" |
+
+## 停止超时（fix/audit-life-stop-timeout）
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| `tests/daemon.rs`「stop while the core ignores SIGTERM」：supervisor 1 秒后 SIGKILL，`CONCORDD_LIMIT_STOP=4` 内答复 | 同处 | supervisor 的 SIGTERM 宽限改为 NetProxy `serviceStopTimeout` 10 秒（`lifecycle.go:24`），该段经新增的仅测试用 `CONCORDD_STOP_TIMEOUT_MS=1000` 仍为 1 秒，原断言不变；新增断言强杀写入 service.log 与 `run/last_error`（`ErrForcedTermination`） |
+| 无（新增） | `tests/service.rs` 金样之后一段、`src/supervisor.rs` `terminate_*` 单测 | 强杀的 `service stop` 返回 1、`restart` 不再启动、残留核心需强杀时启动失败 |

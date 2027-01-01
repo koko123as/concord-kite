@@ -132,36 +132,25 @@ impl Sup {
         self.publish();
     }
 
-    fn stop_core(&mut self) {
+    /// The core down (NetProxy dfa0788 `lifecycle_process.go::terminateService`, :134-157): SIGTERM,
+    /// up to [`stop_timeout`] for its own teardown, SIGKILL after that. A forced kill is an error
+    /// (the `ERROR` reply): its teardown did not finish, so nobody can say its inbounds and routes
+    /// are gone (NetProxy `ErrForcedTermination`).
+    fn stop_core(&mut self) -> Result<(), String> {
         self.stopping = true;
-        let pid = self.pid;
-        if pid != 0 && pid_alive(pid) {
-            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-            let t = Instant::now();
-            while pid_alive(pid) && t.elapsed() < Duration::from_secs(1) {
-                std::thread::sleep(Duration::from_millis(50));
-                // reap it if it is our child (the waiter thread does), zombie otherwise counts
-                if fs::read_to_string(format!("/proc/{pid}/stat")).map(|s| s.contains(") Z ")).unwrap_or(false) {
-                    break;
-                }
+        let r = match terminate(self.pid, stop_timeout()) {
+            Stopped::Forced { gone } => {
+                let why = forced_message(gone);
+                log(&self.p, "watchdog", &format!("core did not exit within {:?} of SIGTERM, killed", stop_timeout()));
+                let _ = fs::write(self.p.run.join("last_error"), format!("{why}\n"));
+                Err(why)
             }
-            if pid_alive(pid)
-                && !fs::read_to_string(format!("/proc/{pid}/stat")).map(|s| s.contains(") Z ")).unwrap_or(false)
-            {
-                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-                // killed: the core's eBPF inbound reclaims its leftovers at the next start
-                let t = Instant::now();
-                while pid_alive(pid)
-                    && !fs::read_to_string(format!("/proc/{pid}/stat")).map(|s| s.contains(") Z ")).unwrap_or(false)
-                    && t.elapsed() < Duration::from_secs(1)
-                {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            }
-        }
+            Stopped::NotRunning | Stopped::Exited => Ok(()),
+        };
         self.pid = 0;
         let _ = fs::remove_file(self.p.run.join("concord.pid"));
         self.publish();
+        r
     }
 
     /// NetProxy lifecycle.go: an unexpected exit of the ready core is reported, never restarted
@@ -194,8 +183,10 @@ impl Sup {
                 });
             }
             Ev::Stop { reply } => {
-                self.stop_core();
-                let _ = reply.send("OK stopped".into());
+                let _ = reply.send(match self.stop_core() {
+                    Ok(()) => "OK stopped".into(),
+                    Err(e) => format!("ERROR {e}"),
+                });
             }
             Ev::Exited { gen, code } => {
                 if gen == self.gen {
@@ -204,6 +195,75 @@ impl Sup {
             }
         }
     }
+}
+
+/// NetProxy dfa0788 `internal/host/lifecycle.go:24` `serviceStopTimeout`: how long a core has
+/// for its own teardown after SIGTERM (the core's exit cleanup alone may take 3 s,
+/// bins/desktop main.rs `EXIT_CLEANUP_TIMEOUT`). CONCORDD_STOP_TIMEOUT_MS (tests only) shortens it.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn stop_timeout() -> Duration {
+    std::env::var("CONCORDD_STOP_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(STOP_TIMEOUT)
+}
+
+/// How [`terminate`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// no such process (pid 0, gone already)
+    NotRunning,
+    /// it exited within the timeout after SIGTERM
+    Exited,
+    /// SIGKILL after the timeout; `gone`: it was gone one second after that
+    /// (NetProxy `waitServiceExit(pid, time.Second)`)
+    Forced { gone: bool },
+}
+
+/// NetProxy `ErrForcedTermination` (lifecycle_process.go:132), with `waitServiceExit`'s error
+/// when the killed core had not gone a second later.
+pub fn forced_message(gone: bool) -> String {
+    let mut m = String::from("核心已强制终止，无法确认入站及路由清理，请重启设备后重试");
+    if !gone {
+        m.push_str("（强制终止后核心仍未退出）");
+    }
+    m
+}
+
+/// A process that has exited: gone from /proc, or a zombie nobody reaped yet (the daemon's waiter
+/// thread reaps its own child; anything else is reaped by init).
+fn exited(pid: u32) -> bool {
+    !pid_alive(pid) || fs::read_to_string(format!("/proc/{pid}/stat")).map(|s| s.contains(") Z ")).unwrap_or(false)
+}
+
+/// Waits up to `t` for `pid` to exit, polling every 50 ms (NetProxy polls every 100 ms).
+fn wait_exit(pid: u32, t: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if exited(pid) {
+            return true;
+        }
+        if start.elapsed() >= t {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// NetProxy `terminateService` (lifecycle_process.go:134-157): SIGTERM, wait `timeout`, SIGKILL,
+/// wait one more second.
+pub fn terminate(pid: u32, timeout: Duration) -> Stopped {
+    if pid == 0 || exited(pid) {
+        return Stopped::NotRunning;
+    }
+    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    if wait_exit(pid, timeout) {
+        return Stopped::Exited;
+    }
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    Stopped::Forced { gone: wait_exit(pid, Duration::from_secs(1)) }
 }
 
 /// The open-file limit the core runs with: `service start` sets 65535 for itself and the core it
@@ -242,5 +302,59 @@ mod tests {
         assert_eq!(nofile_raise(32768, 1 << 20, CORE_NOFILE), Some((65535, 1 << 20)));
         assert_eq!(nofile_raise(65535, 65535, CORE_NOFILE), None);
         assert_eq!(nofile_raise(1 << 20, 1 << 20, CORE_NOFILE), None);
+    }
+
+    fn reaped(mut c: std::process::Child) -> u32 {
+        let pid = c.id();
+        std::thread::spawn(move || {
+            let _ = c.wait();
+        });
+        pid
+    }
+
+    /// NetProxy lifecycle_process.go:134-157 terminateService: a core that exits on SIGTERM is
+    /// not killed, whatever time it takes within the timeout.
+    #[test]
+    fn terminate_waits_for_a_core_that_exits_on_sigterm() {
+        let c = std::process::Command::new("sh")
+            .args(["-c", "trap 'sleep 0.4; exit 0' TERM; while :; do sleep 0.05; done"])
+            .spawn()
+            .unwrap();
+        let pid = reaped(c);
+        std::thread::sleep(Duration::from_millis(200));
+        let t = Instant::now();
+        assert_eq!(terminate(pid, Duration::from_secs(5)), Stopped::Exited);
+        // it had its time for the teardown (more than the old 1 s cut would matter here: 0.4 s
+        // after SIGTERM), and no SIGKILL came
+        assert!(t.elapsed() >= Duration::from_millis(300), "{:?}", t.elapsed());
+    }
+
+    /// terminateService: SIGKILL once the timeout passes, reported as forced (ErrForcedTermination).
+    #[test]
+    fn terminate_kills_after_the_timeout_and_says_so() {
+        let c = std::process::Command::new("sh").args(["-c", "trap '' TERM; exec sleep 30"]).spawn().unwrap();
+        let pid = reaped(c);
+        std::thread::sleep(Duration::from_millis(100));
+        let t = Instant::now();
+        assert_eq!(terminate(pid, Duration::from_millis(300)), Stopped::Forced { gone: true });
+        assert!(t.elapsed() >= Duration::from_millis(300));
+        assert!(exited(pid));
+    }
+
+    #[test]
+    fn terminate_of_nothing_is_not_running() {
+        assert_eq!(terminate(0, Duration::from_millis(10)), Stopped::NotRunning);
+        let c = std::process::Command::new("true").spawn().unwrap();
+        let pid = reaped(c);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(terminate(pid, Duration::from_millis(10)), Stopped::NotRunning);
+    }
+
+    /// lifecycle.go:24 serviceStopTimeout, ErrForcedTermination's text
+    #[test]
+    fn stop_timeout_and_forced_text_are_netproxys() {
+        assert_eq!(STOP_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(forced_message(true), "核心已强制终止，无法确认入站及路由清理，请重启设备后重试");
+        assert!(forced_message(false).ends_with("（强制终止后核心仍未退出）"));
     }
 }

@@ -464,6 +464,11 @@ fn core_loader(args: &[String]) -> i32 {
             return 1;
         }
     }
+    // STUB_KEEP_ARGV0=1: the fake core in this same process, its command line left as the caller
+    // gave it (`<dir>/bin/concord run …`, what service.rs procs_matching looks for in a stale core)
+    if cfg("STUB_KEEP_ARGV0") == "1" {
+        return fake_core();
+    }
     // the same process goes on as "concord-fake-core" (what the tests look for in its command
     // line; the core's own arguments stay after it)
     let e = Command::new("/proc/self/exe").arg0("concord-fake-core").args(args).exec();

@@ -572,6 +572,66 @@ fn service() {
         "output differs from the golden:",
     );
 
+    // ---- NetProxy terminateService / StopService (dfa0788 lifecycle_process.go:134-157,
+    // lifecycle.go:100-103, :285-317): a core that does not exit on SIGTERM is killed after the
+    // stop timeout (10 s, CONCORDD_STOP_TIMEOUT_MS here) and the stop fails (ErrForcedTermination:
+    // its inbounds and routes may be left), a restart then starts nothing, and a stale core that
+    // had to be killed fails the start. Outside the golden transcript.
+    let mut stubborn = core_cfg.to_vec();
+    stubborn.push(("STUB_IGNORE_TERM", "1"));
+    stub_with(d.join("bin/concord"), "core-loader", &stubborn);
+    s.setenv("CONCORDD_STOP_TIMEOUT_MS", Some("500"));
+    let le = d.join("run/last_error");
+    let forced = "核心已强制终止，无法确认入站及路由清理，请重启设备后重试";
+    let r = s.svc(&["start"]);
+    c.check(r.rc == 0 && s.core_up(), "stubborn core: service start", format!("rc {} {}", r.rc, r.out));
+    let r = s.svc(&["stop"]);
+    c.check(
+        r.rc == 1 && !s.core_up() && read(&le).contains(forced),
+        "forced stop: status 1, the core is gone, last_error says it was killed",
+        format!("rc {} out {} last_error {}", r.rc, r.out, read(&le)),
+    );
+    c.check(
+        read(d.join("run/service.log")).contains(&format!("ERROR: core stop failed: {forced}")),
+        "forced stop: logged as a failed stop",
+        "no 'core stop failed' line in service.log",
+    );
+    let r = s.svc(&["start"]);
+    c.check(r.rc == 0 && s.core_up(), "stubborn core: started again", format!("rc {} {}", r.rc, r.out));
+    let calls_before = read(s.t.join("calls")).lines().filter(|l| l.contains(" run ")).count();
+    let r = s.svc(&["restart"]);
+    let calls_after = read(s.t.join("calls")).lines().filter(|l| l.contains(" run ")).count();
+    c.check(
+        r.rc == 1 && !s.core_up() && calls_after == calls_before,
+        "restart after a forced stop: status 1, no new core started",
+        format!("rc {} up {} core runs {calls_before} -> {calls_after}", r.rc, s.core_up()),
+    );
+    // a stale core (no pid file) that ignores SIGTERM: killed, the start fails. Its command line
+    // must read `<d>/bin/concord run …` as a real stale core's does (service.rs procs_matching), so
+    // the loader does not rename it concord-fake-core here (STUB_KEEP_ARGV0)
+    rm(d.join("run/concord.pid"));
+    let mut stale_cfg = stubborn.clone();
+    stale_cfg.push(("STUB_KEEP_ARGV0", "1"));
+    stub_with(d.join("bin/concord"), "core-loader", &stale_cfg);
+    let mut stale = Bg::spawn(Command::new(d.join("bin/concord")).args(["run", "-c", "x", "-d", "y"]));
+    sleep(0.5);
+    let r = s.svc(&["start"]);
+    sleep(0.2);
+    c.check(
+        r.rc == 1 && !stale.alive() && !s.core_up() && read(&le).contains(forced),
+        "stale core that had to be killed: the start fails",
+        format!("rc {} stale alive {} out {}", r.rc, stale.alive(), r.out),
+    );
+    c.check(
+        read(d.join("run/service.log"))
+            .contains(&format!("stale core (pid {}) did not exit after SIGTERM", stale.pid())),
+        "stale core kill logged",
+        "no stale core line in service.log",
+    );
+    s.setenv("CONCORDD_STOP_TIMEOUT_MS", None);
+    stub_with(d.join("bin/concord"), "core-loader", &core_cfg);
+    rm(&le);
+
     // ---- the daemon has no watcher process (new: nothing to record). These checks replace the
     // r9 guard's seven (restart after SIGKILL, back-off wake-up, one guard only): serve is started
     // directly in its own session with oom_score_adj -1000, and nothing restarts it.
