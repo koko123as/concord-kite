@@ -328,6 +328,8 @@ pub struct ProdListener {
     shutdown: Arc<AtomicBool>,
     /// the bound address ([`listen_address`], or [`host_listen_address`] for the cgroup set)
     listen: IpAddr,
+    /// LB7: `Listener.udpBatchReader` (listener.go:52-53), set by the UDP read loop
+    udp_batch: crate::tc_udp_loop::UdpBatchSlot,
 }
 
 /// A3 CL1: listener.go:41-50 without a namespace (the cgroup data plane's listeners in the host
@@ -388,7 +390,14 @@ impl ProdListener {
                 return Err(io_error(std::io::Error::last_os_error()));
             }
         }
-        Ok(Self { network, ipv6, fd: Some(Arc::new(fd)), shutdown: Arc::new(AtomicBool::new(false)), listen })
+        Ok(Self {
+            network,
+            ipv6,
+            fd: Some(Arc::new(fd)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            listen,
+            udp_batch: Default::default(),
+        })
     }
 
     /// The socket, for the accept / read loop (b.4).
@@ -404,7 +413,13 @@ impl ProdListener {
         }
         let fd = self.fd.clone()?;
         let local = SocketAddr::new(self.listen, self.local_port().ok()?);
-        Some(crate::tc_udp_loop::UdpReceiver::from_parts(fd, local, self.shutdown.clone()))
+        Some(crate::tc_udp_loop::UdpReceiver::from_parts(fd, local, self.shutdown.clone(), self.udp_batch.clone()))
+    }
+
+    /// LB7: listener_udp.go:221-229 `UDPReadDiagnostics` — the batch reader's counters once the
+    /// read loop runs one (`None`: reading one datagram at a time, or never started).
+    pub fn udp_read_diagnostics(&self) -> Option<crate::udp_oob_batch::OobPacketBatchReadDiagnostics> {
+        crate::tc_udp_loop::udp_read_diagnostics(&self.udp_batch)
     }
 
     /// L11a: the accept side of a started TCP listener (`None` for UDP or once closed), sharing
