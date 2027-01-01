@@ -30,7 +30,7 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 3b91966bdac8
+tree: ./scripts/settings.def 755 c790c23248c8
 tree: ./settings.ini 600 32b8fb987491
 tree: ./token 600 <32 hex>
 == install: fresh, BOOTMODE=false (exit 0)
@@ -63,7 +63,7 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 3b91966bdac8
+tree: ./scripts/settings.def 755 c790c23248c8
 tree: ./settings.ini 600 32b8fb987491
 tree: ./token 600 <32 hex>
 == install: again, BOOTMODE=false (exit 0)
@@ -96,7 +96,7 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 3b91966bdac8
+tree: ./scripts/settings.def 755 c790c23248c8
 tree: ./settings.ini 600 32b8fb987491
 tree: ./settings.ini.new 644 32b8fb987491
 tree: ./token 600 <32 hex>
@@ -204,7 +204,7 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 3b91966bdac8
+tree: ./scripts/settings.def 755 c790c23248c8
 tree: ./settings.ini 600 e4e7caeb4cab
 tree: ./settings.ini.new 644 32b8fb987491
 tree: ./token 600 tok
@@ -240,7 +240,7 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 3b91966bdac8
+tree: ./scripts/settings.def 755 c790c23248c8
 tree: ./settings.ini 600 32b8fb987491
 tree: ./token 600 <32 hex>
 == install: WEB_AUTO_START=0, BOOTMODE=true (exit 0)
@@ -274,7 +274,7 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 3b91966bdac8
+tree: ./scripts/settings.def 755 c790c23248c8
 tree: ./settings.ini 600 7e92967f7944
 tree: ./settings.ini.new 644 32b8fb987491
 tree: ./token 600 <32 hex>

@@ -1628,10 +1628,44 @@ mod tests {
     #[test]
     fn gen_kite_bypass_has_every_reserved_range() {
         let (_, body) = kite_providers(&[]);
-        for r in ["192.0.0.0/24", "10.0.0.0/8", "::/128", "::ffff:0:0/96", "64:ff9b::/96", "2001:db8::/32", "fc00::/7"]
-        {
+        for r in ["192.0.0.0/24", "10.0.0.0/8", "::/128", "2001:db8::/32", "fc00::/7"] {
             assert!(body.lines().any(|l| l == r), "{r} missing: {body}");
         }
+    }
+
+    /// R6 (r29, emulator run 53156709587: no IPv4 request reached the core while IPv6 did).
+    /// Decision: kite-bypass holds no IPv4-mapped (`::ffff:0:0/96`) and no NAT64 (`64:ff9b::/96`)
+    /// prefix. Reference: sing-ebpf 57b271b internal/core/policy.go:169-171 (compileCIDRPrefixes
+    /// unmaps an Is4In6 prefix of /96 or longer to IPv4: `::ffff:0:0/96` is `0.0.0.0/0`, core-ebpf
+    /// config policy.rs compile_cidr_prefixes the same); sing-box e04d310
+    /// protocol/ebpf/action_policy.go:102-116 (its private destinations list neither); RFC 6052
+    /// (64:ff9b::/96 embeds public IPv4 hosts). Reason: through the bypass-rule-set either prefix
+    /// lets public IPv4 traffic skip the core (all of it for the first, NAT64 answers for the
+    /// second), on the local and the shared path alike.
+    #[test]
+    fn gen_kite_bypass_never_covers_public_ipv4() {
+        let (_, body) = kite_providers(&["223.5.5.5".into()]);
+        for line in body.lines() {
+            let (addr, bits) = line.split_once('/').expect(line);
+            let bits: u8 = bits.parse().expect(line);
+            match addr.parse::<std::net::IpAddr>().expect(line) {
+                std::net::IpAddr::V4(a) => {
+                    // never a default-sized cover: the widest reserved IPv4 block is a /4
+                    assert!(bits >= 4, "{line} covers too much IPv4");
+                    assert!(!a.is_unspecified() || bits >= 8, "{line}");
+                }
+                std::net::IpAddr::V6(a) => {
+                    let s = a.segments();
+                    let mapped = s[..5].iter().all(|&x| x == 0) && s[5] == 0xffff;
+                    let nat64 = s[0] == 0x64 && s[1] == 0xff9b && s[2..6].iter().all(|&x| x == 0);
+                    assert!(!(mapped && bits <= 128 && bits >= 80), "IPv4-mapped prefix {line} unmaps to IPv4");
+                    assert!(!(nat64 && bits <= 96), "NAT64 prefix {line} would bypass public IPv4 hosts");
+                    // nothing that contains either range either (::/0 … ::/80 cover ::ffff:0:0/96)
+                    assert!(bits >= 96 || !s.iter().take((bits as usize).div_ceil(16)).all(|&x| x == 0), "{line}");
+                }
+            }
+        }
+        assert!(!body.lines().any(|l| l == "::ffff:0:0/96" || l == "64:ff9b::/96"), "{body}");
     }
 
     #[test]
