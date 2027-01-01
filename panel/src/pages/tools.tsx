@@ -138,11 +138,11 @@ const DNS_OPTS = [
   { value: 'off', label: '关闭', sub: '不劫持 DNS' },
 ];
 // EBPF_FAKEIP_ICMP (settings.def enum:off/reply, default off; the listener's fakeip-icmp, NetProxy
-// ebpf.go:21-23). reply: this build loads no TC ICMP echo object yet, so the core refuses the TC start
-// (core-ebpf tc prepare_prod.rs ICMP_ECHO_REPLY_UNAVAILABLE, shared_backend_prod.rs), said in its sub
+// ebpf.go:21-23). reply: PrepareTC loads the embedded ICMP echo-reply responder (sing-ebpf 57b271b
+// tc.go:480-487; a build without icmp_echo_reply.o refuses with ICMP_ECHO_REPLY_UNAVAILABLE)
 const FAKEIP_ICMP_OPTS = [
   { value: 'off', label: '关闭（推荐）', sub: '对 FakeIP 地址的 ping 照常交给核心，不在 eBPF 层应答' },
-  { value: 'reply', label: '本机回应', sub: '在 eBPF 层直接回应对 FakeIP 地址的 ping。需要 TC 数据面（本机 socket_assign 或开启共享）和 FakeIP 网段；当前版本尚未加载 ICMP 回应程序，选此项 eBPF 入站会启动失败' },
+  { value: 'reply', label: '本机回应', sub: '在 eBPF 层直接回应对 FakeIP 地址的 ping。需要 TC 数据面（本机 socket_assign 或开启共享）和 FakeIP 网段' },
 ];
 const LOCAL_PLANE_OPTS = [
   { value: 'socket_assign', label: 'socket_assign（推荐）', sub: 'TC 层直接分配给核心套接字' },
