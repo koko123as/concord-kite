@@ -193,7 +193,7 @@ pub fn set_core_mode(p: &Paths, ini: &Ini, mode: &str) -> Result<(), String> {
 }
 
 fn running(p: &Paths) -> bool {
-    crate::util::alive(&p.run.join("concord.pid"), "concord").is_some()
+    crate::util::core_alive(p).is_some()
 }
 
 /// What a switch did

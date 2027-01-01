@@ -19,7 +19,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::util::{alive, log, pid_alive, protect_pid, Paths};
+use crate::util::{core_alive, log, pid_alive, protect_pid, write_pid, Paths};
 
 pub enum Ev {
     Start { gidrun: String, reply: Sender<String> },
@@ -99,7 +99,7 @@ impl Sup {
         }
         let mut child = c.spawn().map_err(|e| format!("cannot start the core: {e}"))?;
         let pid = child.id();
-        let _ = fs::write(p.run.join("concord.pid"), format!("{pid}\n"));
+        let _ = write_pid(&p.run.join("concord.pid"), pid);
         protect_pid(pid);
         self.gen += 1;
         self.pid = pid;
@@ -281,7 +281,7 @@ pub fn start(p: Arc<Paths>) {
     let _ = TX.set(tx.clone());
     let mut s = Sup { p: p.clone(), tx, gen: 0, pid: 0, stopping: false, gidrun: String::new() };
     // a core started by a previous daemon keeps running across a daemon restart
-    if let Some(pid) = alive(&p.run.join("concord.pid"), "concord") {
+    if let Some(pid) = core_alive(&p) {
         s.adopt(pid);
     }
     std::thread::spawn(move || {

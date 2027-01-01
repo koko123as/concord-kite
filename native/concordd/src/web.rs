@@ -39,7 +39,7 @@ pub fn port(p: &Paths) -> u16 {
 
 /// Pid of the running `serve` (the panel / supervisor process).
 pub fn running(p: &Paths) -> Option<u32> {
-    alive(&pidfile(p), "concordd")
+    crate::util::daemon_alive(p)
 }
 
 /// One request on the control socket (`concordd ctl ...`).

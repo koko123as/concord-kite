@@ -10,8 +10,8 @@ use std::time::Duration;
 use crate::http::{percent_decode, Request, Response};
 use crate::settings::{ini_set, Def, Ini};
 use crate::util::{
-    alive, cat, current_id, digits, json_str, kv_get, mtime, nonempty, read_text, redact, run_service, tail_lines,
-    token, valid_id, Limit, Out, Paths, STATE_LOCK,
+    cat, current_id, digits, json_str, kv_get, mtime, nonempty, read_text, redact, run_service, tail_lines, token,
+    valid_id, Limit, Out, Paths, STATE_LOCK,
 };
 
 type R = Result<Response, Response>;
@@ -137,7 +137,7 @@ impl Ctx<'_> {
         }
     }
     fn running(&self) -> bool {
-        alive(&self.p.run.join("concord.pid"), "concord").is_some()
+        crate::util::core_alive(self.p).is_some()
     }
     /// `profile::run` ARGS (in-process; the caller holds the state lock); its error (last 3
     /// lines, redacted) as a 400 answer
@@ -279,7 +279,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 // ------------------------------------------------------------------ status
 fn status(c: &Ctx) -> R {
     let p = c.p;
-    let pid = alive(&p.run.join("concord.pid"), "concord");
+    let pid = crate::util::core_alive(p);
     let sv = crate::supervisor::state();
     let me = std::process::id();
     let wd = if sv.supervising { format!("running pid {me}") } else { "stopped".into() };
@@ -363,7 +363,7 @@ fn core(c: &Ctx) -> R {
     let r = redact(&all, &c.tok);
     let msg: String = tail_lines(&r, 4).split('\n').map(|l| format!("{l} ")).collect();
     let msg = if r.trim().is_empty() { String::new() } else { msg };
-    let st = match alive(&c.p.run.join("concord.pid"), "concord") {
+    let st = match crate::util::core_alive(c.p) {
         Some(pid) => format!("running pid {pid}"),
         None => {
             // the stub-friendly path: ask `service status` like the CGI asked concord.sh

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use crate::settings::Ini;
 use crate::util::{
-    alive, cat, kv_get, local_time, nonempty, now_secs, port_listening, protect_pid, read_text, redact, run_limited,
+    cat, kv_get, local_time, nonempty, now_secs, port_listening, protect_pid, read_text, redact, run_limited,
     tail_lines, trim_log, udp_bound, Paths,
 };
 use crate::web;
@@ -132,7 +132,7 @@ impl<'a> Svc<'a> {
     }
 
     fn is_running(&self) -> bool {
-        alive(&self.pidf(), "concord").is_some()
+        crate::util::core_alive(self.p).is_some()
     }
 
     // ------------------------------------------------------------------ the state lock
@@ -445,7 +445,7 @@ impl<'a> Svc<'a> {
             }
             match c.spawn() {
                 Ok(ch) => {
-                    let _ = fs::write(self.pidf(), format!("{}\n", ch.id()));
+                    let _ = crate::util::write_pid(&self.pidf(), ch.id());
                     protect_pid(ch.id());
                 }
                 Err(_) => {
