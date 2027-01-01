@@ -4019,3 +4019,40 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - **批 50 审查：过**（确认逐提交读 diff、对照上游）。无新须修项；可选 T4（core-ebpf 特权步也钉 R1）。开放：S2；M4a/M4b；T2、M5、E1；udp.receive；selections。
 - 合入：integrate/ebpf 0815031 ← `merge --no-ff 89d4a3c`，预跑 jobs=all 全绿并在 privileged-tc 日志确认 built object 来源与 E2E 用例 ok 后方可推。
 - CI 与推送（确认）：合并 0815031 → 177017d（merge --no-ff 89d4a3c，无冲突），9 文件 +232/−29；本地 fmt（concordd、core-ebpf、ext rustfmt --check）通过、零 Go、无本机路径。预跑 run 53069350160（wip/ci/m-r25-8 @177017d，jobs=all）七作业全绿，VERDICT: GREEN；privileged-tc（job 164336729714）日志：`object source: built objects (bpf-objects artifact of core-ebpf, …/bpf-objs)`、`shared_network.o source: built object (CORE_EBPF_TC_OBJ_DIR); 359544 bytes; TC objects … built in: true`、env `KITE_EBPF_TEST_CGROUP_MARK: required`、pk12 / e2e_shared_udp_through_the_tc_rewrite_over_the_kernel ok、53 passed + delivery 15 passed。**已推入** integrate/ebpf 0815031 → 177017d（只推一次）。下一节 §200。
+
+## §200 批 51 审查（编码2 r19-cgroup-backend 0815031..154b858：单个提交 154b858 fix(core-ebpf-ext) S2 计数样本 owner 防地址复用；基于 integrate/ebpf 0815031，合入目标 177017d；机动线非作者审）
+
+- CI（确认 ck-cgi14）：快通道 run 53069559451（wip/ci/c2-r25-9 @154b858，jobs=ext,core-ebpf,privileged-tc）core-ebpf、core-ebpf-ext、core-ebpf-privileged-tc 全 success，VERDICT: GREEN。`git log 177017d..154b858` 只有 154b858 一个提交，merge-base = 0815031（确认）。
+- 改动面（确认读 diff）：config/src/runtime_diagnostics.rs（新 `SampleOwner`、`CounterSampleRecorder::record` owner 参数 `u64` → `&SampleOwner`、三条 s2_* 单测、既有用例字面量改 `&1u64.into()`）；ext/src/diagnostics_counters.rs（只动 owner 相关：import、`CounterRead.owner`、`owner_of`/`pair_owner`、`read_*`/`icmp_source` 参数 `impl Into<SampleOwner>`、`record` 传 `&r.owner`、测试字面量加 `u64`、新 s2 用例）；ext/src/diagnostics_snapshot.rs（`cgroup_sample_owner` 返回 `SampleOwner`、新 s2_cs3 用例）。`FlowBackendCounters` 未动。
+
+### 对照上游语义（sing-box 8fcc403 protocol/ebpf/diagnostics_snapshot.go，确认打开）
+- :486-489 `counterSourceIdentity{owner any; instanceID}`，注释「Comparable runtime-owner pointers, or a tuple of those pointers」；:491-507 `recordCounterSample`：`identity.owner != owner` 则 `rand.Text()` 重抽并写回 map，否则沿用；样本 `Available: err == nil`。
+- Rust `record`：条目不存在时以 (owner.clone(), "") 插入，`entry.0 != *owner || entry.1.is_empty()` 则替换为 (owner.clone(), new_instance_id())——与 Go 零值 identity（owner=nil）首次必不等而重抽同义（确认）。
+- 指针比较：Go `any` 里存的是后端指针，相等即同一对象；Go map 持有该指针，GC 不回收，故记录期间该地址不可能被另一后端占用。Rust `SampleOwner::of(&Arc<T>)` 的键是 `Weak::as_ptr` 转瘦指针的地址（与 `Arc::as_ptr` 同址），并把 `Weak<T>` 装进 `Arc<dyn Any+Send+Sync>` 随键保存（确认）。
+- fakeip_icmp（:408-418）：Go owners 是 `struct{tc *TCBackend; shared *SharedPacketRewriteBackend}` 按值比较，逐字段指针相等，nil 为独立值；两槽都放入，**不论**该后端 ICMP 是否启用。Rust `SampleOwner::pair(Some/None, Some/None)`：keys 依次拼接，None 为 `OwnerKey::Absent`；`read_fakeip_icmp` 取 `tc.as_ref().map(|(o,_)| o)`，`read_counters` 对在场后端恒给 `icmp_source`，故槽位与 Go 一致（确认）。替换原 DefaultHasher 混合（原方案有理论哈希碰撞，现为精确比较，属改进）。
+- cgroup（:375 owner=`backend`）：仍以发布的 `UdpStatReader` 闭包 Arc 分配作身份（CS3 既定决定，每发布一个后端一个分配，cgroup_udp.rs:73），改走同一 `SampleOwner::of`（确认）。
+
+### Weak 保证地址不复用的论证（确认，std 语义）
+- `Arc` 的分配（ArcInner：strong、weak 计数 + 值）在 strong 归零时只 drop 值；**只有 weak 计数也归零才释放内存**（std `Arc::drop` → `drop_slow` 中 `drop(Weak{..})`，隐式 weak 引用）。持有任意 `Weak` 即保住 ArcInner 不归还分配器。
+- 一个仍被占用的分配区间不可能被另一次分配返回，故在 recorder 条目持有 owner 期间，任何新建后端的 `Arc`（含 `Arc<dyn …>`、ZST 亦有计数头，非零尺寸）的数据指针都不可能等于记录的地址 ⇒ 新后端必不等 ⇒ 重抽 instance id（S2a）。同一后端每次 `of` 得同一地址 ⇒ 相等 ⇒ 保持（S2b）。
+- `Weak` 不增加 strong，后端的 `Drop`（TcBackend 关 fd、ProcessTracker 清理、cgroup 闭包释放其捕获的 udp 后端）照常发生（S2c，config s2_sample_owner_does_not_keep_the_backend_alive 锁定）。
+- 条目换 owner 时旧 `SampleOwner` 被覆盖释放，旧分配随之归还；之后该旧地址可被复用，但只与**当前**记录值比较，当前记录值仍被持有——不变式「记录值的地址不被他人占用」始终成立（确认）。
+- 键种类：`Id(u64)`（替身/无分配源）与 `Allocation(usize)` 是不同枚举分支，不会互相碰撞；`pair` 的 keys 长度不同于单 owner，也不会误等（确认，s2_sample_owner_pair_compares_each_slot 覆盖）。
+- 代价：每个 source 至多滞留一块被替换后端的 ArcInner（值已 drop，仅内存），到下次换 owner 才释放；TcBackend/SharedFlowBackend 实现体量小、条目数固定（5 个 source），可接受（推断）。
+- 单测确定性：config s2_replaced… 与 ext s2_replaced_tc… / s2_cs3… 的「新分配地址 ≠ 旧地址」断言在 owner 被持有时是确定成立的（不依赖分配器行为，非偶然通过），且若未来有人去掉 `_keep`，这些断言会在常见分配器（同尺寸块 LIFO 复用）上变红——能起到回归作用（推断，取决于分配器）。
+
+### 公共 API 变化与调用方（确认 git grep 177017d+154b858 合并树）
+- `CounterSampleRecorder::record` 调用方：config 测试 7 处（均已改）；ext diagnostics_counters.rs `apply_counter_reads` 4 处（`&r.owner`）；ext diagnostics_snapshot.rs :442 cgroup 1 处（`&cgroup_sample_owner(read)`）。concordd、tc、udp-nat、selfbypass 等其他 crate 不引用 `CounterSampleRecorder`/`SampleOwner`（确认）。
+- `owner_of`/`read_*`/`icmp_source` 调用方：`read_counters`（diagnostics_snapshot.rs）传 `dc::owner_of(b)`（`Arc<TcBackend>`、`Arc<dyn SharedFlowBackend>`（trait 有 Send+Sync 超 trait）、`Arc<ProcessTracker>`），满足 `T: ?Sized+Send+Sync+'static`（CI 编译确认）。这些 Arc 取自监听器长期持有的后端（tc_backend.get()、shared plane 的 flow_backend、StartState.process_tracker），快照间不重新包裹，同一后端身份稳定（确认读 read_counters；来源持有关系 §198 已核）。
+- `CounterRead<T>` 仍 derive Default/Clone/PartialEq/Eq/Debug：`SampleOwner` 提供 Default、Clone、手写 PartialEq/Eq（只比 keys）、手写 Debug（确认）。
+- `From<u64>`：测试与替身用 `7u64` 等；裸整数字面量在 `impl Into<SampleOwner>` 处无法推断（会回落 i32 编译失败），故所有字面量须带 `u64` 后缀——这是与批 50 的语义冲突点（见下）。
+
+### 与 89d4a3c（已在 177017d）在 diagnostics_counters.rs 的冲突（确认，实合并）
+- 文本冲突 1 处：测试区——89d4a3c 把 `cr1_unexposed_shared_counters_read_as_failed`（`Tokens` 替身）改写为 `cr1_flow_backend_counters_read_the_shared_stats`（已登记 MIGRATION.md），154b858 在旧用例里把 `read_shared_rewrite(1, &Tokens)` 改成 `1u64`。解法：保留 89d4a3c 的新用例（旧用例已退役，无需复活），并把新用例中三处 `read_shared_rewrite(1, …)` 改为 `1u64`（采纳 154b858 的类型变更），两边意图都保留。
+- 自动合并：模块头两段各改各的 bullet（owner 段取 154b858、shared_rewrite 段取 89d4a3c）；import 两行各自保留（`SampleOwner` + `shared_flow_sweep::STAT_*`）；`SHARED_STAT_NOT_EXPOSED` 已随 89d4a3c 删除，154b858 不引用（git grep 仅 MIGRATION.md 历史说明，确认）。diagnostics_snapshot.rs 自动合并（89d4a3c 只改 cr6 测试的 Flows 替身与断言，不涉 owner）。
+- 合并树内已无裸整数 owner 字面量（git grep `read_shared_rewrite(`/`icmp_source(`/`read_tc(`/`read_process(` 确认）。
+
+### 结论
+- **批 51 审查：过**（确认逐段读 diff、对照上游 :408-418、:486-507）。SampleOwner 以 Weak 保分配的做法与 Go「map 持有 owner」同构，论证成立；API 变化调用方已全覆盖；fakeip_icmp 由哈希改为逐槽精确比较，更贴近上游。**§198 S2 在此关闭**（确认）。
+- 小建议（不须修）：`SampleOwner::of` 的 `_keep` 可直接存 `Weak<T>` 的类型擦除（现为多一层 `Arc` 包装），属微优化；`Debug` 打印地址仅用于诊断。
+- 合入：integrate/ebpf 177017d ← `merge --no-ff 154b858`，冲突按上文解，预跑 jobs=all 全绿后推。
