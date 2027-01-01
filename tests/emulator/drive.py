@@ -181,6 +181,98 @@ class Sub(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def takeover_diag(host, hip):
+    """takeover-diag.txt: why a request does or does not reach the core's eBPF listener"""
+    out = []
+
+    def sec(title, text):
+        out.append(f"== {title}\n{text}\n")
+
+    def tcstats(tag):
+        sec(f"tc -s egress/ingress wlan0 ({tag})", sh("tc -s filter show dev wlan0 egress; tc -s filter show dev wlan0 ingress")[1])
+        c, r = ctl("GET", "/ebpf")
+        sec(f"core GET /ebpf ({tag})", f"{c} " + (json.dumps(r, indent=1, ensure_ascii=False) if isinstance(r, (dict, list)) else str(r))[:20000])
+
+    pid = sh(f"cat {DIR}/run/concord.pid")[1].strip()
+    sec("ip rule", sh("ip rule; ip -6 rule")[1])
+    if hip:
+        for sel in ["uid 2000", "uid 0", "uid 10148", "mark 0x10064 uid 2000", "mark 0x2020000"]:
+            sec(f"ip route get {hip} {sel}", sh(f"ip route get {hip} {sel}")[1])
+    sec("core process (cgroup, SELinux, status)", sh(f"cat /proc/{pid}/cgroup; cat /proc/{pid}/attr/current; echo; grep -E 'Uid|Gid|Groups' /proc/{pid}/status")[1])
+    sec("adb shell / su 2000 context", sh("id; cat /proc/self/cgroup; cat /proc/self/attr/current; echo; su 2000 sh -c 'id; cat /proc/self/cgroup; cat /proc/self/attr/current'")[1])
+    sec("cgroup mounts", sh("grep cgroup /proc/mounts; ls /sys/fs/cgroup")[1])
+    kb = sh(f"cat {DIR}/run/providers/kite-bypass.txt")[1]
+    kc = sh(f"cat {DIR}/run/providers/kite-cn.txt")[1]
+    sec("run/providers/kite-bypass.txt", kb)
+    sec("kite-cn.txt", f"{len(kc.splitlines())} lines")
+    if hip:
+        import ipaddress
+
+        a = ipaddress.ip_address(hip)
+        for name, text in [("kite-bypass", kb), ("kite-cn", kc)]:
+            hits = []
+            for line in text.splitlines():
+                line = line.strip()
+                try:
+                    n = ipaddress.ip_network(line, strict=False)
+                except ValueError:
+                    continue
+                if n.version == a.version and a in n:
+                    hits.append(line)
+            sec(f"{hip} in {name}", hits or "no")
+    sec("core log: ebpf / listener lines", "\n".join(l for l in core_log().splitlines() if "ebpf" in l.lower() or "listener" in l.lower())[-6000:])
+
+    def probe(label, cmd, needles, secs=15):
+        tcstats(f"before {label}")
+        res = []
+        t = threading.Thread(target=lambda: res.append(sh(cmd, timeout=45)), daemon=True)
+        t.start()
+        time.sleep(3)
+        sec(f"ss during {label}", sh(f"ss -tnpie 2>&1 | grep -A1 -E '{hip or host}' ; ss -tn state established 2>&1 | head -40")[1])
+
+        def live():
+            c = ctl("GET", "/connections")[1]
+            hit = [x for x in (c or {}).get("connections") or [] if any(n and n in json.dumps(x) for n in needles)]
+            return hit or None
+
+        hit = wait(live, secs, 1)
+        sec(f"/connections hit for {label}", json.dumps(hit, indent=1, ensure_ascii=False) if hit else "none")
+        t.join(45)
+        sec(f"output of {label}", f"rc={res[0][0]} {res[0][1][-1500:]}" if res else "no result")
+        tcstats(f"after {label}")
+        log(f"DIAG {label}: seen={bool(hit)} inbound={(hit or [{}])[0].get('metadata', {}).get('inboundName')}")
+        return bool(hit)
+
+    seen = {}
+    if hip:
+        path = "/__down?bytes=20000000"
+        seen["static curl as uid 2000"] = probe(
+            "static curl as uid 2000",
+            "su 2000 sh -c 'id; cat /proc/self/cgroup; exec /data/local/tmp/ecurl -s -m 25 --limit-rate 100k"
+            f" --resolve {host}:80:{hip} -o /dev/null -w \"%{{http_code}}\" http://{host}{path}'",
+            [host, hip],
+        )
+        req = f"GET {path} HTTP/1.1\\r\\nHost: {host}\\r\\nConnection: close\\r\\n\\r\\n"
+        seen["toybox nc as uid 2000 (bionic, netd fwmark)"] = probe(
+            "toybox nc as uid 2000 (bionic, netd fwmark)",
+            f"su 2000 sh -c 'printf \"{req}\" | timeout 25 nc {hip} 80 | (sleep 20; head -c 120)'",
+            [host, hip],
+        )
+    # an app's own socket: Chrome with its first-run screens off (userdebug reads this file)
+    sh("echo 'chrome --disable-fre --no-default-browser-check --no-first-run' > /data/local/tmp/chrome-command-line; chmod 644 /data/local/tmp/chrome-command-line")
+    sh("am force-stop com.android.chrome")
+    seen["Chrome (app uid, VIEW intent)"] = probe(
+        "Chrome (app uid, VIEW intent)",
+        "am start -W -a android.intent.action.VIEW -d http://example.com/ com.android.chrome; sleep 12; dumpsys package com.android.chrome | grep -m1 userId",
+        ["example.com"],
+        secs=20,
+    )
+    sh("am force-stop com.android.chrome")
+    sec("summary", json.dumps(seen, indent=1, ensure_ascii=False))
+    save("takeover-diag.txt", "\n".join(out))
+    save("takeover-diag.json", json.dumps(seen, indent=1, ensure_ascii=False))
+
+
 def main():
     global TOKEN
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", SUB_PORT), Sub)
@@ -341,6 +433,15 @@ def main():
         "PASS" if ok else "FAIL",
         f"{host}={hip or '?'} seen={bool(conns)} inbound={meta.get('inboundName')} uid={meta.get('uid')} host={meta.get('host')} curl={o or '-'}",
     )
+
+    # ---------------------------------------------------------------- takeover diagnostics (r29)
+    # The uid 2000 check failed three runs in a row with the request itself succeeding (HTTP 200)
+    # while app traffic was taken over. Keep what decides it: the route the shell's socket gets, the
+    # process contexts (cgroup, SELinux, ids), the bypass sets the destination is checked against,
+    # the TC filter counters around each request, and the same request from three contexts: the
+    # static curl (no netd fwmark), toybox nc (bionic: netd marks the socket like an app's), and an
+    # app (Chrome, VIEW intent). Nothing here changes a result; it all goes to takeover-diag.txt.
+    takeover_diag(host, hip)
 
     # ---------------------------------------------------------------- S1-3 mode
     mres = []
