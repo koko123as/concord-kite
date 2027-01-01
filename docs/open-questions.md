@@ -98,6 +98,23 @@ sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sin
   2. 现在就恢复一个同意图用例（假核心模拟「PUT 200 但 listener 失败」），在 concordd 侧补检测。
 - 参考：0002 listener-factory 补丁（核心 listener 构建失败的传播，推断在 `concord-engine` 重载路径）；docs/device-check.md。
 - 建议：方案 1，并把验证项写进 docs/device-check.md 与 CI 特权作业清单；不自行补 concordd 侧检测（那是新行为）。
+- **更新（第二十九轮，c1d）— 决定：前提不成立，改按方案 2，concordd 在热重载后读核心日志判定 listener 故障。**
+  - 实测（确认）：`native/concordd/tests/core_listener.rs` 在打包核心（files/bin/concord，CI 设 `$CONCORDD` 时必跑）上对
+    一个端口被占的 listener 做 `PUT /configs`，核心回 **204**，故障只写日志（`[ERROR] Start … server error: …`；扩展 listener
+    如 kite-ebpf 为 `listener <name> is not started: …`，core-patches 0002 engine/ext.rs），引擎把它记在服务故障里
+    （engine/listeners.rs hand_over），standalone `concord run` 只在日志里显示。
+  - 决定：apply / rollback 在 `PUT /configs` 2xx 后读 run/concord.log 自重载前标记以来新增的故障行（service.rs
+    `listener_faults_since`，等 300 ms 兜异步打印）；有故障 → REJECTED（rc 2）、把运行中的 run/profile.gen.yaml 再 PUT 回去、
+    写 run/last_error、不重启核心；reload（同一份配置）有故障 → ERROR（rc 1）。
+  - 参考：NetProxy dfa0788 `internal/host/lifecycle.go:450-460`（reload 前 checkpointCoreLog，ready 失败时
+    `checkpoint.failure(coreLog, err)` 读日志取证据）、`lifecycle_diagnostics.go:105-165`（coreLogCheckpoint：size + 尾部
+    anchor，日志被截断/改写不读；`lifecycleEvidenceLimit = 16 << 10`，:19，本移植 FAULT_EVIDENCE 同值）、`config.go:325-326` →
+    `config_transaction.go:337` rollbackConfigApply（应用失败回滚到上一份配置）、`lifecycle.go` reloadTransaction（恢复同一快照）。
+  - 理由：sing-box 重载时 inbound 起不来会让服务 ready 失败，NetProxy 因此回滚并报错；concord 核心回 204 不报错，不读日志就会
+    把「配置已换、listener 没起」报成「已热重载」。读日志是核心不改时唯一能对齐 NetProxy 结果的办法。
+  - 测试：tests/service.rs 八个同意图用例（替身核心 204listen / 204ebpf / 204late）、service.rs 单测
+    `listener_faults_are_the_cores_service_faults`、`log_since_reads_what_came_after_the_mark`、tests/core_listener.rs。
+  - 未决：`service start` 时 listener 失败是否按 NetProxy 算启动失败——队列 ④。
 
 ## Q-D2（第四轮 d2fix）：默认接口查找里没法照搬 Go 的三处（只登记，不改行为）
 
@@ -261,7 +278,7 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - Q-B（核心 IPv6 推导）— 决定：保持现状。NetProxy 没有独立的「核心 IPv6」开关，eBPF 入站 `local.ipv6`/`shared.ipv6`
   默认开（diagnostic.go:54-59），核心 DNS/出站随配置（推断）；现状与之等价。不改代码。
 - Q-C（UDP NAT 独立 crate）、Q-D（核心单测放哪个 CI 作业）、Q-E（历史里的夹具路径）、Q-G（F1-1 用例删除依据）—
-  NetProxy 没有对应物（仓库/CI 组织问题，确认），按原建议：Q-C 方案 1、Q-D 方案 2、Q-E 方案 1+3、Q-G 方案 1。不改代码。
+  NetProxy 没有对应物（仓库/CI 组织问题，确认），按原建议：Q-C 方案 1、Q-D 方案 2、Q-E 方案 1+3、Q-G 方案 1（Q-G 已于第二十九轮改为方案 2，见 Q-G 节「更新」）。不改代码。
 - Q-F（预检文案）— 决定：逐字照搬 NetProxy：`Runtime feature probe: cilium/ebpf direct bpf(2) probes (no shell, bpftool,
   or tc dependency)`（CHIZI-0618/sing-ebpf @57b271b `internal/core/kernel_probe_render.go`:86）。理由：用户定案「行为必须一样」，
   文本报告与 NetProxy 逐字一致后差分测试无需登记例外。**已实现**：`config/src/kernel_probe.rs` `RUNTIME_FEATURE_PROBE_LINE`，
