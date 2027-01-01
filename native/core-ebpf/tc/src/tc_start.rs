@@ -287,9 +287,6 @@ impl<B> UnstartedTcRuntime<B> {
     pub fn new(backend: B) -> Self {
         Self { backend: Some(backend) }
     }
-    pub fn backend_ref(&self) -> Option<&B> {
-        self.backend.as_ref()
-    }
 }
 
 fn not_started() -> TcError {
