@@ -27,6 +27,13 @@ core-ebpf-runtime-core = { path = "../runtime-core" }
 core-ebpf-selfbypass = { path = "../selfbypass" }
 libc = "0.2"
 
+[features]
+# ProdListener::udp_from_bound / UdpReceiver::batch_slot (a listener over a bound socket without the
+# L7 options, and its batch slot) for ext's unprivileged tests only (M-204-1); never enabled by a
+# product build (ext depends on this crate without it, and turns it on as a dev-dependency only;
+# dev-dependency features stay out of normal builds under resolver 2 and 3).
+test-listener = []
+
 [dev-dependencies]
 # cgroup_udp_e2e_tests: the cgroup UDP session rules (newCgroupPacket, cgroupPacketWriter) run on
 # the production backend in the privileged end-to-end test; udp-nat depends only on config
