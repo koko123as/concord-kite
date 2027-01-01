@@ -1226,8 +1226,31 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
     Ok(Value::Obj(l))
 }
 
-/// `rule-providers` kite-bypass (DNS_UPSTREAMS + settings.def RESERVED4 / RESERVED6) and kite-cn, as
-/// ipcidr text files
+/// A RESERVED4 / RESERVED6 entry that lies inside one of sing-box's private destination prefixes
+/// (core-ebpf config `EBPF_PRIVATE_DESTINATION_PREFIXES`, e04d310 action_policy.go:102-116): the
+/// path's `bypass-private-address` decides it, so it stays out of kite-bypass.
+fn in_private_destinations(entry: &str) -> bool {
+    let Ok(e) = core_ebpf_config::Prefix::parse(entry) else { return false };
+    core_ebpf_config::action_policy::EBPF_PRIVATE_DESTINATION_PREFIXES.iter().any(|p| {
+        let p = core_ebpf_config::Prefix::must(p);
+        p.bits() <= e.bits() && p.contains(&e.addr())
+    })
+}
+
+/// `rule-providers` kite-bypass (DNS_UPSTREAMS + settings.def RESERVED4 / RESERVED6 outside the
+/// private destinations) and kite-cn, as ipcidr text files.
+///
+/// Decision (fix/audit-config-bypass-private): the RESERVED4 / RESERVED6 entries inside sing-box's
+/// private destination list (all 13 of it: 0/8 10/8 100.64/10 127/8 169.254/16 172.16/12 192.168/16
+/// 224/4 ::/128 ::1/128 fc00::/7 fe80::/10 ff00::/8) are left out of kite-bypass; the rest
+/// (192.0.0.0/24, 240.0.0.0/4, 100::/64, 2001:db8::/32) and DNS_UPSTREAMS stay. Reference: NetProxy
+/// dfa0788 src/defaults/inbound/android.json (bypass_private_address per path, bypass_rule_set only
+/// geoip/cn), sing-box e04d310 protocol/ebpf/action_policy.go:102-116, :141-142, :166-167 (the private
+/// prefixes are pass decisions only when that path's bypass_private_address is on). Reason:
+/// kite-bypass is named by both paths whatever their switch, and RESERVED4 / RESERVED6 held every
+/// private prefix, so EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS=0 / EBPF_SHARED_BYPASS_PRIVATE_ADDRESS=0 did
+/// nothing: LAN and other private destinations still went direct. The mandatory safety bypass
+/// (0/8, 127/8, 224/4, ::, ::1, ::ffff:0:0/104, ff00::/8) is in the data plane itself.
 pub fn kite_providers(dns_upstreams: &[String]) -> (Value, String) {
     let mut rp = Map::new();
     for n in ["kite-bypass", "kite-cn"] {
@@ -1249,7 +1272,7 @@ pub fn kite_providers(dns_upstreams: &[String]) -> (Value, String) {
     // settings.def @list RESERVED4 / RESERVED6 (docs/settings-schema-6.md §2.2)
     for l in ["RESERVED4", "RESERVED6"] {
         let v = crate::settings::def_list(crate::settings::DEF, l).unwrap_or_default();
-        body.extend(v.split_whitespace().map(str::to_string));
+        body.extend(v.split_whitespace().filter(|e| !in_private_destinations(e)).map(str::to_string));
     }
     (Value::Obj(rp), body.join("\n") + "\n")
 }
@@ -1625,12 +1648,49 @@ mod tests {
         assert!(ebpf_listener(&s).unwrap_err().contains("EBPF_LOCAL_IPV6=1"));
     }
 
+    /// Every reserved range outside sing-box's private destination list is in kite-bypass; the
+    /// private ones are left to the path's bypass-private-address (fix/audit-config-bypass-private,
+    /// MIGRATION.md).
     #[test]
     fn gen_kite_bypass_has_every_reserved_range() {
         let (_, body) = kite_providers(&[]);
-        for r in ["192.0.0.0/24", "10.0.0.0/8", "::/128", "2001:db8::/32", "fc00::/7"] {
+        for r in ["192.0.0.0/24", "240.0.0.0/4", "100::/64", "2001:db8::/32"] {
             assert!(body.lines().any(|l| l == r), "{r} missing: {body}");
         }
+        for r in ["10.0.0.0/8", "::/128", "fc00::/7"] {
+            assert!(!body.lines().any(|l| l == r), "{r} is private: {body}");
+        }
+    }
+
+    /// fix/audit-config-bypass-private. Decision: kite-bypass holds none of sing-box's 13 private
+    /// destination prefixes, so `*_BYPASS_PRIVATE_ADDRESS=0` is the only thing deciding them and
+    /// private destinations go through the core, as in NetProxy. Reference: NetProxy dfa0788
+    /// src/defaults/inbound/android.json (bypass_private_address per path, bypass_rule_set geoip/cn
+    /// only); sing-box e04d310 protocol/ebpf/action_policy.go:102-116 (the list), :141-142 and
+    /// :166-167 (pass decisions only with that path's bypass_private_address). Reason: both paths
+    /// always name kite-bypass, and RESERVED4 / RESERVED6 held every private prefix, so switching
+    /// the setting off changed nothing.
+    #[test]
+    fn gen_bypass_private_off_is_not_undone_by_kite_bypass() {
+        let (_, body) = kite_providers(&["223.5.5.5".into()]);
+        for p in core_ebpf_config::action_policy::EBPF_PRIVATE_DESTINATION_PREFIXES {
+            let p = core_ebpf_config::Prefix::must(p);
+            for line in body.lines() {
+                let l = core_ebpf_config::Prefix::parse(line).expect(line);
+                assert!(!(p.bits() <= l.bits() && p.contains(&l.addr())), "{line} is inside private {p:?}: {body}");
+            }
+        }
+        // the DNS upstreams stay whatever their address
+        assert!(kite_providers(&["10.0.0.53".into()]).1.starts_with("10.0.0.53/32\n"));
+        // the listener writes the switch as set and still names kite-bypass
+        let mut s = spec();
+        s.local.bypass_private = false;
+        s.shared.enabled = true;
+        s.shared.interface = vec!["wlan2".into()];
+        s.shared.bypass_private = false;
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert_eq!(v.matches(r#""bypass-private-address":false"#).count(), 2, "{v}");
+        assert_eq!(v.matches(r#""bypass-rule-set":["kite-bypass""#).count(), 2, "{v}");
     }
 
     /// R6 (r29, emulator run 53156709587: no IPv4 request reached the core while IPv6 did).
@@ -1673,7 +1733,9 @@ mod tests {
         let (rp, body) = kite_providers(&["223.5.5.5".into(), "udp://1.1.1.1:53".into(), "dns.google".into()]);
         let v = json::compact(&rp);
         assert!(v.contains("kite-bypass") && v.contains("kite-cn"), "{v}");
-        assert!(body.starts_with("223.5.5.5/32\n1.1.1.1/32\n") && body.contains("10.0.0.0/8"), "{body}");
+        // private reserved ranges are left to bypass-private-address (fix/audit-config-bypass-private)
+        assert!(body.starts_with("223.5.5.5/32\n1.1.1.1/32\n") && body.contains("192.0.0.0/24"), "{body}");
+        assert!(!body.contains("10.0.0.0/8"), "{body}");
     }
 
     /// P1 (user decision 2027-01-01): DNS_UPSTREAMS may be empty. NetProxy has no such list: its
@@ -1681,7 +1743,8 @@ mod tests {
     /// and the core's own queries are exempt by self-bypass, not by address; sing-box e04d310
     /// box.go:559-566 / dns/transport_manager.go:45-53 fall back to the local server with none.
     /// Empty here: kite-bypass is still written and named (the listener's bypass-rule-set keeps
-    /// its first entry), holding RESERVED4 + RESERVED6 only; the profile's own dns block is untouched.
+    /// its first entry), holding the RESERVED4 + RESERVED6 entries outside the private destinations
+    /// only (fix/audit-config-bypass-private); the profile's own dns block is untouched.
     #[test]
     fn gen_kite_providers_empty_upstreams() {
         let (rp, body) = kite_providers(&[]);
@@ -1690,9 +1753,9 @@ mod tests {
         let mut want: Vec<String> = Vec::new();
         for l in ["RESERVED4", "RESERVED6"] {
             let x = crate::settings::def_list(crate::settings::DEF, l).unwrap();
-            want.extend(x.split_whitespace().map(str::to_string));
+            want.extend(x.split_whitespace().filter(|e| !in_private_destinations(e)).map(str::to_string));
         }
-        assert!(!want.is_empty());
+        assert_eq!(want, ["192.0.0.0/24", "240.0.0.0/4", "100::/64", "2001:db8::/32"]);
         assert_eq!(body, want.join("\n") + "\n");
         // the whitespace-only value concordd reads back from settings.ini
         let ups: Vec<String> = "  ".split([' ', ',']).filter(|s| !s.is_empty()).map(str::to_string).collect();

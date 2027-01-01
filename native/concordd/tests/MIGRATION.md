@@ -783,3 +783,19 @@ CI：release.yml core 作业删「eBPF object (aarch64)」「Inspect the eBPF ob
 | `fake6::tests::status_from_files` | 从 state.json / ebpf.features / ebpf.probe.json 组出状态 | 改为 `fake6::tests::status_from_settings`（三个设置键）+ 反向 `no_kited_era_keys`、`reads_no_retired_files` |
 | `tests/panel/e2e.py` "fake6: current fake address shown"、"networks with the fake default route shown"、"dummy link support shown"、"feature state shown"、"pending address change shown" | 面板显示 kited 应用结果 | 改为 "fake6: configured fake address shown"、反向 "fake6: no kited-era rows"、"the address follows 优先 IPv6" |
 | `tests/api/golden/{status,status-running,status-wifi-hidden,status-wifi-policy,auth-localhost,auth-origin-ok}.body` 的 `fake6` 对象 | 十个键 | 三个键（只删键，不改其余） |
+
+## kite-bypass 不含私有目的网段（fix/audit-config-bypass-private）
+
+决定：`kite_providers` 写 kite-bypass 时去掉 RESERVED4 / RESERVED6 中落在 sing-box 私有目的前缀表（core-ebpf config
+`EBPF_PRIVATE_DESTINATION_PREFIXES`，13 个）里的项，只留 `192.0.0.0/24`、`240.0.0.0/4`、`100::/64`、`2001:db8::/32` 与 DNS_UPSTREAMS；
+settings.def 的两张表不改。参考：NetProxy dfa0788 `src/defaults/inbound/android.json`（两路各自的 `bypass_private_address`，
+`bypass_rule_set` 只有 `geoip/cn`）；sing-box e04d310 `protocol/ebpf/action_policy.go:102-116`、`:141-142`、`:166-167`（私有前缀只在该路
+`bypass_private_address` 为真时作为放行决策）。理由：两路的 bypass-rule-set 总含 kite-bypass，而 RESERVED4 / RESERVED6 含全部私有前缀，
+`EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS=0` / `EBPF_SHARED_BYPASS_PRIVATE_ADDRESS=0` 因此完全不起作用（局域网等私有目的地址仍直连）。
+
+| 用例 | 原期望 | 新期望 |
+|---|---|---|
+| `gen.rs::gen_kite_bypass_has_every_reserved_range` | 含 `10.0.0.0/8`、`::/128`、`fc00::/7` 等全部保留段 | 含四个非私有保留段，且不含 `10.0.0.0/8`、`::/128`、`fc00::/7` |
+| `gen.rs::gen_kite_providers` | body 含 `10.0.0.0/8` | body 含 `192.0.0.0/24`、不含 `10.0.0.0/8` |
+| `gen.rs::gen_kite_providers_empty_upstreams` | 上游为空时 body = RESERVED4 + RESERVED6 全部 | body = 两表中非私有的四项（逐项断言） |
+| 新增 `gen.rs::gen_bypass_private_off_is_not_undone_by_kite_bypass` | — | kite-bypass 没有任何一行落在 13 个私有前缀内；DNS_UPSTREAMS 照写；开关为 0 时 listener 仍写 `bypass-private-address: false` 并引用 kite-bypass |

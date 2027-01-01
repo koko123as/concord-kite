@@ -44,6 +44,8 @@
 #! reserved destinations never sent to the core (eBPF helper rules, the ebpf: section's bypass-cidr);
 #! from schema 6 they and DNS_UPSTREAMS are the kite-bypass rule set the eBPF inbound's
 #! bypass_rule_set always names (concordd writes it as a concord rule-provider)
+#! fix/audit-config-bypass-private: gen leaves out every entry inside sing-box's private destination
+#! list (action_policy.go:102-116); those follow EBPF_*_BYPASS_PRIVATE_ADDRESS only, as in NetProxy
 @list RESERVED4 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4
 #! r29: no ::ffff:0:0/96 and no 64:ff9b::/96. The eBPF inbound unmaps an IPv4-mapped prefix of
 #! /96 or longer to IPv4 (sing-ebpf 57b271b internal/core/policy.go:169-171, compileCIDRPrefixes),
