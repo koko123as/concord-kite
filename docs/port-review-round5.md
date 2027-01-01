@@ -4278,3 +4278,32 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 预跑 wip/ci/m-r27-2 @f56d6b7，jobs=all，run 53116101805：七作业全 success，VERDICT: GREEN（第 1 轮）。
 - 推送：integrate/ebpf 5f8cfb2 → f56d6b7（只推一次）。
 - 未合：c3 7c4369f 之后的 GSO 写入器接入回写（分支头 9b24c4c），待 c3.md 标 CI 全绿后另审。下一节 §209、批 58。
+
+## §209 批 58 审查：c3 GSO 写入器接入 TC / shared / cgroup 回写（7c4369f / 9b24c4c）（第二十八轮机动线，非作者审）
+范围：origin/wip/feat/r26-c3 @9b24c4c，相对 e061e81（已在 integrate/ebpf f56d6b7 内）两个提交；15 文件 +829/−88，全在 native/core-ebpf/{tc,udp-nat,ext}。上游（确认打开）：e04d310 protocol/ebpf/listener.go:161-169、:353-410，tc_connection.go:244-248、:282-316，udp_reply_socket_pool.go:28-32、:74-87、:108-116，udp_reply_socket_pool_test.go:82-121、:123-159；common/udpio/oob_batch_linux.go:426-436、:474-483、:526-529，common/udpgso/gso.go:9-13；sing 12cf03d common/network/gso.go:15-23（`IsGSODisabled`）。
+作者快通道（ck-cgi14 复查，确认）：7c4369f run 53115897749（wip/ci/c3-r27-4：core-ebpf、core-ebpf-ext、core-ebpf-privileged-tc success）GREEN；9b24c4c run 53116307437（wip/ci/c3-r27-5，同三作业）GREEN。
+
+### 1. TC 回写（7c4369f）
+- P1：`UdpReplyBatchSocket::for_source` = udp_reply_socket_pool.go:81 `newUDPReplyBatchWriter(socket, source.Addr().Is6(), udpgso.Disabled(nil))`；`gso_disabled(None)` = gso.go:9-13（进程级 `SING_BOX_DISABLE_GSO`）（确认）。:111-115 回落 sing bufio 只在拿不到原始描述符时走，Rust 恒有 fd，决定已写入模块头（确认，合理）。
+- P3 单发 = tc_connection.go:246 `entry.conn.WriteToUDPAddrPort`，同一描述符（ManuallyDrop 借用，p3 用例证明不关 fd）（确认）。P4 批量 = :310 `entry.writer.WritePacketBatch` → oob_batch_linux.go:526-529 `WriteOOBPacketBatch(buffers, nil, destinations)`（确认）。
+- `TcPacketWriter::write_batch` 每个目的地组一次 `ReplySend::send_batch`（:287-312）；组序、绑定失败/池满拒收、其它池错误加入结果均未改（确认读 diff）。`reply_batch_error` = oob_batch_linux.go:430-436（`os.ErrInvalid`）、:477-483（`errors.Join(&DatagramWriteDrops{..}, sendmmsg err)`，drops 在前）（确认）。
+- 差异（可接受，沿用 W7 既有约定，§158）：上游把 writer 的 drops 以 `errors.Join(batchErr, rejected.err())` 分开挂，Rust 把 busy/too_large/rejected 合成一个计数、fatal 在前；经 `collectUDPWriteDrops`（udp_nat.go:715-731）消费后计数与致命错误集合等价（推断）。
+- 默认 `ReplySend::send_batch`（非 ext 的 std 套接字）逐包、drops 跳过本包、fatal 截断并排在 drops 后，等价 sendmmsg writer 的结果（w7_send_batch_default_drops_then_fatal）（确认）。
+
+### 2. shared / cgroup 回写（9b24c4c）
+- LW1：`ProdListener` 启动 UDP 监听器时建 `udp_batch_writer`（= listener.go:161-169 `udp4Batch`/`udp6Batch`，`udpgso.Disabled(nil)`），TCP 为 None，close 时丢弃（确认）。两个监听器集类型均为 `InternalListenerSet<ProdListener>`（shared_rewrite_prod.rs:223、cgroup_dataplane.rs:55），故生产路径确已接上（确认 `git grep`）。
+- SU-E9 `listener_set_send_batch` = `writeGroup`（:372-397）：无该族监听器/已关 → :382-384 文案 `eBPF UDP redirect listener is unavailable for batch address family`；有 writer → :386-388 `WriteOOBPacketBatch(buffers, packetInfos, destinations)`（每包自带 packet info，目的地全为 client）；无 writer → :389-396 逐包 `WriteMsgUDPAddrPort`（drops 跳过，fatal 截断）（确认逐行）。
+- `SharedPacketWriter::write_batch` / `CgroupPacketWriter::write_batch`：按族分组、IPv4 先（:368-374、:398-401），空组跳过（:379-381），每组一次 `send_batch`（确认）。
+- 差异（可接受，推断无可观察影响）：上游 `writeUDPBatch` 整批持一次 `s.access.RLock()`（:364-365），Rust 每族组各取一次集合 Mutex；只在 v4 组与 v6 组之间恰逢监听器替换时表现不同，且旧实现是逐包取锁，本改动更接近上游。
+
+### 3. 规则核对
+- 单测均注上游 文件:行号：test_udp_reply_batch_writer_respects_gso_policy（:82-121）、test_udp_reply_socket_pool_respects_global_gso_disable（:123-159，子进程按值设 `SING_BOX_DISABLE_GSO`，断言子测确实跑了「1 passed」）、p1/p3/p4、lw1×2、sh9×2、cu9、w7×2、su_e9×2、reply_batch_error、tc_reply_socket_sends_single_and_batch（确认）。
+- 新 pub 项生产调用者（`git grep`，确认）：udp_batch_writer_for（tc_listeners.rs:457/:484）、listener_set_send_batch（shared_udp.rs:138、cgroup_udp_packet.rs:136）、reply_batch_error（tc_udp.rs:214、shared_udp.rs:180）、write_group_per_packet（shared_packet.rs:109、cgroup_packet.rs:200、shared_udp.rs:184）、UdpReplyBatchSocket::for_source/new（tc_udp.rs:243）。`UdpReplyBatchSocket::disable_gso` 只有测试调用，但有上游对应（sing network/gso.go:17 `IsGSODisabled` → `DisableGSO`），与 §206 对 `OobPacketBatchWriter::disable_gso` 的处理一致，不按 M-206-1 规则判须修（确认）。
+- 无清单外改动：15 个文件全部属于提交说明列出的 TC/shared/cgroup 回写接线及其测试；reply_socket_pool.rs 只改模块头注释（确认）。零 Go（`git ls-tree -r 9b24c4c` 无 .go/go.mod/go.sum）、无本机路径、无删测试、无 Cargo 依赖变化（确认）。
+
+### 4. 销项（随批 58 落实）
+- review §193 第 7 条 / SH9「writeUDPBatch 无 WriteOOBPacketBatch（sendmmsg）分支、只有逐包回退」：已由 9b24c4c 解决（依据：SU-E9 `listener_set_send_batch` 走 listener 的 `OobPacketBatchWriter`，shared_packet.rs SH9 行已改；ext shared_udp.rs 模块头「replies go out one sendmsg per datagram」一条已删）（确认）。§193 差异 8「监听器 Mutex 串行」部分保留（见 2 小节差异），不属本项。
+- docs/port-baseline-diff.md B10「遗留：TC 回写逐包、shared 回写逐包未接批量 writer」：已由 7c4369f（TC：`TcReplySocket` → `UdpReplyBatchSocket::write_packet_batch`）与 9b24c4c（shared/cgroup：`listener_set_send_batch`）解决；B10 文档在批 58 合入提交后由机动线改为「已解决」。
+
+### 结论
+- **7c4369f、9b24c4c：过，无须修**（确认）→ 以分支头 9b24c4c 并入批 58（预跑 jobs=all）。
