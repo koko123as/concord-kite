@@ -794,4 +794,5 @@ CI：release.yml core 作业删「eBPF object (aarch64)」「Inspect the eBPF ob
 |---|---|---|
 | tests/gen/golden 下 28 份金样 | `"store-fake-ip": true` | `"store-fake-ip": false`（只改这一值） |
 | tests/entries/golden.txt 的 `./profile.yaml`、`./scripts/profile.default.yaml` 哈希（12 行） | `df98b2ce4f39`（模板 `store-fake-ip: true`） | `2cde0e05bda3`（模板 `store-fake-ip: false`，文件其余不变） |
+| tests/service/golden.txt `service revisions` 的 start 修订 `size` | 3279 | 3280（生成配置里 `true` → `false` 多 1 字节） |
 | 新增 `gen::tests::gen_profile_section_keeps_selected_not_fake_ip` | — | `{"store-selected":true,"store-fake-ip":false}` |
