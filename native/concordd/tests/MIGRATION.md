@@ -681,3 +681,24 @@ settings* 会多出失败），所以该步按设计只 grep `bench|passed`、�
 | 原位置 | 新位置 | 说明 |
 |---|---|---|
 | `tc` `shared_udp_netns_e2e_tests`（文件 `tc/src/shared_udp_netns_e2e_tests.rs`）下全部用例 | `tc` `shared_netns_e2e_tests`（文件 `tc/src/shared_netns_e2e_tests.rs`），用例函数名不变 | 纯改名（git mv）：该模块自 97a64c5 起同时含 UDP 与 TCP 端到端（`e2e_shared_udp_through_the_tc_rewrite_over_the_kernel`、`e2e_shared_tcp_through_the_tc_rewrite_over_the_kernel`），模块名去掉 `udp`；无用例删除或跳过，测试路径前缀由 `shared_udp_netns_e2e_tests::` 变为 `shared_netns_e2e_tests::`（CI 未按该前缀过滤） |
+
+## core-ebpf：PolicyUpdater 对齐 NetProxy——退役 8fcc403 `reconcilePolicyLocked` 残形（wip/feat/r26-c3，第二十七轮 c3）
+
+决定（用户 2027-01-01 定案「对齐」）：按 NetProxy 出货核心 reF1nd/sing-box e04d310 `protocol/ebpf/inbound_policy.go` 的按 scope
+刷新/重试（`refreshDirtyRuleSets` :147-161、`retryRuleSetLocked` :203-234、`refreshRuleSetsLocked` :242-266，即
+`config::bypass_rule_set::BypassRuleSetScopes`）。8fcc403 形态的两 scope 合并 reconcile
+（`config::ruleset_retry::{RuleSetRetryState, ReconcileStep, reconcile_policy}`、`tc::monitor::RuleSetRetry`，
+`run_tc_interface_monitor` 的 `rule_set` 参数）删除；生产路径 N1c 起已不用它们（ext 传 `None`），此处只迁移测试、不删减。
+告警文案按钉住版 `refresh <scope>: <err>`（:158）/ `retry <scope>: <err>`（:225）/ `<scope>: revert <backend>: <err>`（:316），
+scope 名按 N4 写 kebab-case（见上文 N4 节）。
+
+| 退役用例 | 去向 | 说明 |
+|---|---|---|
+| `config/src/ruleset_retry.rs` `test_bypass_rule_set_retry_count_only_counts_scheduler_retries` | `config/src/bypass_rule_set_tests.rs` `migrated_retry_count_counts_only_scheduler_retries_after_a_worker_refresh` | inbound_policy_test.go:295；worker 刷新不计 retry，按需重试计一次 |
+| `config/src/ruleset_retry.rs` `test_update_bypass_rule_set_wakes_the_scheduler_on_failure` | 同文件 `migrated_update_rule_set_wakes_and_a_failed_refresh_asks_for_a_retry` | inbound_policy_test.go:458；另断言 `refresh local.bypass-rule-set: <err>` 与 notify |
+| `config/src/ruleset_retry.rs` `every_recoverable_failure_is_retried_and_rebuild_is_unrecoverable` | 同文件 `migrated_every_failure_is_retried_and_only_rebuild_is_unrecoverable` | :155、:208-230；**行为差异（按钉住版）**：回滚失败（`left inconsistent on`）而无后端 RequiresRebuild 时为 Recoverable 并保留 needsRetry（旧用例断言 Unrecoverable，8fcc403 语义） |
+| `tc/src/monitor.rs` `failed_rule_set_is_retried_by_the_interface_round_and_arms_the_timer`（经 `RuleSetRetry` + `run_tc_interface_monitor(.., Some(..))`） | 同名用例改经 `BypassRuleSetScopes` + `run_tc_interface_monitor_with_updater` | 断言不减，另加两条告警文案与每轮 `bypass_rule_set` 分量 |
+| `tc/src/monitor.rs` `settled_refresh_does_not_notify_the_loop`（经 `RuleSetRetry`） | 同名用例改经 `BypassRuleSetScopes` | 同上 |
+| `tc/src/monitor.rs` `policy_warnings_share_one_ten_second_limiter`、`loop_policy_warnings_share_the_limiter_across_rounds` 中 8fcc403 文案（`compile eBPF dynamic policy:` / `update eBPF policy:` / `revert eBPF policy on TC:`） | 同名用例，只改文本为钉住版三种告警 | 限流逻辑未变 |
+| `tc/src/monitor.rs` `healthy_drift_tick_skips_the_update` 的 `run_tc_interface_monitor(.., None)` | 同名用例，去掉 `None` 参数 | 签名变化 |
+新增：`config/src/ruleset_retry.rs` `policy_error_displays_its_message_and_starts_recoverable`、`policy_outcomes_are_the_three_retry_results`。

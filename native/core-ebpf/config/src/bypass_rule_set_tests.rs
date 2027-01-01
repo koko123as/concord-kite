@@ -21,6 +21,9 @@ struct Be {
     rebuild_on_fail: bool,
     rebuild: bool,
     applied: Vec<Vec<CidrDecision>>,
+    /// apply calls so far, and the (0-based) calls that fail with "revert refused"
+    calls: usize,
+    fail_calls: Vec<usize>,
 }
 
 impl PolicyBackend for Be {
@@ -28,6 +31,11 @@ impl PolicyBackend for Be {
         self.name
     }
     fn apply(&mut self, policy: &[CidrDecision]) -> Result<(), String> {
+        let call = self.calls;
+        self.calls += 1;
+        if self.fail_calls.contains(&call) {
+            return Err("revert refused".into());
+        }
         if let Some(e) = &self.fail {
             if self.rebuild_on_fail {
                 self.rebuild = true;
@@ -448,4 +456,111 @@ fn reconcile_maps_worker_refresh_and_loop_retry() {
     assert_eq!((s.local.needs_retry, s.local.retry_count), (false, 2));
     // the loop's retry (:195-234) runs inside the round and never wakes the loop itself
     assert_eq!(h.notified, 1);
+}
+
+// Migrated from the retired `ruleset_retry.rs` (8fcc403 reconcilePolicyLocked shape, r27-c3;
+// native/concordd/tests/MIGRATION.md). Same scenarios, driven per scope through the pinned
+// e04d310 functions.
+
+// was ruleset_retry::test_bypass_rule_set_retry_count_only_counts_scheduler_retries.
+// inbound_policy_test.go:295 TestBypassRuleSetRetryCountOnlyCountsSchedulerRetries over
+// inbound_policy.go:147-161 (the worker's refresh is not a retry) and :220-223 (retryCount++ only
+// when needsRetry).
+#[test]
+fn migrated_retry_count_counts_only_scheduler_retries_after_a_worker_refresh() {
+    let mut h = Host::new();
+    let mut s = scopes(&["a"], &[]);
+    s.local.started = true;
+    assert!(s.update_rule_set(false));
+    assert!(!s.refresh_dirty(&mut h), "the worker refresh settles");
+    assert_eq!(s.local.retry_count, 0, "after an ordinary refresh that was not a retry");
+    assert_eq!(s.retry_if_needed(&mut h), PolicyOutcome::Settled);
+    assert_eq!(s.local.retry_count, 0, "nothing needed a retry");
+    s.local.needs_retry = true;
+    assert_eq!(s.retry_if_needed(&mut h), PolicyOutcome::Settled);
+    assert_eq!(s.local.retry_count, 1, "after exactly one scheduler-driven retry");
+    assert!(!s.local.needs_retry);
+    assert_eq!(h.tc.applied.len(), 2, "one refresh, one retry");
+}
+
+// was ruleset_retry::test_update_bypass_rule_set_wakes_the_scheduler_on_failure.
+// inbound_policy_test.go:458 TestUpdateBypassRuleSetWakesTheSchedulerOnFailure over
+// inbound_policy.go:179-193 (one dirty generation, wake) and :147-161 (a failed refresh sets
+// needsRetry, warns `refresh <scope>: <err>`, notifies the loop; :265 the generation is not
+// applied).
+#[test]
+fn migrated_update_rule_set_wakes_and_a_failed_refresh_asks_for_a_retry() {
+    let mut h = Host::new();
+    let mut s = scopes(&["a"], &[]);
+    s.local.started = true;
+    assert!(s.update_rule_set(false), "rule-set callback did not wake the policy worker");
+    assert!(s.local.dirty && s.local.generation == 1);
+    h.tc.fail = Some("backend never usable".into());
+    assert!(s.refresh_dirty(&mut h));
+    assert!(s.local.needs_retry && !s.local.dirty);
+    assert_ne!(s.local.generation, s.local.applied_generation, "the generation was not applied");
+    assert_eq!(h.policy_warns, ["refresh local.bypass-rule-set: backend never usable"]);
+    assert_eq!(h.notified, 1);
+    let mut stopped = scopes(&["a"], &[]);
+    assert!(!stopped.update_rule_set(false), "a stopped scope ignores callbacks");
+}
+
+// was ruleset_retry::every_recoverable_failure_is_retried_and_rebuild_is_unrecoverable.
+// inbound_policy.go:155 (any refresh error -> needsRetry), :208-219 (RequiresRebuild first ->
+// unrecoverable, no refresh), :225-230 (a failed retry is unrecoverable only when a backend now
+// requires a rebuild), :205-207 / :220-222 (not started or nothing pending: settled, no apply).
+// Pinned difference from the retired test: a failed revert (`left inconsistent on`) without
+// RequiresRebuild stays recoverable (:318-321 only marks the scope inconsistent).
+#[test]
+fn migrated_every_failure_is_retried_and_only_rebuild_is_unrecoverable() {
+    for msg in ["TC eBPF bypass CIDR policy exceeds map capacity", "unsupported eBPF policy", "immutable eBPF policy"] {
+        let mut h = Host::new();
+        let mut s = scopes(&["a"], &["b"]);
+        s.local.started = true;
+        s.shared.started = true;
+        s.update_rule_set(false);
+        s.update_rule_set(true);
+        h.tc.fail = Some(msg.into());
+        assert!(s.refresh_dirty(&mut h));
+        assert!(s.local.needs_retry && s.shared.needs_retry, "{msg}");
+        assert_eq!(s.retry_if_needed(&mut h), PolicyOutcome::Recoverable, "{msg}");
+        assert!(s.local.needs_retry && s.shared.needs_retry, "{msg}");
+    }
+
+    let mut h = Host::new();
+    let mut s = scopes(&[], &[]);
+    s.local.started = true;
+    s.local.needs_retry = true;
+    h.tc.rebuild = true;
+    assert_eq!(s.retry_if_needed(&mut h), PolicyOutcome::Unrecoverable);
+    assert!(!s.local.needs_retry && h.tc.applied.is_empty());
+
+    // TC applied, cgroup fails, TC's revert (its 2nd apply) fails too: :318-321 marks the scope
+    // inconsistent and returns `left inconsistent on: TC`; no backend requires a rebuild, so the
+    // retry stays recoverable and needsRetry is kept (:225-230)
+    let mut h = Host::new();
+    let mut s = scopes(&[], &[]);
+    s.local.started = true;
+    s.local.needs_retry = true;
+    h.cgroup.fail = Some("cgroup busy".into());
+    h.tc.fail_calls = vec![1];
+    assert_eq!(s.retry(false, &mut h), PolicyOutcome::Recoverable);
+    assert!(s.local.needs_retry && s.local.policy.inconsistent);
+    assert!(
+        h.policy_warns
+            .iter()
+            .any(|w| w.starts_with("retry local.bypass-rule-set: ") && w.contains("left inconsistent on: TC")),
+        "{:?}",
+        h.policy_warns
+    );
+
+    // nothing started, or nothing pending: settled without an apply
+    let mut h = Host::new();
+    let mut s = scopes(&[], &[]);
+    assert_eq!(s.retry_if_needed(&mut h), PolicyOutcome::Settled);
+    s.local.started = true;
+    s.shared.started = true;
+    assert_eq!(s.retry_if_needed(&mut h), PolicyOutcome::Settled);
+    assert!(!s.refresh_dirty(&mut h));
+    assert!(h.tc.applied.is_empty() && h.cgroup.applied.is_empty() && h.rewrite.applied.is_empty());
 }
