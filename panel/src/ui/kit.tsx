@@ -164,7 +164,7 @@ export function Chip(props: { children: ComponentChildren; tone?: 'plain' | 'suc
   return (
     <span class={cx('chip', `chip-${props.tone || 'plain'}`, props.class)}>
       {props.dot && <i class="chip-dot" />}
-      {props.children}
+      <span class="chip-text">{props.children}</span>
     </span>
   );
 }

@@ -818,3 +818,15 @@ settings.def 的两张表不改。参考：NetProxy dfa0788 `src/defaults/inboun
 | `gen::tests::gen_settings_to_listener_defaults` | 默认设置生成 `bypass-mark` = ROUTING_MARK | 不写 `bypass-mark` |
 | `tests/gen/golden/*.yaml`（28 个，均为 socket_assign） | `local` 段有 `bypass-mark: [ROUTING_MARK]` | 只删该键（其余不变） |
 | `tests/settings/*.out`（12 个）与 `files/scripts/settings.def`、`files/settings.ini` 的两行注释 | 「bypass_mark always includes it」「ROUTING_MARK is always one」 | 「does not add it to local.bypass_mark」「ROUTING_MARK is not added」（注释随定义文件生成） |
+
+## 面板：退役「cgroup 接管状态」读取者（fix/panel-overflow，A5）
+
+决定：删（不改接数据源），同 8b5d8e4（上一节 fake6）。`panel/src/pages/tools.tsx` 的 `localPlaneState` / `LocalPlaneState` 与
+`api.ts` `LocalPlaneStatus.state` 去掉；`a=status` 的 `localPlane` 仍只有 `setting`（b3 第 5 步起如此，api 金样不变）。
+参考：NetProxy 宿主 dfa07887 状态接口不读数据面状态，数据面事实来自核心预检（本仓 `a=ebpf_diag`）；钩子挂不上时核心
+监听器启动失败（`listener kite-ebpf is not started: …`），由状态卡与「上次错误」呈现。
+理由：读取者无写入者，该行恒隐藏。
+
+| 退役用例 / 期望 | 原锁定的行为 | 去向 |
+|---|---|---|
+| （无自动用例）`docs/device-check.md` S1-21「cgroup 生效时『已生效：本机流量由 cgroup 套接字钩子接管』，挂载失败时写原因」 | 面板显示 `localPlane.state` | S1-21 改为不检查该文字、确认无此行；`tests/panel/e2e.py` 新增反向 "local data plane: no cgroup hook state row" |
