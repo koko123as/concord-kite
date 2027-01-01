@@ -4720,3 +4720,10 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - integrate 3c4bf46（14f51db ⑤b a75106c、0d4485d ⑦ e6f6527、3c4bf46 ⑧ r10 fd5e208）run 53166902396 **GREEN**。
 - 用户 2027-01-02 00:21 CST 点头发 r10：main 合并 f8164b3（parents 49e4d9a 3c4bf46，树同 integrate，非 force；PR #36 显示 merged）；release.yml 不在 push main 触发，dispatch main jobs=all run 53169596167 **GREEN**；tag r10（annotated 3badf7b → f8164b3）已推，tag run 53172114303 跟进。
 - r10 已发布：tag run 53172114303 **GREEN**，https://github.com/koko123as/concord-kite/releases/tag/r10（资产 concord_tproxy-r10.zip + .sha256，说明为 CHANGELOG r10 段）（确认）。下一节 §245。
+
+## §245 审查：c2 fake6 状态清理（origin/wip/feat/r30-c2-fake6 @8b5d8e4，基于 3c4bf46，r10 之后）（非作者审）
+- 决定复核（确认）：status 的 fake6 只留 enabled / prefer / configured；去掉的 7 键读 run/kited/state.json、ebpf.features、ebpf.probe.json、KITED_STATS，r30 起无写入者（⑤b 已退役 kited 库），保留只会显示永远为空的状态。参考 NetProxy dfa07887 状态接口不读数据面、诊断走 a=ebpf_diag，与本仓 docs/ebpf-config.md §5 一致。
+- 消费方（确认）：panel api.ts / tools.tsx 同步（新说明指向「eBPF 诊断」）；webroot、tests、concordd 源码对 7 键零残留引用（除单测 `no_kited_era_keys` 的断言）；api golden 6 份、e2e.py 随改；api.rs 调用签名同步。fake6.rs 新单测 status_from_settings / no_kited_era_keys / reads_no_retired_files。预跑 run 53170911586（concordd,panel）GREEN（c2 报）。
+- CHANGELOG 新开「未发布（r10 之后）」节（确认），不影响 r10 说明抽段（release-notes.sh 只取 `## r10`）。
+### 结论
+- **8b5d8e4：过**（确认）→ 入批 75（r10 之后的第一批）。
