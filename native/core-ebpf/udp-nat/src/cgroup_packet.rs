@@ -186,6 +186,24 @@ pub trait CgroupListenerSend: Send + Sync {
         client: SocketAddr,
         source: IpAddr,
     ) -> Option<io::Result<()>>;
+
+    /// CU9: listener.go:372-397 `writeGroup` for one family's group: the listener's batch writer
+    /// (sendmmsg with the UDP_SEGMENT offload, listener.go:161-169, :386-388) where ext has one;
+    /// this default is the per-packet branch (:389-396).
+    fn send_batch(
+        &self,
+        payloads: &[&[u8]],
+        packet_infos: &[&[u8]],
+        client: SocketAddr,
+        sources: &[IpAddr],
+    ) -> (WriteDrops, Option<WriteError>) {
+        crate::shared_packet::write_group_per_packet(
+            &mut |p, i, s| self.send_msg(p, i, client, s),
+            payloads,
+            packet_infos,
+            sources,
+        )
+    }
 }
 
 /// CU7 error texts.
@@ -279,7 +297,7 @@ where
     }
 
     /// CU9: cgroup_packet_writer.go:60-91 `WritePacketBatch` over listener.go:353-410
-    /// `writeUDPBatch` (the per-packet fallback: the listener has no batch writer here).
+    /// `writeUDPBatch`: one [`CgroupListenerSend::send_batch`] per family (IPv4 first).
     pub fn write_batch(&self, packets: &[(&[u8], SocketAddr)]) -> Result<(), WriteError> {
         if packets.is_empty() {
             return Err(WriteError::Fatal(io::Error::from(io::ErrorKind::InvalidInput)));
@@ -307,27 +325,11 @@ where
             if group.is_empty() {
                 continue;
             }
-            let mut drops = WriteDrops::default();
-            let mut fatal = None;
-            for (data, info, source) in &group {
-                match self.send.send_msg(data, info, self.key.source, *source) {
-                    None => {
-                        fatal = Some(WriteError::Fatal(io::Error::other(ERR_BATCH_FAMILY_UNAVAILABLE)));
-                        break;
-                    }
-                    Some(r) => match datagram_write_result(r) {
-                        Ok(()) => {}
-                        Err(WriteError::Drops(d)) => {
-                            drops.busy += d.busy;
-                            drops.too_large += d.too_large;
-                        }
-                        Err(e) => {
-                            fatal = Some(e);
-                            break;
-                        }
-                    },
-                }
-            }
+            // listener.go:372-397 `writeGroup`: one batch write per family
+            let payloads: Vec<&[u8]> = group.iter().map(|g| g.0).collect();
+            let infos: Vec<&[u8]> = group.iter().map(|g| g.1.as_slice()).collect();
+            let sources: Vec<IpAddr> = group.iter().map(|g| g.2).collect();
+            let (drops, fatal) = self.send.send_batch(&payloads, &infos, self.key.source, &sources);
             if drops != WriteDrops::default() {
                 errs.push(WriteError::Drops(drops));
             }

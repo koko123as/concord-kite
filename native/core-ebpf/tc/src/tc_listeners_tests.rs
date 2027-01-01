@@ -731,3 +731,37 @@ fn lc7_prod_set_reports_only_published_batch_readers() {
     assert_eq!(got[0].read_batches, 0);
     set.udp4.as_mut().unwrap().close().unwrap();
 }
+
+/// LW1 — listener.go:161-169: a UDP listener gets a batch writer with the given GSO policy, a
+/// TCP one none.
+#[test]
+fn lw1_udp_batch_writer_for() {
+    let fd = Arc::new(OwnedFd::from(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()));
+    assert!(udp_batch_writer_for(ListenerNetwork::Tcp, false, &fd, false).is_none());
+    for disabled in [false, true] {
+        let w = udp_batch_writer_for(ListenerNetwork::Udp, false, &fd, disabled).unwrap();
+        assert_eq!(w.disable_gso(), disabled);
+    }
+}
+
+/// LW1 — listener.go:161-169, :386-388: the production UDP listener carries its batch writer
+/// (GSO per `udpgso.Disabled(nil)`), which sends from the listener's socket, and drops it on close.
+#[test]
+fn lw1_prod_listener_batch_writer_sends_and_closes() {
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let client = receiver.local_addr().unwrap();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = socket.local_addr().unwrap();
+    let mut l = ProdListener::udp_from_bound(socket).unwrap();
+    let w = l.udp_batch_writer().expect("UDP listener batch writer");
+    assert_eq!(w.disable_gso(), crate::udp_oob_batch::gso_disabled(None));
+    w.write_oob_packet_batch(&[b"l-a", b"l-b"], &[], &[client, client]).unwrap();
+    let mut buf = [0u8; 16];
+    for want in [&b"l-a"[..], b"l-b"] {
+        let (n, src) = receiver.recv_from(&mut buf).unwrap();
+        assert_eq!((&buf[..n], src), (want, from));
+    }
+    l.close().unwrap();
+    assert!(l.udp_batch_writer().is_none());
+}

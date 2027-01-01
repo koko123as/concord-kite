@@ -24,7 +24,7 @@
 //! | SH6 | a new session claims its own generation (`claimNATState`) and writes through the shared writer; its close deletes that generation and releases its flows | :139-151 |
 //! | SH7 | a reply whose binding cannot be made is a rejected drop, nothing sent | :178-187; udp_nat.go:687-707 |
 //! | SH8 | the reply goes to the session's client from the listener of the token's family with the token's packet info; no listener: `eBPF UDP redirect listener is unavailable for <token>` (fatal); the send's result: EMSGSIZE too large, ENOBUFS / ENOMEM busy, anything else fatal | :188; listener.go:339-351; common/udpio |
-//! | SH9 | an empty batch is `os.ErrInvalid`; each packet's binding is made, the failures rejected; nothing left is the rejections alone; the kept packets go out grouped by token family (IPv4 first), a family without a listener fails its group (`eBPF UDP redirect listener is unavailable for batch address family`), a fatal send stops its group, drops add up | :191-222; listener.go:353-410 |
+//! | SH9 | an empty batch is `os.ErrInvalid`; each packet's binding is made, the failures rejected; nothing left is the rejections alone; the kept packets go out grouped by token family (IPv4 first), a family without a listener fails its group (`eBPF UDP redirect listener is unavailable for batch address family`), each group is one `send_batch` (the listener's batch writer with GSO in ext, else per packet), a fatal send stops its group, drops add up | :191-222; listener.go:353-410 |
 //! | SH10 | ensureReplyBinding: an existing (or connected) binding is used, else reserveReplyBinding | :224-230 |
 //! | SH11 | reserveReplyBinding: a same-family template with a shared flow, else any same-family one; none: `shared-network UDP reply alias limit reached or base flow unavailable`; no backend: `shared-network eBPF backend is closed`; the backend reserves a reply flow from the template's flow, the destination and the session's source MAC (its error returned); the alias is installed into the session's generation (not installed: the new flow released) with the replaced bindings' flows released; read back, or `shared-network UDP session closed or reply alias was rejected` | :234-266 |
 //!
@@ -94,6 +94,46 @@ pub trait SharedListenerSend: Send + Sync {
         client: SocketAddr,
         source: IpAddr,
     ) -> Option<io::Result<()>>;
+
+    /// SH9: listener.go:372-397 `writeGroup` for one family's group (all `sources` of one
+    /// family): the listener's batch writer `WriteOOBPacketBatch` (sendmmsg with the UDP_SEGMENT
+    /// offload, listener.go:161-169, :386-388) where ext has one; this default is the per-packet
+    /// branch (:389-396, [`write_group_per_packet`]).
+    fn send_batch(
+        &self,
+        payloads: &[&[u8]],
+        packet_infos: &[&[u8]],
+        client: SocketAddr,
+        sources: &[IpAddr],
+    ) -> (WriteDrops, Option<WriteError>) {
+        write_group_per_packet(&mut |p, i, s| self.send_msg(p, i, client, s), payloads, packet_infos, sources)
+    }
+}
+
+/// listener.go:389-396 `writeGroup`'s per-packet branch: each datagram `WriteMsgUDPAddrPort`,
+/// drops (`drops.Add`) skip only their datagram, a fatal error stops the group; no listener for
+/// the family (`send` answers `None`) is :382-384's error. The group's drops and its fatal error.
+pub fn write_group_per_packet(
+    send: &mut dyn FnMut(&[u8], &[u8], IpAddr) -> Option<io::Result<()>>,
+    payloads: &[&[u8]],
+    packet_infos: &[&[u8]],
+    sources: &[IpAddr],
+) -> (WriteDrops, Option<WriteError>) {
+    let mut drops = WriteDrops::default();
+    for ((data, info), source) in payloads.iter().zip(packet_infos).zip(sources) {
+        match send(data, info, *source) {
+            None => return (drops, Some(WriteError::Fatal(io::Error::other(ERR_BATCH_FAMILY_UNAVAILABLE)))),
+            Some(r) => match datagram_write_result(r) {
+                Ok(()) => {}
+                Err(WriteError::Drops(d)) => {
+                    drops.busy += d.busy;
+                    drops.too_large += d.too_large;
+                }
+                Err(e) => return (drops, Some(e)),
+            },
+        }
+    }
+    (drops, None)
 }
 
 /// SH5: `releaseFlows` / `releaseFlow`.
@@ -248,8 +288,8 @@ impl<F: Clone + Send + Sync> SharedPacketWriter<F> {
         write_udp(&*self.send, data, &binding.packet_info, self.key.source, binding.address)
     }
 
-    /// SH9: :191-222 `WritePacketBatch` over listener.go:353-410 `writeUDPBatch` (the per-packet
-    /// fallback: the listener has no batch writer here).
+    /// SH9: :191-222 `WritePacketBatch` over listener.go:353-410 `writeUDPBatch`: one
+    /// [`SharedListenerSend::send_batch`] per family (IPv4 first).
     pub fn write_batch(&self, packets: &[(&[u8], SocketAddr)]) -> Result<(), WriteError> {
         if packets.is_empty() {
             return Err(WriteError::Fatal(io::Error::from(io::ErrorKind::InvalidInput)));
@@ -269,24 +309,18 @@ impl<F: Clone + Send + Sync> SharedPacketWriter<F> {
         }
         let mut fatal = Vec::new();
         for group in [v4, v6] {
-            for (data, info, source) in group {
-                match self.send.send_msg(data, &info, self.key.source, source) {
-                    None => {
-                        fatal.push(WriteError::Fatal(io::Error::other(ERR_BATCH_FAMILY_UNAVAILABLE)));
-                        break;
-                    }
-                    Some(r) => match datagram_write_result(r) {
-                        Ok(()) => {}
-                        Err(WriteError::Drops(d)) => {
-                            drops.busy += d.busy;
-                            drops.too_large += d.too_large;
-                        }
-                        Err(e) => {
-                            fatal.push(e);
-                            break;
-                        }
-                    },
-                }
+            if group.is_empty() {
+                continue;
+            }
+            // listener.go:372-397 `writeGroup`: one batch write per family
+            let payloads: Vec<&[u8]> = group.iter().map(|g| g.0).collect();
+            let infos: Vec<&[u8]> = group.iter().map(|g| g.1.as_slice()).collect();
+            let sources: Vec<IpAddr> = group.iter().map(|g| g.2).collect();
+            let (d, f) = self.send.send_batch(&payloads, &infos, self.key.source, &sources);
+            drops.busy += d.busy;
+            drops.too_large += d.too_large;
+            if let Some(f) = f {
+                fatal.push(f);
             }
         }
         if drops.busy + drops.too_large + drops.rejected > 0 {

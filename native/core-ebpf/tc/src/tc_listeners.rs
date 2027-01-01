@@ -377,6 +377,22 @@ pub struct ProdListener {
     listen: IpAddr,
     /// LB7: `Listener.udpBatchReader` (listener.go:52-53), set by the UDP read loop
     udp_batch: crate::tc_udp_loop::UdpBatchSlot,
+    /// LW1: `internalListenerSet.udp4Batch` / `udp6Batch` (listener.go:161-169): the UDP
+    /// listener's OOB batch writer, `NewOOBPacketBatchWriterWithOptions(conn, ipv6,
+    /// udpgso.Disabled(nil))`; dropped with the socket on close.
+    udp_batch_writer: Option<Arc<crate::udp_oob_batch::OobPacketBatchWriter>>,
+}
+
+/// LW1: listener.go:161-169 — a UDP listener's batch writer over its socket, GSO per
+/// `udpgso.Disabled(nil)`; none for TCP.
+pub fn udp_batch_writer_for(
+    network: ListenerNetwork,
+    ipv6: bool,
+    fd: &Arc<OwnedFd>,
+    disable_gso: bool,
+) -> Option<Arc<crate::udp_oob_batch::OobPacketBatchWriter>> {
+    (network == ListenerNetwork::Udp)
+        .then(|| Arc::new(crate::udp_oob_batch::OobPacketBatchWriter::new(fd.clone(), ipv6, disable_gso)))
 }
 
 /// A3 CL1: listener.go:41-50 without a namespace (the cgroup data plane's listeners in the host
@@ -437,13 +453,16 @@ impl ProdListener {
                 return Err(io_error(std::io::Error::last_os_error()));
             }
         }
+        let fd = Arc::new(fd);
+        let udp_batch_writer = udp_batch_writer_for(network, ipv6, &fd, crate::udp_oob_batch::gso_disabled(None));
         Ok(Self {
             network,
             ipv6,
-            fd: Some(Arc::new(fd)),
+            fd: Some(fd),
             shutdown: Arc::new(AtomicBool::new(false)),
             listen,
             udp_batch: Default::default(),
+            udp_batch_writer,
         })
     }
 
@@ -460,14 +479,24 @@ impl ProdListener {
     #[cfg(test)]
     pub fn udp_from_bound(socket: std::net::UdpSocket) -> std::io::Result<Self> {
         let local = socket.local_addr()?;
+        let fd = Arc::new(OwnedFd::from(socket));
+        let udp_batch_writer =
+            udp_batch_writer_for(ListenerNetwork::Udp, local.is_ipv6(), &fd, crate::udp_oob_batch::gso_disabled(None));
         Ok(Self {
             network: ListenerNetwork::Udp,
             ipv6: local.is_ipv6(),
-            fd: Some(Arc::new(OwnedFd::from(socket))),
+            fd: Some(fd),
             shutdown: Arc::new(AtomicBool::new(false)),
             listen: local.ip(),
             udp_batch: Default::default(),
+            udp_batch_writer,
         })
+    }
+
+    /// LW1: listener.go:386-388 — the batch writer `writeUDPBatch` uses (`None` for TCP or once
+    /// closed).
+    pub fn udp_batch_writer(&self) -> Option<&crate::udp_oob_batch::OobPacketBatchWriter> {
+        self.udp_batch_writer.as_deref()
     }
 
     /// The socket, for the accept / read loop (b.4).
@@ -556,6 +585,7 @@ impl InternalListener for ProdListener {
     fn close(&mut self) -> Result<(), TcError> {
         // L11j: listener.go:147 `l.shutdown.Store(true)` before the socket is closed
         self.shutdown.store(true, Ordering::SeqCst);
+        self.udp_batch_writer = None;
         if let Some(fd) = self.fd.take() {
             // L11j / L11u5: wakes the accept loop (EINVAL) or the UDP read loop (recvmsg returns)
             wake_accept(&fd);
