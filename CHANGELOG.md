@@ -13,6 +13,11 @@
 - `EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS=0` / `EBPF_SHARED_BYPASS_PRIVATE_ADDRESS=0` 现在生效：绕过网段 kite-bypass 不再含私有 / 局域网网段（10/8、192.168/16、fc00::/7 等 13 个，与 sing-box 私有目的前缀表相同），它们只由这两个开关决定，照 NetProxy；以前关掉开关后这些目的地址仍然直连。
 - eBPF 入站只在 DNS 真正运行假 IP（`enhanced-mode: fake-ip`，v6 段另需 IPv6 开启）时拿到 FakeIP 网段（照 sing-box `protocol/ebpf/inbound.go:369-375`）；以前 redir-host / normal 下也把默认的 198.18.0.1/16 当成 FakeIP 段，`EBPF_FAKEIP_ICMP=reply` 会替不存在的假 IP 回应 ping 而不是报错。
 
+### eBPF 入站
+- 本机数据平面为 cgroup 时，生成的 `local.bypass-mark` 不再自动加入 ROUTING_MARK（只写 `EBPF_LOCAL_BYPASS_MARK`），与 NetProxy 一致。此前 Android 15+ 上 cgroup 数据平面必然报「cgroup bypass mark requires bpf_getsockopt(SO_MARK) … attach cgroup SO_MARK probe: Operation not permitted」，监听器起不来。
+- socket_assign 数据平面同样不再自动把 ROUTING_MARK 写进 `local.bypass-mark`（两种数据平面都只写用户设置的 `EBPF_LOCAL_BYPASS_MARK`，为空不写该键），与 NetProxy 默认的 socket_assign 配置一致。核心自己的连接照旧不被接管：每个核心套接字按 cookie 登记进自旁路表，TC 本机出口程序先查它再放行（与 NetProxy / sing-box 相同）。
+- 假 IPv6（`local.fake6`）由核心真正建拆：cgroup 数据平面下创建 dummy 网卡 concord6、假地址与每个无真实 IPv6 的上行网络表里的默认路由，切网时重算，关闭时拆除。此前核心只校验该字段、从未创建 concord6，假 IPv6 一直不生效。socket_assign 下暂不应用（核心日志一条 warn）。
+
 ### 面板
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。
 

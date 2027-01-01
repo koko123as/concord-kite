@@ -279,8 +279,22 @@ impl Inner {
             runtime: owned.runtime,
         };
         // start_inbound closes `resources` itself when a stage fails.
-        let result = start_inbound(&cfg, &mut exec, &mut owned.resources);
+        let mut result = start_inbound(&cfg, &mut exec, &mut owned.resources);
         owned.runtime = exec.runtime;
+        // kite local.fake6 (docs/ebpf-config.md §5): once the inbound runs, as a hook resource
+        // (removed first on close); its failure fails the start like any capability (§5: no
+        // silent off)
+        if result.is_ok() {
+            use crate::fake6::{fake6_plan, socket_assign_warning, Fake6Plan, Fake6Resource};
+            match fake6_plan(self.spec.fake6, self.spec.data_planes.local) {
+                Fake6Plan::Off => {}
+                Fake6Plan::NotWithSocketAssign(addr) => tracing::warn!("{}", socket_assign_warning(addr)),
+                Fake6Plan::Apply(addr) => match Fake6Resource::start(addr, &self.deps) {
+                    Ok(resource) => owned.resources.hooks.push(Box::new(resource)),
+                    Err(e) => result = Err(e),
+                },
+            }
+        }
         match result {
             Ok(()) => Ok(()),
             Err(e) => Err(combine_start_error(e, self.close_resources(owned).err())),

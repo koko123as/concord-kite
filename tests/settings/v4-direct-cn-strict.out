@@ -187,7 +187,7 @@ EBPF_LOCAL_CGROUP_PATH=""
 # [local.netns_filter] 1 = only the core's own network namespace
 EBPF_LOCAL_NETNS_FILTER=0
 
-# [local.bypass_mark] more MARK/MASK pairs that go direct (ROUTING_MARK is always one)
+# [local.bypass_mark] MARK/MASK pairs that go direct (ROUTING_MARK is not added)
 EBPF_LOCAL_BYPASS_MARK=""
 
 # [local.ipv6] 1 = apps' IPv6 also goes through the core (was IPV6_TPROXY)

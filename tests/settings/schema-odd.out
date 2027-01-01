@@ -37,7 +37,7 @@ CONTROLLER_PORT=9090
 PROBE_PORT=7894
 
 # routing-mark in profile.yaml is 33685504 = 0x2020000 (0x20000 = Android 'protected from VPN');
-# the eBPF inbound's local.bypass_mark always includes it (EBPF_LOCAL_BYPASS_MARK adds more)
+# the eBPF inbound does not add it to local.bypass_mark (core sockets are exempt by registration)
 ROUTING_MARK=0x2000000
 
 CORE_GID=3005
@@ -143,7 +143,7 @@ EBPF_LOCAL_CGROUP_PATH=""
 # [local.netns_filter] 1 = only the core's own network namespace
 EBPF_LOCAL_NETNS_FILTER=0
 
-# [local.bypass_mark] more MARK/MASK pairs that go direct (ROUTING_MARK is always one)
+# [local.bypass_mark] MARK/MASK pairs that go direct (ROUTING_MARK is not added)
 EBPF_LOCAL_BYPASS_MARK=""
 
 # [local.ipv6] 1 = apps' IPv6 also goes through the core (was IPV6_TPROXY)

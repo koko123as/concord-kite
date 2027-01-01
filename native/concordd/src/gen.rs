@@ -1002,7 +1002,7 @@ pub struct EbPath {
     pub cgroup_path: String,
     /// local.netns-filter
     pub netns_filter: bool,
-    /// local.bypass-mark beyond ROUTING_MARK (EBPF_LOCAL_BYPASS_MARK)
+    /// local.bypass-mark (EBPF_LOCAL_BYPASS_MARK; ROUTING_MARK is not added)
     pub bypass_mark: Vec<(u32, u32)>,
     /// shared.allow-default-upstream-interface
     pub allow_default_upstream_interface: bool,
@@ -1022,7 +1022,7 @@ pub struct EbSpec {
     pub tc_priority: f64,
     /// EBPF_FAKEIP_ICMP: off (not written) / reply
     pub fakeip_icmp: String,
-    /// ROUTING_MARK as set (local.bypass-mark {mark, mask} = it)
+    /// ROUTING_MARK as set (the profile's routing-mark; not a bypass-mark)
     pub routing_mark: u32,
     pub local: EbPath,
     pub shared: EbPath,
@@ -1125,6 +1125,24 @@ fn mark_obj(mark: u32, mask: u32) -> Value {
     Value::Obj(bm)
 }
 
+/// `local.bypass-mark`: only the user's EBPF_LOCAL_BYPASS_MARK; `None` (no key) when empty.
+///
+/// Decision (fix/cgroup-mark-fallback, both data planes): ROUTING_MARK is never added. Reference:
+/// NetProxy dfa0788 never injects a bypass_mark (inbound/ebpf.go validateEBPF / normalizeEBPF,
+/// runtime.go BuildWithResolver; its defaults/inbound/android.json, data_plane socket_assign, has
+/// none). Reason: the core's own sockets are exempt through the self-bypass on either data plane:
+/// every core socket is registered by its cookie (core-patches 0003 → ext socket_hook), and that
+/// registry map is the TC backend's `tc_self_sockets` (tc prepare_prod.rs:132-149 =
+/// sing-ebpf 57b271b access.go:59-78 PrepareTCWithSelfBypass), which the local egress program
+/// checks right after the bypass marks (ebpf-progs tc.rs:1474-1481 = tc.bpf.c:960-963). On the
+/// cgroup plane a non-empty mark policy also needs the SO_MARK probe (cgroup_mark_probe.go:22-110,
+/// multi-program attach only), which Android 15+ netd refuses with EPERM (cgroup_netd.go:24-31),
+/// so the listener could never start.
+fn local_bypass_marks(s: &EbSpec) -> Option<Value> {
+    let marks: Vec<Value> = s.local.bypass_mark.iter().map(|(m, k)| mark_obj(*m, *k)).collect();
+    (!marks.is_empty()).then_some(Value::Arr(marks))
+}
+
 /// NetProxy validateRootUsers' text (dfa0788 src/netproxyd/internal/inbound/config.go:303,
 /// inbound.root_user_conflict); its `include_android_user` is EBPF_LOCAL_INCLUDE_ANDROID_USER here
 const ROOT_USER_CONFLICT: &str = "接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0";
@@ -1149,10 +1167,9 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
     let (mut local, ldns) = eb_path(&s.local, s.direct, true);
     let (shared, sdns) = eb_path(&s.shared, s.direct, false);
     if s.local.enabled {
-        // ROUTING_MARK first (the core's own sockets), then EBPF_LOCAL_BYPASS_MARK
-        let mut marks = vec![mark_obj(s.routing_mark, s.routing_mark)];
-        marks.extend(s.local.bypass_mark.iter().map(|(m, k)| mark_obj(*m, *k)));
-        local.insert("bypass-mark", Value::Arr(marks));
+        if let Some(marks) = local_bypass_marks(s) {
+            local.insert("bypass-mark", marks);
+        }
         // NetProxy validateSection (dfa0788 inbound/config.go:278-285): validateRootUsers (:301-305,
         // its text :303) before validateAppFilters (filters.go:12-17), so with both wrong the Root
         // one is reported
@@ -1317,6 +1334,37 @@ mod tests {
         assert!(v.contains(r#""dns-hijack":["any:53"]"#), "{v}");
     }
 
+    /// fix/cgroup-mark-fallback: the cgroup data plane gets no ROUTING_MARK (NetProxy writes no
+    /// bypass_mark, so the cgroup SO_MARK probe never runs); the user's marks are still written.
+    #[test]
+    fn gen_cgroup_plane_has_no_routing_mark() {
+        let mut s = spec();
+        s.local.data_plane = "cgroup".into();
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""data-plane":"cgroup""#), "{v}");
+        assert!(!v.contains("bypass-mark"), "{v}");
+        s.local.bypass_mark = vec![(0x100, 0x100)];
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""bypass-mark":[{"mark":256,"mask":256}]"#), "{v}");
+    }
+
+    /// fix/cgroup-mark-fallback: socket_assign gets no ROUTING_MARK either. NetProxy dfa0788
+    /// writes no bypass_mark on its default socket_assign plane (defaults/inbound/android.json:18,
+    /// inbound/ebpf.go and runtime.go never set one); the core's sockets are exempt through the
+    /// cookie self-bypass the TC local egress program checks (tc.bpf.c:960-963, access.go:59-78).
+    #[test]
+    fn gen_socket_assign_plane_has_no_routing_mark() {
+        let mut s = spec();
+        assert_eq!(s.local.data_plane, "socket_assign");
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""data-plane":"socket_assign""#), "{v}");
+        assert!(!v.contains("bypass-mark"), "{v}");
+        assert!(!v.contains("33554432"), "{v}");
+        s.local.bypass_mark = vec![(0x100, 0x100), (0x10, 0x30)];
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""bypass-mark":[{"mark":256,"mask":256},{"mark":16,"mask":48}]"#), "{v}");
+    }
+
     #[test]
     fn gen_settings_to_listener_defaults() {
         let d = std::env::temp_dir().join(format!("concordd-gen-eb-{}", std::process::id()));
@@ -1334,7 +1382,8 @@ mod tests {
         assert_eq!(s.root_policy, "include");
         assert_eq!(s.network, vec!["tcp".to_string(), "udp".to_string()]);
         assert_eq!((s.udp_timeout, s.tc_priority, s.routing_mark), (300.0, 1.0, 0x2000000));
-        assert!(v.contains(r#""bypass-mark":[{"mark":33554432,"mask":33554432}]"#), "{v}");
+        // fix/cgroup-mark-fallback: ROUTING_MARK is no bypass-mark (NetProxy writes none)
+        assert!(!v.contains("bypass-mark"), "{v}");
         assert!(s.fake6.is_none());
         let f = eb_spec(&lay, &Ini::parse("IPV6_FAKE=1\nFAKE6_PREFER=ipv6\n"));
         assert_eq!(f.fake6.as_deref(), Some("2001:db8:c0c0::1"));
@@ -1632,7 +1681,8 @@ mod tests {
             r#""bypass-exclude":["10.1.0.0/16"]"#,
             r#""bypass-port":[123]"#,
             r#""bypass-port-range":["1000:2000"]"#,
-            r#""bypass-mark":[{"mark":33554432,"mask":33554432},{"mark":256,"mask":256}]"#,
+            // cgroup: no ROUTING_MARK, only EBPF_LOCAL_BYPASS_MARK (fix/cgroup-mark-fallback)
+            r#""bypass-mark":[{"mark":256,"mask":256}]"#,
             r#""fake6":"fd00:c0c0::1""#,
             r#""shared":{"enabled":true,"data-plane":"socket_assign","dns-mode":"hijack","interface":["wlan2"],"allow-default-upstream-interface":true"#,
             r#""include-source-cidr":["192.168.43.0/24"]"#,

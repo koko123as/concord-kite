@@ -758,7 +758,7 @@ CI：release.yml core 作业删「eBPF object (aarch64)」「Inspect the eBPF ob
 | `stackcheck::tests::{written_then_read_is_clean, read_of_unwritten_bytes_is_reported, a_byte_written_on_one_path_only_is_unwritten, helpers_through_a_derived_stack_pointer, getsockopt_writes_its_optval, bpf_to_bpf_calls_and_unknown_sizes, spilled_stack_pointer_is_followed}` | 栈检查分析本身 | `xtask/src/stackcheck.rs` 已有同名同体用例（xtask 是同一分析的副本） |
 | `stackcheck::tests::{embedded_object_has_no_reads_of_unwritten_stack, embedded_cgroup_programs_have_no_reads_of_unwritten_stack}` | 根 crate 嵌入的旧单对象 `core-ebpf.bpf.o` 无读未写栈 | 无（对象随 `ebpf/` 退役）；现行对象（ebpf-progs 21 个 + loader fixtures）由 `tools/bpf-objects-check.sh` 的 `xtask stackcheck --functions` 检查 |
 | `fake6::tests::fake_address_rules` | fake6 地址规则（根 crate 只转调 `core_ebpf_config::inbound::fake6_addr_ok`） | 原样迁到 `config` `inbound::tests::fake6_address_rule_cases` |
-| `fake6::tests::{real_global_addresses, tables_of_networks_without_ipv6, plain_linux_main_table_and_down_links, cleanup_removes_exactly_what_was_added, ula_fake_address, permanent_errors}` | kited 的 dummy 网卡 / 每网络默认路由 | 无（kited 数据面退役；现行 fake6 路由由 runtime-core / tc 侧实现，不在本库） |
+| `fake6::tests::{real_global_addresses, tables_of_networks_without_ipv6, plain_linux_main_table_and_down_links, cleanup_removes_exactly_what_was_added, ula_fake_address, permanent_errors}` | kited 的 dummy 网卡 / 每网络默认路由 | kited 数据面退役时 runtime-core / tc 侧并无实现（fix/cgroup-mark-fallback 确认）；现由 tc `fake6_runtime` F1–F8 承接（`f1_real_global_addresses`、`f2_wanted_tables`、`f6_close_routes_then_link` 等，规划规则同 kited，上行改由路由推出） |
 | `config::tests::*`（10 个：`local_plane_in_the_section` … `a_bad_direct_file_leaves_both_lists_out`） | 顶层 `ebpf:` 段解析、reload 判定、direct-cn 文件 | 无（顶层 `ebpf:` 段已不存在，AGENTS.md；listener 配置由 `config` crate `options` / `inbound` / `factory` 用例覆盖） |
 | `lib.rs` tests（14 个：`cgroup_plane_options`、`cgroup_feature_line`、`defaults_match_concord_kite`、`flags`、`direct_tables_*`、`cn_exclude_file_from_the_section`、`direct_changes_are_compared_per_family`、`direct_cn_falls_back_to_the_bypass_list`、`a_missing_direct_file_never_fails_the_options`、`backoff_and_pace`、`repeated_log_lines_are_held_back`、`stale_exit_flag`、`bad_flags`） | kited 命令行 / 选项 / 日志限流 | 无（kited 进程与其参数退役） |
 | `steer::tests::*`（10 个）、`sys::tests::*`（10 个）、`netlink::tests::*`（6 个）、`cgroup::tests::*`（4 个）、`caps::tests::*`（5 个）、`cidr::tests::*`（6 个）、`cnx::tests::*`（3 个）、`probe::tests::probe_reports_the_capabilities`、`sink::tests::events_keep_kiteds_shape_and_the_last_32` | kited 的 tc filter / 网卡选择 / netlink / cgroup 挂载 / 能力探测 / CIDR / CN 表 / 事件 | 无（kited 数据面退役；现行对应实现各有用例：tc filter 与 slot → `tc`，cgroup 挂载 → `config::cgroup_mount`，能力探测 → `probe`，CIDR 前缀 → `config::prefix`——推断为同意图，未逐条比对） |
@@ -800,3 +800,21 @@ settings.def 的两张表不改。参考：NetProxy dfa0788 `src/defaults/inboun
 | `gen.rs::gen_kite_providers` | body 含 `10.0.0.0/8` | body 含 `192.0.0.0/24`、不含 `10.0.0.0/8` |
 | `gen.rs::gen_kite_providers_empty_upstreams` | 上游为空时 body = RESERVED4 + RESERVED6 全部 | body = 两表中非私有的四项（逐项断言） |
 | 新增 `gen.rs::gen_bypass_private_off_is_not_undone_by_kite_bypass` | — | kite-bypass 没有任何一行落在 13 个私有前缀内；DNS_UPSTREAMS 照写；开关为 0 时 listener 仍写 `bypass-private-address: false` 并引用 kite-bypass |
+## concordd：cgroup 数据平面不再自动写 ROUTING_MARK（fix/cgroup-mark-fallback）
+
+决定与依据见 docs/ebpf-config.md §12.1（NetProxy 不注入 bypass_mark；Android 15+ netd 使 SO_MARK 探测必然 EPERM）。只改期望，不删用例：
+
+| 用例 | 原期望 | 新期望 |
+|---|---|---|
+| `gen::tests::gen_listener_projects_every_field`（data-plane cgroup） | `bypass-mark` = ROUTING_MARK + EBPF_LOCAL_BYPASS_MARK | 只有 EBPF_LOCAL_BYPASS_MARK；新增 `gen_cgroup_plane_has_no_routing_mark`（cgroup 无用户标记时不写键；socket_assign 不变） |
+
+## concordd：socket_assign 也不再自动写 ROUTING_MARK（fix/cgroup-mark-fallback 第二步）
+
+决定与依据见 docs/ebpf-config.md §12.1（NetProxy 默认 socket_assign 不注入 bypass_mark；核心套接字由 cookie 自旁路放行，TC tc.bpf.c:960-963）。只改期望，不删用例：
+
+| 用例 / 数据 | 原期望 | 新期望 |
+|---|---|---|
+| `gen::tests::gen_cgroup_plane_has_no_routing_mark` 末两行（socket_assign 仍写 ROUTING_MARK） | `bypass-mark` = ROUTING_MARK | 移到新用例 `gen_socket_assign_plane_has_no_routing_mark`：socket_assign 不写该键，用户标记照写 |
+| `gen::tests::gen_settings_to_listener_defaults` | 默认设置生成 `bypass-mark` = ROUTING_MARK | 不写 `bypass-mark` |
+| `tests/gen/golden/*.yaml`（28 个，均为 socket_assign） | `local` 段有 `bypass-mark: [ROUTING_MARK]` | 只删该键（其余不变） |
+| `tests/settings/*.out`（12 个）与 `files/scripts/settings.def`、`files/settings.ini` 的两行注释 | 「bypass_mark always includes it」「ROUTING_MARK is always one」 | 「does not add it to local.bypass_mark」「ROUTING_MARK is not added」（注释随定义文件生成） |

@@ -193,6 +193,11 @@ local:
   真实网卡不动。由核心（core-ebpf，Rust netlink）建拆，随 listener 生命周期：Start 时建、Close 时拆，
   切网时按 §9 的 `interface_updated` 重算路由；拆除失败按 sing-box 失败保留语义登记重试。
 - 删除：ip6tables 链兜底；concordd 不碰 fake6。
+- 实现（fix/cgroup-mark-fallback）：`core_ebpf_tc::fake6_runtime`（F1–F8）+ ext `fake6.rs`：listener 启动成功后建
+  concord6 与路由（hook 资源，Close 时先拆），核心的协调切网回调里重算路由；上行 = 带 IPv4 默认路由的 up 接口，
+  存在 main/local/default 以外的每网络表时只用这些表（netd 布局），否则用 main。local=socket_assign 时 Q8 需要的
+  concord6 egress 挂载尚未移植：fake6 不应用并记一条 warn（否则应用的 IPv6 会进 dummy 被丢弃）。
+
 - 校验（kite，报错前缀 `local.fake6`）：
   - local 未启用 → `local.fake6 requires local interception`（§4 第 2 步）
   - `local.ipv6` 为 false → `local.fake6 requires local.ipv6`
@@ -431,7 +436,7 @@ listeners:
       ipv6: true                      # EBPF_LOCAL_IPV6
       bypass-private-address: true    # EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS（= sing-box 默认，可省略）
       bypass-mark:
-        - {mark: 0x2000000, mask: 0x2000000}   # ROUTING_MARK，另加 EBPF_LOCAL_BYPASS_MARK
+        - {mark: 0x100, mask: 0x100}           # 只有 EBPF_LOCAL_BYPASS_MARK（为空不写该键）；ROUTING_MARK 不加，见下
       bypass-rule-set: [kite-bypass, kite-cn]  # kite-cn：EBPF_LOCAL_BYPASS_CN=1；再加 EBPF_LOCAL_BYPASS_RULE_SET
       # include-uid / exclude-uid / exclude-uid-range：分应用与 ROOT_POLICY 的结果（§12.2）
       # fake6: fd00:c0c0::1           # IPV6_FAKE=1
@@ -456,6 +461,15 @@ shared 启用时（保存的偏好即 android.json 的 shared 段）：
       # allow-default-upstream-interface 默认 false（EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE=0），不写
 ```
 
+- `bypass-mark` 与数据平面（fix/cgroup-mark-fallback 定案，两种数据平面相同）：只写 `EBPF_LOCAL_BYPASS_MARK`（为空则不写该键），
+  ROUTING_MARK 不再自动加入（它仍是 profile 的 `routing-mark`）。参考 NetProxy dfa0788 从不注入 bypass_mark
+  （inbound/ebpf.go、runtime.go；defaults/inbound/android.json 默认 data_plane socket_assign 且无此字段）。
+  理由：核心自己的套接字在两种数据平面下都由 self-bypass 放行——0003 对每个核心套接字做 cookie 登记（ext socket_hook），
+  该登记表就是 TC 后端的 `tc_self_sockets`（tc prepare_prod.rs:132-149 = sing-ebpf 57b271b access.go:59-78
+  `PrepareTCWithSelfBypass`），本机出口程序在 bypass-mark 之后立即查它（ebpf-progs tc.rs:1474-1481 = tc.bpf.c:960-963），
+  所以 TC 路径不依赖该 mark 放行核心流量。cgroup 另有一层：非空标记策略必须过 SO_MARK 探测（cgroup_mark_probe.go:22-110，
+  只做 multi 挂载），Android 15+ netd 把根 cgroup 的 socket-address 钩子占成单程序模式，整棵树的 multi 挂载一律 EPERM
+  （cgroup_netd.go:24-31），监听器永远起不来。
 - 升级迁移不套新装默认，按用户原值映射（`DNS_HIJACK=1` → `hijack`、`0` → `off`，两路相同；
   `IPV6_TPROXY` 原值；`PROXY_HOTSPOT` 原值；`EBPF_DIRECT_CN=1/2` → 两路 `*_BYPASS_CN=1`），见 settings 文档 §2.2。
 - `HOTSPOT_IFACES` 迁移到 `EBPF_SHARED_INTERFACE` 时通配展开为固定列表（见 settings 文档 §3）；核心只认精确名。

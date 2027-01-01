@@ -48,12 +48,6 @@
           "kite-bypass",
           "kite-cn"
         ],
-        "bypass-mark": [
-          {
-            "mark": 67108864,
-            "mask": 67108864
-          }
-        ],
         "fake6": "2001:db8:c0c0::1"
       },
       "shared": {
