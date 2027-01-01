@@ -444,3 +444,12 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - 单测：`c3_gen_adds_fake_ip_range6_with_ipv6_and_fake_ip`、`c3_gen_keeps_the_profiles_own_fake_ip_range6`、
   `c3_auto_range_avoids_fake6_and_redirect_prefixes`；tests/gen/golden 中 25 个 IPv6 + fake-ip 用例的 `dns` 补该键
   （`full-ipv6-paths-off` 不变）。
+
+## C5：EBPF_LOCAL_IPV6=0 时开 IPV6_FAKE（c3，2027-01-02）
+
+- 决定：保持 gen 报错不写（`ebpf_listener`：本机路径开、`IPV6_FAKE=1`、`EBPF_LOCAL_IPV6=0` → 「假 IPv6（IPV6_FAKE=1）需要 EBPF_LOCAL_IPV6=1」，
+  `generate()` 在写 `profile.gen.yaml` 前构建 listener，面板保存走 d6 候选生成同样拒绝）；本机路径关时不投影 `local.fake6`，不报错。
+- NetProxy 引用：NetProxy 无 fake6（docs/ebpf-config.md §5）；同类做法是 BuildWithResolver 在构建前校验、失败不写
+  （dfa0788 `src/netproxyd/internal/inbound/runtime.go`:150-154）。核心侧同样拒绝（core-ebpf `config/src/inbound.rs`:145-149
+  `local.fake6 requires local.ipv6`）。
+- 理由：在 gen 先报中文原因，比写出配置后让核心启动失败更早、更好懂。此前已实现但无单测；补单测 `c5_fake6_without_local_ipv6_fails_generation`。

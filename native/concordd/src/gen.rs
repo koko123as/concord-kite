@@ -1822,6 +1822,34 @@ mod tests {
         assert_eq!(json::compact(&v), r#"{"a":1,"b":["x"]}"#);
     }
 
+    /// C5: IPV6_FAKE=1 with EBPF_LOCAL_IPV6=0 fails generation (nothing written: generate() builds the
+    /// listener before write600) instead of handing the core a `local.fake6` it refuses. Upstream:
+    /// NetProxy has no fake6 (docs/ebpf-config.md §5); its BuildWithResolver fails the build on a bad
+    /// section before writing (dfa0788 src/netproxyd/internal/inbound/runtime.go:150-154), and the core
+    /// side refuses the same config (kite core-ebpf/config/src/inbound.rs:145-149 `local.fake6 requires
+    /// local.ipv6`). Local path off: no local.fake6 at all, nothing to refuse.
+    #[test]
+    fn c5_fake6_without_local_ipv6_fails_generation() {
+        let d = std::env::temp_dir().join(format!("concordd-gen-c5-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let lay = Layout::at(d.clone(), |_, v| PathBuf::from(v));
+        let s = eb_spec(&lay, &Ini::parse("IPV6_FAKE=1\nEBPF_LOCAL_IPV6=0\n"));
+        assert_eq!(s.fake6.as_deref(), Some("fd00:c0c0::1"));
+        assert_eq!(ebpf_listener(&s).unwrap_err(), "假 IPv6（IPV6_FAKE=1）需要 EBPF_LOCAL_IPV6=1");
+        assert_eq!(
+            eb_from_settings(&lay, &Ini::parse("IPV6_FAKE=1\nEBPF_LOCAL_IPV6=0\n"), "rule").unwrap_err(),
+            "假 IPv6（IPV6_FAKE=1）需要 EBPF_LOCAL_IPV6=1"
+        );
+        let s = eb_spec(&lay, &Ini::parse("IPV6_FAKE=1\nEBPF_LOCAL_IPV6=1\n"));
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""fake6":"fd00:c0c0::1""#), "{v}");
+        let s =
+            eb_spec(&lay, &Ini::parse("IPV6_FAKE=1\nEBPF_LOCAL_IPV6=0\nEBPF_LOCAL_ENABLED=0\nEBPF_SHARED_ENABLED=1\n"));
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(!v.contains("fake6"), "{v}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     // ---- C3: the automatic IPv6 FakeIP pool (dns.fake-ip-range6)
 
     fn c3_params(ipv6: bool, fake6: Option<&str>) -> Params {
