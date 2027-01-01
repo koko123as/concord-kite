@@ -119,7 +119,7 @@ concordd 真二进制 + `tests/common/doubles.rs` MockController，CI build job 
 | 工具 / 请求 / 详情 sheet | 关闭连接 | DELETE `/connections/{id}` | routes.rs:365 | OK | 确认 |
 | 工具 / 请求 / 关闭全部确认 | 关闭 | DELETE `/connections` | routes.rs:357 | OK | 确认 |
 | 工具 / 网络 / 枚举 sheet ×7 | 选项 | POST `a=settings` | api.rs:604 | OK | 确认 |
-| 工具 / 网络 / 文本输入框 ×14 | 确定 / 取消 | POST `a=settings` | api.rs:604 | 不一致→已修（F1）/ 待定（P1） | F1 8a78dcc |
+| 工具 / 网络 / 文本输入框 ×14 | 确定 / 取消 | POST `a=settings` | api.rs:604 | 不一致→已修（F1）/ 已定（P1） | F1 8a78dcc；P1 5864ec4、6195cd2 |
 | 工具 / 网络 / IPv6 优先级 sheet | 优先 IPv4 / IPv6 | POST `a=settings` FAKE6_PREFER | api.rs:604 | OK | 确认；e2e |
 | 工具 / 访问控制 / 更多 sheet | 4 项 | 本地 | — | OK | 确认 |
 | 工具 / 覆写 / 日志等级 sheet | 5 级 | POST `a=options` | api.rs:538 | OK | 确认 |
@@ -140,7 +140,7 @@ concordd 真二进制 + `tests/common/doubles.rs` MockController，CI build job 
 |---|---|---|---|
 | GET `a=mode` | `{defaultMode,actualMode,available,coreMode}` | 未接（前端） | 确认：面板读核心 GET /configs 显示模式；默认模式 vs 实际模式（Wi-Fi 策略）只由 status.wifiPolicy 间接显示 |
 | GET `a=ebpf_diag&scope=&raw=1` | 范围选择与原始 JSON | 未接（前端） | 确认：面板只用默认 scope 的可读文本 |
-| settings 键 `EBPF_UDP_FRAGMENT`、`EBPF_FAKEIP_ICMP` | 网络 → 数据面（本机与共享共用）→ UDP 分片 / FakeIP ICMP | 已接（P2） | 确认：面板 45/45 edit 键；取值/默认值同 settings.def（bool 0；enum off/reply，"off"），走 `a=settings`，e2e 覆盖 |
+| settings 键 `EBPF_UDP_FRAGMENT`、`EBPF_FAKEIP_ICMP` | 网络 → 数据面（本机与共享共用）→ UDP 分片 / FakeIP ICMP | 已接（P2，c3108ea + 6cb6be2） | 确认：面板 45/45 edit 键；取值/默认值同 settings.def（bool 0；enum off/reply，"off"），走 `a=settings`，e2e 覆盖 |
 | 核心 `/ebpf`（补丁 0004 扩展诊断）、`/version` | clash.ts 有 `getEbpf` / `getVersion`，无页面调用 | — | 确认：e2e 断言 `/ebpf` 从不请求；死代码，不影响功能 |
 | 核心 `PATCH /rules/disable`、`/cache/*/flush`、`/dns/query`、`DELETE /proxies/{g}` | 面板无入口 | — | 确认；NetProxy 管理端同样没有（推断） |
 
@@ -152,5 +152,5 @@ concordd 真二进制 + `tests/common/doubles.rs` MockController，CI build job 
 | F2 | 仪表盘配置卡「更新」应用失败仍报成功 | 已修 cb86ce9：按 applyFailed 判定；桩加 `apply.fail` 旗标，e2e 用例 |
 | F3 | 组延迟全部超时（504）当错误 | 已修 4da8453：与单节点一致，记为超时不报错；MockController 的 AUTO 组回 504（469c054 修正用例），e2e 用例 |
 | F4 | 自定义规则 groups 读取失败时目标无法填写 | 已修 9610df9：选项为空时改用输入框手填；e2e 用 page.route 让 a=groups 返回非 JSON |
-| P1 | `DNS_UPSTREAMS` 前端拒空、后端放行 | 已定（用户 2027-01-01）：**决定**：允许为空；非空时每项为点分四段 IPv4（0-255、无前导零，空格分隔），concordd（settings.rs Ipv4List，std `Ipv4Addr`）与面板（tools.tsx ipv4list）同一规则；为空时 kite-bypass 规则集照常生成并被 bypass-rule-set 引用，只含 RESERVED4+RESERVED6，配置的 dns 块不受影响。**参考**：NetProxy dfa0788 `src/netproxyd/internal/host/config_validation.go:125-137`（对 dns.servers 只查 routing_mark，无非空要求）、`internal/inbound/ebpf.go:13-71`（validateEBPF 不校验绕过列表内容）；sing-box e04d310 `box.go:559-566` + `dns/transport_manager.go:45-53`（没有 DNS 服务器时回落 local）；NetProxy 没有「按上游地址豁免」的键，核心自己的查询靠 self-bypass（本仓库：ROUTING_MARK 进 local.bypass_mark，gen.rs ebpf_listener）。**理由**：NetProxy 不强制上游非空，空列表不影响核心 DNS 可用性（核心自身流量按路由标记豁免），前端拒空只是多余限制；后端旧校验只查字符（`1.2.3`、`256.1.1.1` 能存），与前端不一致，一并收紧。提交 3963ce0（后端 + 单测 validation_messages、gen_kite_providers_empty_upstreams）、fcd9052（面板 + e2e 清空与三个非法值） |
-| P2 | `EBPF_UDP_FRAGMENT` / `EBPF_FAKEIP_ICMP` 无面板控件 | 已加（用户 2027-01-01）：2afdea5，网络页本机/共享两节之后新节「数据面（本机与共享共用）」：UDP 分片开关、FakeIP ICMP 枚举（关闭/本机回应），默认值与 settings.def 一致，接 `a=settings`（regen）；e2e 覆盖默认显示、切换保存、apply。真机见 device-check §8a S1-18/S1-19 |
+| P1 | `DNS_UPSTREAMS` 前端拒空、后端放行 | 已定（用户 2027-01-01）：**决定**：允许为空；非空时每项为点分四段 IPv4（0-255、无前导零，空格分隔），concordd（settings.rs Ipv4List，std `Ipv4Addr`）与面板（tools.tsx ipv4list）同一规则；为空时 kite-bypass 规则集照常生成并被 bypass-rule-set 引用，只含 RESERVED4+RESERVED6，配置的 dns 块不受影响。**参考**：NetProxy dfa0788 `src/netproxyd/internal/host/config_validation.go:125-137`（对 dns.servers 只查 routing_mark，无非空要求）、`internal/inbound/ebpf.go:13-71`（validateEBPF 不校验绕过列表内容）；sing-box e04d310 `box.go:559-566` + `dns/transport_manager.go:45-53`（没有 DNS 服务器时回落 local）；NetProxy 没有「按上游地址豁免」的键，核心自己的查询靠 self-bypass（本仓库：ROUTING_MARK 进 local.bypass_mark，gen.rs ebpf_listener）。**理由**：NetProxy 不强制上游非空，空列表不影响核心 DNS 可用性（核心自身流量按路由标记豁免），前端拒空只是多余限制；后端旧校验只查字符（`1.2.3`、`256.1.1.1` 能存），与前端不一致，一并收紧。提交 5864ec4（后端 + 单测 validation_messages、gen_kite_providers_empty_upstreams）、6195cd2（面板 + e2e 清空与三个非法值）、d79d960（entries golden 哈希）、d87387f（迁移样例 .out 随注释改）；分支 wip/feat/r28-s2b（原 r28-s2 上为 3963ce0、fcd9052、38e5158、330d375） |
+| P2 | `EBPF_UDP_FRAGMENT` / `EBPF_FAKEIP_ICMP` 无面板控件 | 已加（用户 2027-01-01）：c3108ea（e2e 选项误点修正 6cb6be2；原 r28-s2 上为 2afdea5、ceb38ac），网络页本机/共享两节之后新节「数据面（本机与共享共用）」：UDP 分片开关、FakeIP ICMP 枚举（关闭/本机回应），默认值与 settings.def 一致，接 `a=settings`（regen）；e2e 覆盖默认显示、切换保存、apply。真机见 device-check §8a S1-18/S1-19 |
