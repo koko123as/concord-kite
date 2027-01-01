@@ -462,6 +462,19 @@ def main():
         # empty value (settings.rs validate), the dialog used to keep 确定 disabled for it
         text_setting("网络", "绕过排除", "EBPF_LOCAL_BYPASS_EXCLUDE", "10.0.0.0/8")
         text_setting("网络", "绕过排除", "EBPF_LOCAL_BYPASS_EXCLUDE", "")
+        # P2 (user decision 2027-01-01): the listener's udp-fragment / fakeip-icmp (settings.def
+        # EBPF_UDP_FRAGMENT bool 0, EBPF_FAKEIP_ICMP enum:off/reply "off") next to the paths, both
+        # regen keys saved through a=settings
+        check(ini("EBPF_UDP_FRAGMENT") == "0" and ini("EBPF_FAKEIP_ICMP") == "off", "settings: P2 defaults as settings.def (EBPF_UDP_FRAGMENT=0, EBPF_FAKEIP_ICMP=off)")
+        check("on" not in (row("UDP 分片").locator(".switch").get_attribute("class") or "") and row("FakeIP ICMP").locator("text=关闭").count() > 0, "settings: P2 controls show the defaults (UDP 分片 off, FakeIP ICMP 关闭)")
+        n0 = applies()
+        toggle("网络", "UDP 分片", "EBPF_UDP_FRAGMENT")
+        check(applies() > n0, "settings: EBPF_UDP_FRAGMENT regenerates the profile (regen)")
+        toggle("网络", "UDP 分片", "EBPF_UDP_FRAGMENT")  # back to 0
+        n0 = applies()
+        pick("网络", "FakeIP ICMP", "本机回应", "EBPF_FAKEIP_ICMP", "reply")
+        check(applies() > n0 and row("FakeIP ICMP").locator("text=本机回应").count() > 0, "settings: EBPF_FAKEIP_ICMP=reply shown and regenerates the profile")
+        pick("网络", "FakeIP ICMP", "关闭", "EBPF_FAKEIP_ICMP", "off")
         n0 = applies()
         toggle("网络", "IPv6", "EBPF_LOCAL_IPV6")  # was IPv6 透明代理, IPV6_TPROXY
         check(applies() > n0, "settings: EBPF_LOCAL_IPV6 regenerates the profile (was: IPV6_TPROXY restarts the core)")
