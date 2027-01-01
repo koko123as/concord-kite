@@ -142,18 +142,10 @@ export const proxyDelay = (name: string, url = TEST_URL) =>
 export const groupDelay = (group: string, url = TEST_URL) =>
   req<Record<string, number>>('GET', `/group/${enc(group)}/delay?url=${enc(url)}&timeout=${TEST_TIMEOUT}`);
 export const getConfigs = () => req<{ mode: string; 'log-level'?: string }>('GET', '/configs');
-/** The core's eBPF data plane (`GET /ebpf`, core patch 0001/0002); `config` is the ebpf: section
- *  the core applied for its current mode (strict CN direct: `direct-cn` false in global mode). */
-export interface EbpfState {
-  running?: boolean;
-  config?: { 'direct-cn'?: boolean };
-}
-export const getEbpf = () => req<EbpfState>('GET', '/ebpf');
 export const getConnections = () => req<ConnSnapshot>('GET', '/connections');
 export const closeConnection = (id: string) => req('DELETE', `/connections/${enc(id)}`);
 export const closeAllConnections = () => req('DELETE', '/connections');
 export const getRules = () => req<{ rules: Rule[] }>('GET', '/rules');
-export const getVersion = () => req<{ version: string; meta?: boolean }>('GET', '/version');
 export const getProxyProviders = () => req<{ providers: Record<string, ProxyProvider> }>('GET', '/providers/proxies');
 export const updateProxyProvider = (n: string) => req('PUT', `/providers/proxies/${enc(n)}`);
 export const healthcheckProvider = (n: string) => req('GET', `/providers/proxies/${enc(n)}/healthcheck`);
