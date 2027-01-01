@@ -4643,3 +4643,12 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 模拟器旁证：run 53160540862（wip/ci/c2-emu-9 @59f826b）审时仍 PENDING，由 c3 跟进，不卡合入（规则）。
 ### 结论
 - **2f98e2a：过**（确认）→ 入批 72。建议①②可作后续小提交。
+
+## §236 复审：c3/c2 ④ 发版准备（origin/wip/feat/r29-c3-release @3790f9f = 7a62553 + a5e7c21 + 3790f9f，基于 ebb30b8）（非作者审，§230 N1–N3）
+- N1（确认已修）：CHANGELOG 草稿块与 release-prep §1 改为「已修（批 69 509f9e7），待模拟器 / 真机确认」。
+- N2（确认已修）：CHANGELOG 补齐 reply sweeper（lifecycle_start.go:258-260、关闭顺序 lifecycle_close.go:129-135）、FakeIP ICMP reply（本机 TC + 共享 packet_rewrite，诊断 `fakeip_icmp_reply` 见 ext/src/diagnostics.rs:352）、RESERVED6（policy.go:169-171）、Q-G（lifecycle.go:247-251，service start / apply / reload / rollback）、device-check S1-18…S1-22。逐条与已合入内容一致。
+- N3（确认已修）：release-prep §1 去掉 prerelease-check.md 的「c3f 合入后」括注。
+- 3790f9f 只把架构条目并成一个列表（确认）。未动 module.prop / update.json（确认）；release.yml 发布步骤现为 :763 `--notes-file CHANGELOG.md`，文档未引行号不受影响。
+- 依赖：CHANGELOG 的 RESERVED6 一行对应 2f98e2a，已随批 72（3c50ffb）推入 integrate，本分支可入下一批（确认）。与 3c50ffb merge-tree 无冲突（确认）。
+### 结论
+- **3790f9f：过**（确认）→ 入批 73（纯文档，不是发版；版本号 / tag 仍等用户点头）。
