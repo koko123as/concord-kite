@@ -1056,8 +1056,9 @@ fn cap(secs: u64, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> crate::uti
 // ------------------------------------------------------------------ listener faults (Q-G)
 /// How long after the core's answer a fault line may still arrive (listener_faults_since).
 const FAULT_SETTLE: Duration = Duration::from_millis(300);
-/// At most this much of the log is read after the mark (NetProxy lifecycleEvidenceLimit).
-const FAULT_EVIDENCE: u64 = 64 << 10;
+/// At most this much of the log is read after the mark (NetProxy dfa0788
+/// internal/host/lifecycle_diagnostics.go:19 lifecycleEvidenceLimit = 16 << 10).
+const FAULT_EVIDENCE: u64 = 16 << 10;
 
 /// Where run/concord.log stood before a `PUT /configs`: its size and last bytes, so that a log
 /// trimmed (util::trim_log) or cleared meanwhile is not read from the wrong place (NetProxy
