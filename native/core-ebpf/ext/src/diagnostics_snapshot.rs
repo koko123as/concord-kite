@@ -145,8 +145,9 @@
 //!   [`TcConnWarnings`] per listener.
 //!
 //! Not wired yet (left at their zero value until their owners report them):
-//! - the kernel-runtime owners' own resources other than the TC data plane's and the cgroup
-//!   backend's (R27 B 遗留; K4 wires the TC one, K5 the cgroup one): K1 snapshots which owners
+//! - the kernel-runtime owners' own resources other than the TC data plane's, the cgroup
+//!   backend's and the shared packet-rewrite backend's (R27 B 遗留; K4 wires the TC one, K5 the
+//!   cgroup one, K6 the shared one): K1 snapshots which owners
 //!   run, K2 lists each other present one as unwired (`status: unknown` naming them), K3 runs the
 //!   scan
 //!   (`core_ebpf_tc::runtime_resources`) inside the S10 gate; a provider registered without owners
@@ -602,6 +603,13 @@ pub fn tc_owner(tc: &dyn TcRuntime) -> Arc<dyn KernelRuntimeOwner> {
     Arc::new(OwnerSnapshot(tc.runtime_resources()))
 }
 
+/// K6: the shared packet-rewrite data plane's backend as a kernel-runtime owner
+/// (diagnostics_api.go:90-92 `shared.sharedBackendInstance()`), snapshotted like [`tc_owner`]
+/// (the plane lives under the interface lock; the backend's own lock is taken inside).
+pub fn shared_owner(shared: &dyn core_ebpf_tc::shared_rewrite::SharedPlaneRuntime) -> Arc<dyn KernelRuntimeOwner> {
+    Arc::new(OwnerSnapshot(core_ebpf_tc::shared_rewrite::SharedKernelRuntime::runtime_resources(shared)))
+}
+
 /// K3: diagnostics_api.go:72-94 inside the gate: `observedAt` is read first, then the owners are
 /// snapshotted and inspected over `kernel` (`kernelRuntimeForAPI`).
 pub fn inspect_kernel_owners<K: RuntimeKernel>(
@@ -1007,9 +1015,9 @@ impl ListenerRuntime {
     /// K1: diagnostics_api.go:81-93 — under the listener's locks, which owners run: the cgroup
     /// backend (`cgroupBackendInstance`), the TC data plane (`tcDataPlaneInstance`), the
     /// self-bypass, the process tracker (when it is a `kernelRuntimeOwner`) and the shared
-    /// packet-rewrite backend (`sharedBackendInstance`). The cgroup backend (K5) and the TC data
-    /// plane (K4) report their resources; the others do not yet (R27 B 遗留), so each present one
-    /// is listed as unwired (K2).
+    /// packet-rewrite backend (`sharedBackendInstance`). The cgroup backend (K5), the TC data
+    /// plane (K4) and the shared backend (K6) report their resources; the others do not yet (R27 B
+    /// 遗留), so each present one is listed as unwired (K2).
     pub fn kernel_owners(&self) -> KernelOwners {
         let mut owners = KernelOwners::default();
         if let Some(interfaces) = &self.interfaces {
@@ -1037,8 +1045,11 @@ impl ListenerRuntime {
         }
         if let Some(interfaces) = &self.interfaces {
             let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
-            if i.shared.as_ref().is_some_and(|p| !p.state().0) {
-                owners.unwired.push("shared_rewrite");
+            // K6: diagnostics_api.go:90-92 `shared.sharedBackendInstance()`: a published plane's
+            // backend resources (none without a backend, Go's nil owner), read under the
+            // interface lock like the TC plane's (K4) and scanned after it is released
+            if let Some(p) = &i.shared {
+                owners.wired.push(shared_owner(p.as_ref()));
             }
         }
         owners
@@ -1498,6 +1509,96 @@ mod tests {
         assert_eq!((d.map_occupancy.status.as_str(), d.programs[0].id), ("pass", 11));
         let owners = runtime(None).kernel_owners();
         assert_eq!((owners.wired.len(), owners.unwired), (0, vec!["cgroup"]));
+    }
+
+    /// K6 — diagnostics_api.go:90-92 `shared.sharedBackendInstance()`; runtime_resources.go:111-122:
+    /// a published shared plane is a wired owner reporting its backend's resources (nothing
+    /// without a backend, Go's nil owner) and is no longer listed as unwired.
+    #[test]
+    fn k6_shared_plane_is_a_wired_owner() {
+        use core_ebpf_tc::runtime_resources::RuntimeProgram;
+        use std::net::IpAddr;
+        struct Plane(Option<RuntimeResources>);
+        impl core_ebpf_tc::interfaces::SharedDataPlaneOps for Plane {
+            fn health_check(&mut self, _: &[String], _: &[IpAddr]) -> Result<bool, core_ebpf_tc::TcError> {
+                Ok(true)
+            }
+            fn reconcile(&mut self, _: &[String], _: &[IpAddr]) -> Result<(), core_ebpf_tc::TcError> {
+                Ok(())
+            }
+            fn attachment_diagnostics(&self) -> Option<Vec<EbpfAttachmentDiagnostics>> {
+                None
+            }
+            fn state(&self) -> (bool, bool) {
+                (self.0.is_none(), false)
+            }
+        }
+        impl core_ebpf_tc::shared_rewrite::SharedKernelRuntime for Plane {
+            fn reconcile(&mut self, _: &[String], _: &[IpAddr]) -> Result<(), core_ebpf_tc::TcError> {
+                Ok(())
+            }
+            fn close(&mut self) -> Result<(), core_ebpf_tc::TcError> {
+                Ok(())
+            }
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn enabled(&self) -> bool {
+                true
+            }
+            fn has_backend(&self) -> bool {
+                self.0.is_some()
+            }
+            fn runtime_resources(&self) -> RuntimeResources {
+                self.0.clone().unwrap_or_default()
+            }
+        }
+        let runtime = |plane: Plane| {
+            let interfaces: SharedInterfaces = Arc::new(Mutex::new(crate::interfaces::Interfaces {
+                state: core_ebpf_tc::interfaces::TcInterfaceState::new(false, Vec::new(), false, false),
+                tc: None,
+                shared: Some(Box::new(plane)),
+                maintenance: None,
+                tc_backend: Default::default(),
+                shared_reconcile_failures: Default::default(),
+                udp_resets: Default::default(),
+                cgroup: None,
+                cgroup_recovery: Default::default(),
+                fakeip_icmp_route: Default::default(),
+            }));
+            ListenerRuntime {
+                interfaces: Some(interfaces),
+                workers: Arc::new(Mutex::new(InboundWorkers::default())),
+                local_socket_assign: false,
+                shared_socket_assign: false,
+                udp: TcUdpStats::default(),
+                self_bypass: None,
+                sweep: None,
+                cgroup_overflow: Arc::default(),
+                cgroup_stats: None,
+                shared_udp: Default::default(),
+                cgroup: None,
+                process_tracker: None,
+                warnings: Default::default(),
+                receive: Default::default(),
+            }
+        };
+        let mut backend = RuntimeResources::default();
+        backend.add_program(Ok(Some(RuntimeProgram {
+            id: 21,
+            name: "sb_share_in".into(),
+            program_type: 3,
+            map_ids: vec![],
+        })));
+        let r = runtime(Plane(Some(backend)));
+        let owners = r.kernel_owners();
+        assert_eq!((owners.wired.len(), owners.unwired.len()), (1, 0));
+        let d = inspect_kernel_owners(&CancelToken::default(), &ProdRuntimeKernel, move || r.kernel_owners());
+        assert_eq!((d.map_occupancy.status.as_str(), d.programs[0].id), ("pass", 21));
+        // a plane without a backend: an owner reporting nothing, not an unwired one
+        let owners = runtime(Plane(None)).kernel_owners();
+        assert_eq!((owners.wired.len(), owners.unwired.len()), (1, 0));
+        assert_eq!(owners.wired[0].runtime_resources(), RuntimeResources::default());
     }
 
     /// K1 — diagnostics_api.go:81-93 over a listener with nothing running: no owner.

@@ -95,6 +95,10 @@ impl SharedKernelRuntime for SharedPlaneHandle {
     fn flow_backend(&self) -> Option<Arc<dyn core_ebpf_tc::shared_backend_ops::SharedFlowBackend>> {
         self.with(|p| p.flow_backend()).flatten()
     }
+    /// K6: the published plane's backend resources, none without a plane.
+    fn runtime_resources(&self) -> core_ebpf_tc::runtime_resources::RuntimeResources {
+        self.with(|p| SharedKernelRuntime::runtime_resources(p)).unwrap_or_default()
+    }
 }
 
 /// `i.sharedRewrite` (lifecycle_resources.go:141-164).
