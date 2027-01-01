@@ -821,11 +821,6 @@ fn with_providers(text: &str, rp: Value) -> R<String> {
     Ok(json::pretty_after(head.to_string(), &Value::Obj(m)))
 }
 
-#[allow(dead_code)]
-fn flag(ini: &Ini, k: &str, d: &str) -> bool {
-    setting(ini, k, d) == "1"
-}
-
 /// EbSpec from settings.ini EBPF_* / ROOT_POLICY / APP_MODE / IPV6_FAKE (docs/ebpf-config.md §12;
 /// keys missing from settings.ini take settings.def's fresh-install defaults). The per-app lists are
 /// resolved by apps.rs::pkg_uids (entries not installed: a WARN line), only when the local path is
