@@ -4135,3 +4135,11 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 批 b（读循环切换，tc_udp_loop.rs / tc_listeners.rs）：对照 common/listener/listener_udp.go:131-152 `loopUDPIn`（批处理接口 + reader 建成才走批路径，先 Initialize(BatchSize=64) 再发布 udpBatchReader，否则回落单包）、:221-229 `UDPReadDiagnostics`、:231-251 `loopUDPInOOBBatch`（读前记 FullBatches、错误时 shutdown∧IsClosed 静默返回，否则 Close + `UDP listener closed: `、满批判定 `len>=batchSize || FullBatches 增长` 后 Gosched）——LB1–LB7 一致（确认）。注：Rust 注释写 `listener_udp.go` 未带目录，上游实为 common/listener/listener_udp.go（不须修，下批顺手补）。
 - 小建议（不须修）：`write_oob_packet_batch` 把 `&[mmsghdr]` 的指针转 `*mut` 交给 sendmmsg（内核回写 msg_len），宜改从 `messages.as_mut_ptr()` 派生；`raw_read` 注释「recvmmsg returns 0 after shutdown」与 ob6 测试注释（空读计作 0 长消息）不一致，实际由 shutdown 标志判定，行为无碍。
 - 结论：**批 a、批 b 审查：过，无须修项**（确认读码；正确性待作者两次 run 与合批 jobs=all 预跑）。第二十七轮：两 run GREEN 后由机动线合为批 54。
+
+## §203 批 54：编码2 udp.receive 批 a / 批 b 合入（第二十六轮机动线）
+- 内容：编码2 b18aafb（oob_batch，批 a，作者 run 53093431281 GREEN）+ 3e6b879（读循环切换，批 b，作者 run 53095228764 GREEN）；审查见 §202 第 4 小节，过，无须修（确认）。合批前复核分支头 origin/wip/feat/r19-cgroup-backend = 3e6b879，相对 65c9dfc 仅此两提交，无增量（确认）。
+- 合并：integrate/ebpf 65c9dfc → db19f3b（merge --no-ff 3e6b879，"merge: wip/feat/r19-cgroup-backend (3e6b879) into batch54"），无冲突，6 个文件 +1968/−10（确认）。本地 fmt 三项过、零 Go、无本机路径、无删 #[test]（确认）。
+- 预跑：wip/ci/m-r26-2 @db19f3b，jobs=all，run 53097462028：七作业全绿（panel、core、core-ebpf、core-ebpf-ext、concordd、core-ebpf-privileged-tc、build），**VERDICT: GREEN**，第 1 轮即绿（确认）。
+- 推送：**已推入** integrate/ebpf 65c9dfc → db19f3b（只推一次）（确认）。
+- 遗留小建议（不须修，随批 c 顺手处理）：§202 第 4 小节的 sendmmsg 指针派生（改从 `messages.as_mut_ptr()`）、`raw_read` 注释与 ob6 不一致、`listener_udp.go` 注释补目录 common/listener/。
+- 下一节 §204：编码2 批 c（TC/cgroup NewOOBPacketBatch + udp.receive 诊断）与编码1 shared 部分。
