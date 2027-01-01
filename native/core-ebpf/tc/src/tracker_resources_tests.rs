@@ -23,6 +23,7 @@ fn tracker_objects() -> core_ebpf_selfbypass::process_tracker::TrackerKernelObje
     core_ebpf_selfbypass::process_tracker::TrackerKernelObjects {
         programs: vec![5, 6],
         maps: vec![("owners", 20), ("stats", 21), ("policy", 22), ("metadata", 23)],
+        metadata_map_id: Some(23),
     }
 }
 
@@ -51,7 +52,7 @@ fn pt2_process_tracker_objects_read_like_add() {
             5 => Ok(Some(prog(1))),
             _ => Err("get program info: bad file descriptor".into()),
         },
-        |fd| match fd {
+        |_, fd| match fd {
             21 => Ok(None),
             fd => map(fd as u32),
         },
@@ -88,10 +89,56 @@ fn pt4_process_tracker_is_a_kernel_runtime_owner() {
     assert_eq!(t.runtime_resources(), RuntimeResources::default());
 }
 
+/// PT6 — R29 c3b-M1 (§217 修法 (a)); process_tracker.go:152, runtime_resources.go:52-56: the
+/// `metadata` number is the SelfBypass's; its answer is taken only under the id recorded at
+/// attach, otherwise it is Go's `Info()` error on the closed `*Map`, joined.
+#[test]
+fn pt6_metadata_map_is_taken_only_under_its_recorded_id() {
+    let closed = metadata_map_closed_error();
+    assert_eq!(closed, "get map info: bad file descriptor");
+    // the id it had at attach: taken
+    assert_eq!(check_metadata_map(map(23), Some(23)), map(23));
+    // the number now names another map (SelfBypass closed it, the number was reused): closed
+    assert_eq!(check_metadata_map(map(99), Some(23)), Err(closed.clone()));
+    // no id recorded at attach: never trusted
+    assert_eq!(check_metadata_map(map(23), None), Err(closed.clone()));
+    // reused by something that is no map / no id: closed as well
+    assert_eq!(check_metadata_map(Ok(None), Some(23)), Err(closed.clone()));
+    // an info error (the number is closed) stays that error
+    assert_eq!(
+        check_metadata_map(Err("get map info: invalid argument".into()), Some(23)),
+        Err("get map info: invalid argument".into())
+    );
+
+    // through the scan: only `metadata` is checked, and the reader is told which map it reads
+    let mut objects = tracker_objects();
+    objects.metadata_map_id = Some(7);
+    let seen = std::cell::RefCell::new(Vec::new());
+    let infos = process_tracker_infos(
+        &objects,
+        |_| Ok(None),
+        |name, fd| {
+            seen.borrow_mut().push((name.to_owned(), fd));
+            map(fd as u32)
+        },
+    );
+    assert_eq!(
+        seen.into_inner(),
+        [("owners".into(), 20), ("stats".into(), 21), ("policy".into(), 22), ("metadata".into(), 23)]
+    );
+    let mut r = RuntimeResources::default();
+    add_owner_infos(&mut r, infos, &process_tracker_map_metadata());
+    assert_eq!(r.maps.iter().map(|m| m.id).collect::<Vec<_>>(), [20, 21, 22]);
+    assert_eq!(r.errors, [closed]);
+}
+
 /// PT5 — runtime_resources.go:146-162: an attached tracker (UID policy, so
 /// the policy and metadata maps are held) reports its release + connect4 programs and its four
 /// maps with their metadata; closed, only the metadata map it still names (process_tracker.go
-/// :457-494). Attaches on the cgroup v2 root (shared), as the tracker always does.
+/// :457-494). Then the SelfBypass closes the metadata map first and the scan runs after (R29
+/// c3b-M1): with its fd number reused by another map, the scan reports the metadata map closed
+/// (PT6) and never the other map. Attaches on the cgroup v2 root (shared), as the tracker always
+/// does.
 #[test]
 #[ignore = "root, CAP_BPF, cgroup v2; KITE_EBPF_PRIV=1 --test-threads=1"]
 fn pt_priv_process_tracker_resources_over_the_kernel() {
@@ -147,4 +194,28 @@ fn pt_priv_process_tracker_resources_over_the_kernel() {
     let r = process_tracker_resources(Some(&tracker));
     assert!(r.programs.is_empty() && r.errors.is_empty(), "{r:?}");
     assert_eq!(r.maps.iter().map(|m| m.id).collect::<Vec<_>>(), [meta_id]);
+
+    // the SelfBypass closes the metadata map first; its number is reused by another map
+    let meta_fd = metadata.fd();
+    drop(metadata);
+    let reuse = MapFd::create(&MapSpec {
+        name: "",
+        map_type: map_type::HASH,
+        key_size: 8,
+        value_size: 4,
+        max_entries: 16,
+        flags: BPF_F_NO_PREALLOC,
+        btf: None,
+    })
+    .expect("create the map that reuses the number");
+    let reuse_id = id_of(reuse.fd());
+    assert_ne!(reuse_id, meta_id);
+    if reuse.fd() != meta_fd {
+        eprintln!("note: fd {meta_fd} was not reused (got {}); the scan sees a closed number", reuse.fd());
+    }
+    let r = process_tracker_resources(Some(&tracker));
+    assert!(r.programs.is_empty() && r.maps.is_empty(), "{r:?}");
+    assert!(r.maps.iter().all(|m| m.id != reuse_id));
+    assert_eq!(r.errors, [metadata_map_closed_error()]);
+    drop(reuse);
 }

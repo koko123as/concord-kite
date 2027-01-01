@@ -198,11 +198,13 @@ fn pt_o1_kernel_objects_for_runtime_resources() {
     let o = t.with_kernel_objects(|o| o.clone());
     assert_eq!(o.programs.len(), 2);
     assert_eq!(o.maps, [("owners", 110), ("stats", 111), ("policy", 112), ("metadata", 100)]);
+    // R29 c3b-M1: the metadata map's kernel id is recorded at attach (the fake names it by fd)
+    assert_eq!(o.metadata_map_id, Some(100));
     t.close().unwrap();
     // Close keeps `metadata` (the SelfBypass owns it)
     assert_eq!(
         t.with_kernel_objects(|o| o.clone()),
-        TrackerKernelObjects { programs: vec![], maps: vec![("metadata", 100)] }
+        TrackerKernelObjects { programs: vec![], maps: vec![("metadata", 100)], metadata_map_id: Some(100) }
     );
 
     // a legacy attachment whose detach failed keeps its program (Go keeps `programs` then)

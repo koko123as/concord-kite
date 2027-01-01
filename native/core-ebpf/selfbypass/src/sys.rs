@@ -323,6 +323,17 @@ pub fn storage_btf_blob() -> Vec<u8> {
     btf.to_bytes()
 }
 
+/// `BPF_OBJ_GET_INFO_BY_FD` on a map: its kernel id (`struct bpf_map_info.id`, offset 4; cilium
+/// `MapInfo.ID()`). R29 c3b-M1: the process tracker records the shared metadata map's id at
+/// attach so a later scan can tell the map it was given from whatever reuses the fd number.
+pub fn map_id_by_fd(fd: RawFd) -> io::Result<u32> {
+    let mut info = [0u8; 80];
+    let mut attr = Attr::new();
+    attr.u32(0, fd as u32).u32(4, info.len() as u32).u64(8, info.as_mut_ptr() as u64);
+    bpf(cmd::OBJ_GET_INFO_BY_FD, &mut attr, 16)?;
+    Ok(u32::from_ne_bytes(info[4..8].try_into().unwrap()))
+}
+
 /// `BPF_BTF_LOAD`
 pub fn load_btf(blob: &[u8]) -> io::Result<OwnedFd> {
     let mut attr = Attr::new();

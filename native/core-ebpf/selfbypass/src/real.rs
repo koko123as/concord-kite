@@ -679,6 +679,10 @@ impl ProcessTrackerKernel for SysKernel {
         })?;
         Ok(Box::new(SysUidPolicyMap(SharedMap::new(map))))
     }
+
+    fn map_id(&self, fd: i32) -> io::Result<u32> {
+        crate::sys::map_id_by_fd(fd)
+    }
 }
 
 #[cfg(test)]

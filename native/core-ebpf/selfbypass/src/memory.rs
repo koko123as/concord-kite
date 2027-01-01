@@ -470,4 +470,8 @@ impl ProcessTrackerKernel for MemoryTrackerKernel {
     fn create_uid_policy_map(&self, _: u32) -> io::Result<Box<dyn UidPolicyMap>> {
         Ok(Box::new(self.uid_policy.clone()))
     }
+    /// The in-memory kernel names a map's id after its fd number (a fake fd is never reused).
+    fn map_id(&self, fd: i32) -> io::Result<u32> {
+        Ok(fd as u32)
+    }
 }
