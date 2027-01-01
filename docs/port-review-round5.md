@@ -4854,3 +4854,11 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - CI：run 53190158091（5683283）panel / concordd success，core / core-ebpf / core-ebpf-ext / build **cancelled**（同分支后续 dispatch 取消，release.yml:33-35 concurrency 按 ref cancel-in-progress）。
 ### 结论
 - **5683283：可合**（确认；放行条件：同分支最新完整 run GREEN）。Q8 提交出来后另审。
+
+## §257 复审：面板去 degraded 徽章 + 并入 localPlaneSetting 删除（origin/fix/panel-overflow @2c836fc = 9722a7f + 2c836fc，基于 4f7dcae）（非作者审）
+- §251 ①（确认，读码）：dashboard.tsx 删 `degraded`，徽章只剩 运行中 / 启动失败（`failed = !running && lastError`）/ 未运行，eBPF Chip 只按 running 着色；ErrorCard 标题改为 `!running && listenerFault → 启动失败`，其余「上次错误」。`listenerFault` 注释写明只在核心停止时用、运行中的监听器故障文本来自被拒的 apply / reload / rollback（§246 放回旧配置）。折叠 / 复制 / 窄屏改动未动。
+- e2e（确认）：三条 degraded 断言改为「运行中 + 上次错误 标题 + 无 监听器故障 Chip」；窄屏溢出、折叠、展开、清除后「运行中 again」断言保留。本分支新增用例，未上 main，无需 MIGRATION。非阻断（推断）：e2e 没有「核心停止 + 监听器故障 → 启动失败」标题用例，可后补。
+- §254 localPlaneSetting 并入（确认）：api.ts 删函数，LocalPlaneStatus 注释改写；`git grep localPlaneSetting|LocalPlaneState|degraded` 在 panel/ 与 tests/panel/ 无残留。CHANGELOG 三行与行为一致，无空行断开列表。`fix/panel-local-plane-unused` 作废，不合。
+- CI（确认）：run 53190959955（2c836fc）panel / concordd / core / **build success**（含 e2e）。
+### 结论
+- **2c836fc：通过**（确认）。
