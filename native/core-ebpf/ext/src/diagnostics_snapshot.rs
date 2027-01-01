@@ -1016,8 +1016,8 @@ impl ListenerRuntime {
     /// backend (`cgroupBackendInstance`), the TC data plane (`tcDataPlaneInstance`), the
     /// self-bypass, the process tracker (when it is a `kernelRuntimeOwner`) and the shared
     /// packet-rewrite backend (`sharedBackendInstance`). The cgroup backend (K5), the TC data
-    /// plane (K4) and the shared backend (K6) report their resources; the others do not yet (R27 B
-    /// 遗留), so each present one is listed as unwired (K2).
+    /// plane (K4), the self-bypass (K7) and the shared backend (K6) report their resources; the
+    /// others do not yet (R27 B 遗留), so each present one is listed as unwired (K2).
     pub fn kernel_owners(&self) -> KernelOwners {
         let mut owners = KernelOwners::default();
         if let Some(interfaces) = &self.interfaces {
@@ -1035,8 +1035,10 @@ impl ListenerRuntime {
                 owners.wired.push(tc_owner(tc.as_ref()));
             }
         }
-        if self.self_bypass.is_some() {
-            owners.unwired.push("self_bypass");
+        // K7: diagnostics_api.go:85 `i.selfBypass`: the owner is taken here, its resources are
+        // read by the scan under its own lock (runtime_resources.go:134-145)
+        if let Some(self_bypass) = &self.self_bypass {
+            owners.wired.push(self_bypass.clone());
         }
         let tracker =
             self.process_tracker.as_ref().is_some_and(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).is_some());
@@ -1599,6 +1601,40 @@ mod tests {
         let owners = runtime(Plane(None)).kernel_owners();
         assert_eq!((owners.wired.len(), owners.unwired.len()), (1, 0));
         assert_eq!(owners.wired[0].runtime_resources(), RuntimeResources::default());
+    }
+
+    /// K7 — diagnostics_api.go:85 `i.selfBypass`; runtime_resources.go:134-145: a listener's
+    /// self-bypass is a wired owner (its own `RuntimeResources`, nothing while it holds no kernel
+    /// object) and is no longer listed as unwired.
+    #[test]
+    fn k7_self_bypass_is_a_wired_owner() {
+        let self_bypass = SelfBypass::with_kernel(
+            Box::new(core_ebpf_selfbypass::memory::MemoryKernel::default()),
+            Box::new(core_ebpf_selfbypass::procfs::SoCookie),
+            Box::new(core_ebpf_selfbypass::procfs::ProcSelfFd),
+        );
+        let r = ListenerRuntime {
+            interfaces: None,
+            workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            local_socket_assign: false,
+            shared_socket_assign: false,
+            udp: TcUdpStats::default(),
+            self_bypass: Some(Arc::new(self_bypass)),
+            sweep: None,
+            cgroup_overflow: Arc::default(),
+            cgroup_stats: None,
+            shared_udp: Default::default(),
+            cgroup: None,
+            process_tracker: None,
+            warnings: Default::default(),
+            receive: Default::default(),
+        };
+        let owners = r.kernel_owners();
+        assert_eq!((owners.wired.len(), owners.unwired.len()), (1, 0));
+        assert_eq!(owners.wired[0].runtime_resources(), RuntimeResources::default());
+        let d = inspect_kernel_owners(&CancelToken::default(), &ProdRuntimeKernel, move || r.kernel_owners());
+        assert_eq!((d.map_occupancy.status.as_str(), d.programs.len()), ("pass", 0));
+        assert!(d.programs_error.is_empty(), "{}", d.programs_error);
     }
 
     /// K1 — diagnostics_api.go:81-93 over a listener with nothing running: no owner.
