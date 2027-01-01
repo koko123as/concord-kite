@@ -14,6 +14,7 @@
 //! WATCHDOG_MAX crashes, the FAIL_MODE=closed guard and the daemon's Ebpf::cleanup went with them.
 use std::fs;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -99,6 +100,14 @@ impl Sup {
         }
         let mut child = c.spawn().map_err(|e| format!("cannot start the core: {e}"))?;
         let pid = child.id();
+        // NetProxy lifecycle.go:232-238: into the cgroup v2 root right after the launch, a failure
+        // fails the start and the process goes (failServiceStart)
+        if let Err(e) = ensure_root_cgroup(pid) {
+            let _ = child.kill();
+            let _ = child.wait();
+            log(&self.p, "watchdog", &e);
+            return Err(e);
+        }
         let _ = fs::write(p.run.join("concord.pid"), format!("{pid}\n"));
         protect_pid(pid);
         self.gen += 1;
@@ -206,6 +215,46 @@ impl Sup {
     }
 }
 
+/// NetProxy dfa0788 `internal/host/cgroup.go:10` `singBoxRootCgroupProcs`.
+pub const ROOT_CGROUP_PROCS: &str = "/sys/fs/cgroup/cgroup.procs";
+
+/// The cgroup.procs the core is moved into: the cgroup v2 root on Android, none elsewhere
+/// (cgroup.go:13-18 `runtime.GOOS != "android"`; the module's binary is a Linux musl one, so
+/// Android is told by /system/build.prop). CONCORDD_ROOT_CGROUP_PROCS (tests only): that file
+/// instead, empty for none.
+pub fn root_cgroup_procs() -> Option<PathBuf> {
+    match std::env::var_os("CONCORDD_ROOT_CGROUP_PROCS") {
+        Some(v) if v.is_empty() => None,
+        Some(v) => Some(PathBuf::from(v)),
+        None => Path::new("/system/build.prop").exists().then(|| PathBuf::from(ROOT_CGROUP_PROCS)),
+    }
+}
+
+/// cgroup.go:20-36 `moveProcessToRootCgroup`: `pid` written to `procs`; a missing file is
+/// nothing to do (no cgroup v2 root there), any other failure is the error.
+pub fn move_to_cgroup(pid: u32, procs: &Path) -> Result<(), String> {
+    use std::io::Write;
+    if pid == 0 {
+        return Err(format!("无效的核心 PID: {pid}"));
+    }
+    let mut f = match fs::OpenOptions::new().write(true).open(procs) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("打开 root cgroup 控制文件失败: {e}")),
+    };
+    f.write_all(format!("{pid}\n").as_bytes()).map_err(|e| format!("写入 root cgroup 失败: {e}"))
+}
+
+/// cgroup.go:13 `ensureSingBoxRootCgroup` with lifecycle.go:234-238's message: the core into the
+/// cgroup v2 root, so the freezer Android puts app groups under does not stop it and its eBPF
+/// setup (the self-bypass SO_MARK probe, its own cgroup hooks) runs from the root.
+pub fn ensure_root_cgroup(pid: u32) -> Result<(), String> {
+    match root_cgroup_procs() {
+        None => Ok(()),
+        Some(procs) => move_to_cgroup(pid, &procs).map_err(|e| format!("核心无法加入 root cgroup: {e}")),
+    }
+}
+
 /// The open-file limit the core runs with: `service start` sets 65535 for itself and the core it
 /// starts unsupervised; the supervised core is the daemon's child and gets it here.
 pub const CORE_NOFILE: u64 = 65535;
@@ -242,5 +291,68 @@ mod tests {
         assert_eq!(nofile_raise(32768, 1 << 20, CORE_NOFILE), Some((65535, 1 << 20)));
         assert_eq!(nofile_raise(65535, 65535, CORE_NOFILE), None);
         assert_eq!(nofile_raise(1 << 20, 1 << 20, CORE_NOFILE), None);
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("concordd-cg-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// cgroup.go:20-36 moveProcessToRootCgroup: the pid and a newline written to cgroup.procs
+    #[test]
+    fn move_to_cgroup_writes_the_pid() {
+        let d = tmp("w");
+        let procs = d.join("cgroup.procs");
+        fs::write(&procs, "").unwrap();
+        assert_eq!(move_to_cgroup(4321, &procs), Ok(()));
+        assert_eq!(fs::read_to_string(&procs).unwrap(), "4321\n");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// cgroup.go:25-27: no cgroup.procs there (no cgroup v2 root) is not an error
+    #[test]
+    fn move_to_cgroup_without_the_file_is_nothing() {
+        let d = tmp("n");
+        assert_eq!(move_to_cgroup(4321, &d.join("missing/cgroup.procs")), Ok(()));
+        assert!(!d.join("missing").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// cgroup.go:21-23, :28-30: an invalid pid and a file that cannot be opened for writing are
+    /// errors, with NetProxy's texts; ensure_root_cgroup adds lifecycle.go:235's prefix
+    #[test]
+    fn move_to_cgroup_failures_are_errors() {
+        let d = tmp("e");
+        assert_eq!(move_to_cgroup(0, &d), Err("无效的核心 PID: 0".into()));
+        let e = move_to_cgroup(4321, &d).unwrap_err();
+        assert!(e.starts_with("打开 root cgroup 控制文件失败: "), "{e}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// cgroup.go:13-18 (android only) and the test override; both read one process-wide variable,
+    /// so one test
+    #[test]
+    fn root_cgroup_procs_choice() {
+        assert_eq!(ROOT_CGROUP_PROCS, "/sys/fs/cgroup/cgroup.procs");
+        let d = tmp("c");
+        let procs = d.join("cgroup.procs");
+        fs::write(&procs, "").unwrap();
+        std::env::set_var("CONCORDD_ROOT_CGROUP_PROCS", &procs);
+        assert_eq!(root_cgroup_procs(), Some(procs.clone()));
+        assert_eq!(ensure_root_cgroup(77), Ok(()));
+        assert_eq!(fs::read_to_string(&procs).unwrap(), "77\n");
+        std::env::set_var("CONCORDD_ROOT_CGROUP_PROCS", &d);
+        assert!(ensure_root_cgroup(77)
+            .unwrap_err()
+            .starts_with("核心无法加入 root cgroup: 打开 root cgroup 控制文件失败: "));
+        std::env::set_var("CONCORDD_ROOT_CGROUP_PROCS", "");
+        assert_eq!(root_cgroup_procs(), None);
+        assert_eq!(ensure_root_cgroup(77), Ok(()));
+        std::env::remove_var("CONCORDD_ROOT_CGROUP_PROCS");
+        let android = Path::new("/system/build.prop").exists();
+        assert_eq!(root_cgroup_procs(), android.then(|| PathBuf::from(ROOT_CGROUP_PROCS)));
+        let _ = fs::remove_dir_all(&d);
     }
 }

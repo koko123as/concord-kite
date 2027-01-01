@@ -398,6 +398,9 @@ impl<'a> Svc<'a> {
             };
             if !r.starts_with("OK") {
                 self.log(&format!("ERROR: supervisor did not start the core: {r}"));
+                if let Some(e) = r.strip_prefix("ERROR ") {
+                    let _ = fs::write(self.errf(), format!("{e}\n"));
+                }
                 return false;
             }
             if !nonempty(&self.pidf()) {
@@ -425,7 +428,15 @@ impl<'a> Svc<'a> {
                 });
             }
             match c.spawn() {
-                Ok(ch) => {
+                Ok(mut ch) => {
+                    // as the supervisor does (NetProxy lifecycle.go:232-238 ensureSingBoxRootCgroup)
+                    if let Err(e) = crate::supervisor::ensure_root_cgroup(ch.id()) {
+                        let _ = ch.kill();
+                        let _ = ch.wait();
+                        self.log(&format!("ERROR: {e}"));
+                        let _ = fs::write(self.errf(), format!("{e}\n"));
+                        return false;
+                    }
                     let _ = fs::write(self.pidf(), format!("{}\n", ch.id()));
                     protect_pid(ch.id());
                 }

@@ -144,6 +144,22 @@ fn curl_code(url: &str) -> String {
     run(Command::new("curl").args(["-s", "-o", "/dev/null", "-w", "%{http_code}", url])).out
 }
 
+/// processes whose command line starts with `prog run` (the core, however it was started)
+fn procs_running(prog: &str) -> usize {
+    let pat = format!("{prog} run");
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())))
+        .filter(|e| {
+            let cl = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+            let st = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
+            String::from_utf8_lossy(&cl).replace('\0', " ").starts_with(&pat) && !st.contains(") Z ")
+        })
+        .count()
+}
+
 #[test]
 fn service() {
     need(&["curl"]);
@@ -515,9 +531,22 @@ fn service() {
     // core directly through the test-only CONCORD_NO_SUPERVISE): started and stopped through it
     s.setenv("CONCORD_NO_SUPERVISE", None);
     s.ini("WEB_AUTO_START", "1");
+    // NetProxy lifecycle.go:232-238 ensureSingBoxRootCgroup: the supervisor moves the core it
+    // starts into the cgroup v2 root (here a stand-in cgroup.procs; the daemon inherits the
+    // variable from the `service start` that starts it)
+    let procs = s.t.join("cgroup.procs");
+    write(&procs, "");
+    s.setenv("CONCORDD_ROOT_CGROUP_PROCS", Some(&procs.display().to_string()));
     s.case("service start (supervised)", |s| s.svc(&["start"]));
+    let core_pid = read(d.join("run/concord.pid")).trim().to_string();
+    c.check(
+        !core_pid.is_empty() && read(&procs) == format!("{core_pid}\n"),
+        "supervised core moved into the root cgroup (its pid written to cgroup.procs)",
+        format!("cgroup.procs {:?}, core pid {core_pid:?}", read(&procs)),
+    );
     s.case("service stop (supervised)", |s| s.svc(&["stop"]));
     s.web(&["stop"]);
+    s.setenv("CONCORDD_ROOT_CGROUP_PROCS", None);
     s.setenv("CONCORD_NO_SUPERVISE", Some("1"));
     s.ini("WEB_AUTO_START", "0");
 
@@ -531,6 +560,40 @@ fn service() {
         "output matches the golden recorded from the old scripts",
         "output differs from the golden:",
     );
+
+    // ---- NetProxy ensureSingBoxRootCgroup (host/cgroup.go:13-36, lifecycle.go:232-238) on the
+    // unsupervised path: the core's pid goes into cgroup.procs; a cgroup.procs that cannot be
+    // written fails the start and no core is left running. Outside the golden transcript.
+    let procs = s.t.join("cgroup.procs");
+    write(&procs, "");
+    s.setenv("CONCORDD_ROOT_CGROUP_PROCS", Some(&procs.display().to_string()));
+    let r = s.svc(&["start"]);
+    let core_pid = read(d.join("run/concord.pid")).trim().to_string();
+    c.check(
+        r.rc == 0 && !core_pid.is_empty() && read(&procs) == format!("{core_pid}\n"),
+        "core moved into the root cgroup (unsupervised start)",
+        format!("rc {} cgroup.procs {:?} pid {core_pid:?}", r.rc, read(&procs)),
+    );
+    s.svc(&["stop"]);
+    // a directory cannot be opened for writing: the start fails
+    let bad = s.t.join("cgroup-dir");
+    mkdirs(&bad);
+    s.setenv("CONCORDD_ROOT_CGROUP_PROCS", Some(&bad.display().to_string()));
+    let r = s.svc(&["start"]);
+    sleep(0.3);
+    let le = read(d.join("run/last_error"));
+    c.check(
+        r.rc == 1 && !s.core_up() && le.starts_with("核心无法加入 root cgroup: 打开 root cgroup 控制文件失败: "),
+        "root cgroup failure fails the start, no core left, last_error says why",
+        format!("rc {} up {} last_error {le:?} out {}", r.rc, s.core_up(), r.out),
+    );
+    c.check(
+        procs_running(&d.join("bin/concord").display().to_string()) == 0,
+        "root cgroup failure: the launched core was killed",
+        "a core process is left",
+    );
+    s.setenv("CONCORDD_ROOT_CGROUP_PROCS", None);
+    rm(d.join("run/last_error"));
 
     // ---- the daemon has no watcher process (new: nothing to record). These checks replace the
     // r9 guard's seven (restart after SIGKILL, back-off wake-up, one guard only): serve is started
