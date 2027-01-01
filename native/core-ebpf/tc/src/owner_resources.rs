@@ -1,5 +1,5 @@
-//! The TC owner's `RuntimeResources` (R28 c1): what the TC data plane holds, handed to the
-//! kernel-runtime inspection ([`crate::runtime_resources`]).
+//! The kernel-runtime owners' `RuntimeResources` (R28 c1: TC, cgroup, shared; c1b: self-bypass):
+//! what each owner holds, handed to the kernel-runtime inspection ([`crate::runtime_resources`]).
 //!
 //! sing-ebpf @57b271b `internal/core/runtime_resources.go::{add (32-60), TCBackend.RuntimeResources
 //! (68-79), TCBackend.DeliveryResources (81-98)}`, `runtime/api.go::tcDataPlane.RuntimeResources
@@ -27,6 +27,9 @@
 //! | SH2 | a closed shared backend (no runtime) reports nothing, no error | runtime_resources.go:117 |
 //! | SH3 | the shared data plane: its backend's resources (`sharedBackendInstance()`), nothing without a backend | diagnostics_api.go:90-92; runtime_resources.go:112-114 |
 //! | SH4 | the aya shared runtime keeps `runtimeState.mapMetadata` as loaded (`shared_map_metadata` of its inputs) and reports only loaded programs | shared_network_backend.go:287, 355; runtime_resources.go:118 |
+//! | SB1 | the self-bypass: its programs (one per held cgroup link) and its maps `sockets` = `selfBypassMapMetadata` (runtime, admission-critical, socket metadata), `storage` = runtime; a nil (-1) program or map is skipped; info errors joined | runtime_resources.go:134-145, 34-36, 48-50; map_occupancy.go:123-127 |
+//! | SB2 | the self-bypass is a kernel-runtime owner (`i.selfBypass`), read under its own lock | diagnostics_api.go:85; kernel_runtime_adapter.go:14-16; runtime_resources.go:138-139 |
+//! | SB3 | over the kernel: a userspace self-bypass reports its created `sockets` map by id with `selfBypassMapMetadata`, no program; closed, nothing | runtime_resources.go:134-145; self_bypass.go:1736-1766 |
 //!
 //! Decisions (参考 + 理由):
 //! - The Go runtime keeps `programs` as an index-addressed slice with nils; here the runtime's
@@ -39,10 +42,21 @@
 //!   (its only lock), so the ext layer reads the resources under that lock and inspects them
 //!   after releasing it (diagnostics_api.go:78-94: "enumerate only those IDs outside the
 //!   lifecycle lock" — the map scans stay outside).
+//! - SelfBypass (R28 c1b): Go keeps `b.programs` beside `b.links`; this port keeps each program
+//!   inside the cgroup link that attached it (`CgroupLink::program_fd`), so the programs are the
+//!   held links' programs. Go's `closeHooks` nils a link whose close completed but keeps every
+//!   program until all links closed (self_bypass.go:1742-1763); here a completed link drops its
+//!   program at once, so after a partially failed close only the still-held links' programs are
+//!   reported (参考 self_bypass.go:1736-1766; 理由: the port has no separate program slot, and
+//!   the window is a failed legacy detach being retried — 推断 unobservable in practice).
+//!   The infos are read inside `SelfBypass::with_runtime_fds`, under the self-bypass's own read
+//!   lock, as Go reads them under `b.access.RLock()` (runtime_resources.go:138-139); the ext
+//!   layer takes the owner (its `Arc`) and the scan reads it later, as for the cgroup backend.
 
 use std::collections::BTreeMap;
 
 use core_ebpf_loader::plan::MapMetadata;
+use core_ebpf_selfbypass::self_bypass::{SelfBypass, SelfBypassRuntimeFds};
 
 use crate::backend::TcBackend;
 use crate::delivery_hooks::{IsolatedHooks, Owned};
@@ -137,6 +151,55 @@ pub fn plane_resources(backend: Option<&TcBackend>, delivery: Option<&IsolatedHo
         resources.merge(backend.delivery_resources(&hooks.netkit_programs, hooks.private_lookup.as_ref()));
     }
     resources
+}
+
+/// SB1: runtime_resources.go:140-143, the self-bypass maps' metadata by name.
+pub fn self_bypass_metadata() -> BTreeMap<String, MapMetadata> {
+    BTreeMap::from([("sockets".to_owned(), MapMetadata::SELF_BYPASS), ("storage".to_owned(), MapMetadata::RUNTIME)])
+}
+
+/// SB1: runtime_resources.go:140 `r.add(b.programs, {"sockets": b.sockets, "storage":
+/// b.storage}, …)`: each held program's info and each map's by its name; a `-1` descriptor is
+/// Go's nil, skipped (runtime_resources.go:34-36, 48-50).
+pub fn self_bypass_infos(
+    fds: &SelfBypassRuntimeFds,
+    program_info: impl Fn(i32) -> ProgramInfo,
+    map_info: impl Fn(i32) -> MapInfo,
+) -> OwnerInfos {
+    let maps = [("sockets", fds.sockets), ("storage", fds.storage)];
+    OwnerInfos {
+        programs: fds.programs.iter().filter(|&&fd| fd >= 0).map(|&fd| program_info(fd)).collect(),
+        maps: maps.into_iter().filter(|&(_, fd)| fd >= 0).map(|(name, fd)| (name.to_owned(), map_info(fd))).collect(),
+    }
+}
+
+/// SB1: runtime_resources.go:134-145 past `b.access.RLock()`.
+pub fn self_bypass_resources(
+    fds: &SelfBypassRuntimeFds,
+    program_info: impl Fn(i32) -> ProgramInfo,
+    map_info: impl Fn(i32) -> MapInfo,
+) -> RuntimeResources {
+    let mut r = RuntimeResources::default();
+    add_owner_infos(&mut r, self_bypass_infos(fds, program_info, map_info), &self_bypass_metadata());
+    r
+}
+
+/// SB2: diagnostics_api.go:85 `i.selfBypass` is a `kernelRuntimeOwner`; the infos are read by
+/// descriptor while the self-bypass's read lock keeps them open.
+impl crate::runtime_resources::KernelRuntimeOwner for SelfBypass {
+    fn runtime_resources(&self) -> RuntimeResources {
+        use crate::runtime_resources_prod::{map_info_by_fd, program_info_by_fd};
+        use std::os::fd::BorrowedFd;
+        self.with_runtime_fds(|fds| {
+            self_bypass_resources(
+                fds,
+                // SAFETY: `with_runtime_fds` runs this under the self-bypass's read lock, which
+                // keeps every descriptor it handed out (>= 0) open until it returns
+                |fd| program_info_by_fd(unsafe { BorrowedFd::borrow_raw(fd) }),
+                |fd| map_info_by_fd(unsafe { BorrowedFd::borrow_raw(fd) }),
+            )
+        })
+    }
 }
 
 #[cfg(test)]

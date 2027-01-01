@@ -116,6 +116,11 @@ pub trait CgroupLink: Send + Sync {
     fn legacy_fallback_error(&self) -> Option<String> {
         None
     }
+    /// The attached program's kernel FD (the Go `b.programs` slot this link keeps attached),
+    /// `-1` when it holds none (Go's nil slot): runtime_resources.go:134-145 reads its info.
+    fn program_fd(&self) -> i32 {
+        -1
+    }
 }
 
 /// cgroup_attachment.go::cgroupProgramLinkCloseComplete
