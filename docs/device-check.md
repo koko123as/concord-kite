@@ -442,6 +442,75 @@ dmesg / avc、`tc filter`、`/sys/fs/bpf`、模块日志、生成配置（secret
 
 结果表：每次运行的 `emulator-api<N>` 产物里 `results.md`（PASS / FAIL / SKIP + 说明），也写进该 job 的 Summary。
 
+### 8b-1. 结果（r30，RESERVED6 修复后的首次全绿）
+
+被测头 `59f826b` = integrate `cb74707` + RESERVED6 修复（`wip/feat/r29-c3-reserved6@2f98e2a`）+ 接管诊断驱动
+（本分支的两个 `tests/emulator/drive.py` 提交）。表由 `results.json` 生成（API 34 与 API 30 各一份，说明列取 API 34）。
+
+结论（均为确认，出自该 run 的 `emulator-api34` / `emulator-api30` 产物）：
+- **接管 uid 2000：PASS**。修复前（run 53159418900，同一驱动，无 RESERVED6 修复）FAIL，`seen=False`；修复后请求以
+  `inbound=kite-ebpf` 出现在核心 `/connections`。`takeover-diag.json` 中 IPv4 的三项（静态 curl uid 2000 / uid 0、
+  Chrome 直连 IPv4 字面量）均为 true，证实 `::ffff:0:0/96` 写进 kite-bypass 后被还原成 `0.0.0.0/0`、IPv4 全部绕过
+  核心的缺陷已消除。
+- `uid=0`：未开进程追踪时核心不带 uid，与上游 lifecycle_start.go:411/452 一致，不是缺陷。
+- `toybox nc as uid 2000` 为 false：nc rc=0、输出为空，`/connections` 轮询（1 秒一次）未看到；可能是短连接在轮询前已
+  关闭，也可能 nc 未真正连上（推断，未定位）。它只是诊断项，不计入结果。
+- 本头不含 icmp-follow，所以 S1-19 仍是旧的「reply 被拒」项。批 72 的组合（icmp-follow `385dd8d` + RESERVED6
+  `2f98e2a`，`wip/ci/c1-emu-2@b836c0b`）另跑 run 53161859622：API 34 PASS 28 / FAIL 0 / SKIP 4 / KNOWN 1，接管
+  uid 2000 PASS，S1-19 reply 加载 `sb_icmp_local`、核心日志无 ICMP echo reply 错误、改回 off 后卸下，PASS。
+- API 30（5.4）FAIL 12 项都源于 `probe eBPF kernel capabilities: 1 required failure(s)`，listener kite-ebpf 起不来
+  （TC 的 `bpf_sk_assign` 缺失），job 为 continue-on-error，run 结论 success。
+
+**运行**：emulator run [53160540862](https://github.com/koko123as/concord-kite/actions/runs/53160540862)，头 `59f826b`。
+API 34（主测）：PASS 28 / FAIL 0 / SKIP 4 / KNOWN 1；API 30（continue-on-error）：PASS 17 / FAIL 12 / SKIP 4 / KNOWN 0。
+
+| 项 | API 34 | API 30 | API 34 说明 |
+|---|---|---|---|
+| install | PASS | PASS | - Installing Concord TProxy to /data/adb/concord - Generated the panel password (/data/adb/concord/token) - P… |
+| boot: panel backend up (service.sh -> concordd boot, WEB_AUTO_START) | PASS | PASS | (200, {'running': False, 'pid': 0, 'version': 'v0.1.1+3-r9-fix3', 'dataplane': 'ebpf', 'controllerPort': 9090… |
+| S1-4 配置 → 添加（URL） | PASS | PASS | 200 {'ok': True, 'id': 'pb6644c68', 'apply': {'state': 'SAVED', 'message': '核心未运行，启动时生效'}} |
+| S1-4 配置 → 同步 / 更新 | PASS | PASS | select 200; update 200 {'ok': True, 'apply': {'state': 'SAVED', 'message': '核心未运行，启动时生效'}} |
+| S1-4 配置 → 全部更新 | PASS | PASS | 200 {'ok': True, 'apply': {'state': 'SAVED', 'message': '核心未运行，启动时生效'}} |
+| eBPF 入站：默认 EBPF_NETWORK=tcp udp 启动 | PASS | FAIL | 200; no listener error |
+| 设置：EBPF_NETWORK=tcp（其余各项在 TCP 下跑） | PASS | PASS | EBPF_NETWORK="tcp" |
+| Q-G 核心 listener 端口被占时 a=core start 的应答 | PASS | PASS | HTTP 500 {'ok': False, 'error': '[2027-01-01 15:59:15] ERROR: the core started but its listeners did not: Sta… |
+| S1-1 仪表盘 → 电源（启动） | PASS | FAIL | 200 {'ok': True, 'status': 'running pid 4442', 'message': '[2027-01-01 15:59:17] core started (pid 4442) [202… |
+| S1-2 关于 → 重启核心 | PASS | FAIL | 200 {'ok': True, 'status': 'running pid 4752', 'message': '[2027-01-01 15:59:18] core stopped [2027-01-01 15:… |
+| eBPF: TC programs attached after the start (socket_assign) | PASS | FAIL | see ebpf-state.txt |
+| 接管: uid 2000 的 HTTP 请求出现在核心 /connections（本机 eBPF 入站） | PASS | FAIL | speed.cloudflare.com=162.159.140.220 seen=True inbound=kite-ebpf uid=0 host=speed.cloudflare.com curl=rc=28 2… |
+| S1-3 出站模式 规则→全局→直连→规则 | PASS | FAIL | global:204:global direct:204:direct rule:204:rule |
+| S1-5 代理集合 → 更新（HTTP） | PASS | FAIL | 204 {} |
+| S1-6 组 → 闪电（全部不通：504 all proxies timeout，面板记超时） | PASS | FAIL | 504 {'message': 'get delay: all proxies timeout'} |
+| S1-6 组 → 闪电（含 DIRECT：有延迟值） | PASS | FAIL | 200 {'DIRECT': 66} |
+| S1-14 策略组图标 | PASS | PASS | 200 <PNG 数据> |
+| S1-7 网络 → 开关 / DNS 模式（保存 + 应用） | PASS | PASS | EBPF_LOCAL_IPV6=0 -> 200 {'ok': True, 'changed': 'EBPF_LOCAL_IPV6', 'message': '', 'apply': {'state': 'OK', '… |
+| S1-8 绕过排除 填值后清空（F1） | PASS | PASS | EBPF_LOCAL_BYPASS_EXCLUDE=10.0.0.0/8 -> 200 {'ok': True, 'changed': 'EBPF_LOCAL_BYPASS_EXCLUDE', 'message': '… |
+| S1-19 UDP 分片 开→关（生成配置含 udp-fragment） | PASS | PASS | gen count=1; EBPF_UDP_FRAGMENT=1 -> 200 {'ok': True, 'changed': 'EBPF_UDP_FRAGMENT', 'message': '', 'apply': … |
+| S1-19 FakeIP ICMP=reply 被拒（本构建无 ICMP 回应程序） | PASS | FAIL | EBPF_FAKEIP_ICMP=reply -> 200 {'ok': True, 'changed': 'EBPF_FAKEIP_ICMP', 'message': '', 'apply': {'state': '… |
+| S1-18 上游 DNS 清空（P1） | PASS | PASS | DNS_UPSTREAMS= -> 200 {'ok': True, 'changed': 'DNS_UPSTREAMS', 'message': '', 'apply': {'state': 'OK', 'messa… |
+| S1-9 访问控制（代理名单含一个应用，生成配置带其 uid） | PASS | PASS | apps 200 (200 with own uid); com.google.android.trichromelibrary_567263637 uid=10149; include-uid=['"include-… |
+| S1-10 资源 → 更新国内网段（真实下载） | PASS | PASS | 200 {'ok': True, 'message': 'kite-cn 网段已是最新'} |
+| S1-11 诊断 | PASS | PASS | 200 (diag.txt) |
+| S1-11 eBPF 诊断 | KNOWN | FAIL | 422: report shown, 失败 0 项, unconfirmed: selected TC eBPF object (tools status has no objects: tools/src/lib.r… |
+| S1-12 更新 → 检查（升级不测：无发布） | PASS | PASS | 200 {'module': {'installed': 'v0.1.1+3-r9-fix3', 'latest': 'v0.1.1+3-r9-fix3', 'available': False}} |
+| S1-16 模块动作按钮 action.sh（运行时点→停，再点→启） | PASS | FAIL | True->False->True; ] core stopped stopped panel running pid 3306 on 127.0.0.1:9091 Panel: http://127.0.0.1:90… |
+| S1-1 电源（停止）：核心退出、TC 程序卸下 | PASS | PASS | 200 {'ok': True, 'status': 'stopped', 'message': '[2027-01-01 16:02:07] core stopped '}; tc bpf filters left=0 |
+| S1-13 开机自启（重启手机） | SKIP | SKIP | 需要 Magisk/KernelSU 的 late_start service；本 AVD 只有 adb root，没有模块管理器执行 service.sh |
+| S1-15 KernelSU 页两个按钮 | SKIP | SKIP | 没有 KernelSU 管理器（webroot 由管理器加载） |
+| S1-17 配置卡更新在应用失败时（F2） | SKIP | SKIP | 面板 UI 行为，e2e 已用桩覆盖；本驱动只调 API |
+| S1-12 升级 | SKIP | SKIP | 没有可升级的发布版本（不打 tag / 不发版） |
+
+接管诊断（API 34 `takeover-diag.json`，是否出现在核心 /connections）：
+
+| 请求 | 到达核心 |
+|---|---|
+| static curl as uid 2000 | True |
+| static curl as uid 0 | True |
+| static curl as uid 2000 over IPv6 | True |
+| toybox nc as uid 2000 (bionic, netd fwmark) | False |
+| Chrome (app uid, VIEW intent) | True |
+| Chrome to an IPv4 literal | True |
+
 ## 9. 记录表（每台机一份，填完贴回 handoff / PR）
 
 | 项 | 机型 / Android / 内核 / root 方案 | 结果（通过 / 失败 / 不适用） | 关键输出或报错（含 avc） | 日志 |
