@@ -205,6 +205,14 @@ impl CgroupLink for MemoryLink {
     fn mechanism(&self) -> &'static str {
         self.mechanism
     }
+    /// A fake descriptor per attached program (`200 + id`), none once closed.
+    fn program_fd(&self) -> i32 {
+        if self.closed {
+            -1
+        } else {
+            200 + self.id as i32
+        }
+    }
 }
 
 /// One attached program as the simulated kernel sees it.
