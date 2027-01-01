@@ -60,7 +60,7 @@ use std::path::PathBuf;
 
 use aya::maps::{Map, MapData};
 use aya::programs::Program;
-use core_ebpf_loader::plan::{tc_maps, TcMapInputs};
+use core_ebpf_loader::plan::{tc_map_metadata, tc_maps, MapMetadata, TcMapInputs};
 use core_ebpf_loader::rewrite::BPF_MAP_TYPE_ARRAY;
 use core_ebpf_loader::{LoadError, MapOverride, Plan, ProgramSelection, Replacement};
 use core_ebpf_maps::MapFd;
@@ -305,6 +305,8 @@ pub struct AyaTcMaps {
     /// B7K: what a later load over these maps needs (`None`: the loader had no
     /// [`crate::aya_later::AyaLaterLoads`], the later loads keep the NL4 / LP2 defaults).
     later: Option<std::sync::Arc<crate::aya_later::LaterContext>>,
+    /// RT2: `mapMetadataFromOverrides(mapOverrides)` of the attempt's inputs (tc.go:417).
+    metadata: BTreeMap<String, MapMetadata>,
 }
 
 impl AyaTcMaps {
@@ -349,6 +351,31 @@ impl AyaTcMaps {
     /// (B7K K5) is no longer its set's.
     pub fn program(&self, kernel_name: &str) -> Option<&Program> {
         self.programs.iter().rev().filter(|p| p.names.contains(&kernel_name)).find_map(|p| p.ebpf.program(kernel_name))
+    }
+
+    /// RT2: runtime_resources.go:75 `add(b.runtime.programs, b.runtime.maps, …)`'s infos: the
+    /// programs still in use of every loaded set, and every map of the attempt by C name (the
+    /// external self-bypass ones included, as `b.runtime.maps` holds them, tc.go:513-524).
+    pub fn runtime_infos(&self) -> crate::owner_resources::OwnerInfos {
+        use crate::runtime_resources_prod::{map_info_by_fd, program_info_by_fd};
+        let mut infos = crate::owner_resources::OwnerInfos::default();
+        for set in &self.programs {
+            for name in &set.names {
+                // RT5: a program the set does not hold (or not loaded) is Go's nil slot
+                if let Some(fd) = set.ebpf.program(name).and_then(|p| p.fd().ok()) {
+                    infos.programs.push(program_info_by_fd(fd.as_fd()));
+                }
+            }
+        }
+        for (name, fd) in &self.maps {
+            infos.maps.push((name.clone(), map_info_by_fd(fd.as_fd())));
+        }
+        infos
+    }
+
+    /// RT2: `b.runtime.mapMetadata`.
+    pub fn map_metadata(&self) -> &BTreeMap<String, MapMetadata> {
+        &self.metadata
     }
 
     pub(crate) fn maps_by_name(&self) -> &BTreeMap<String, OwnedFd> {
@@ -423,6 +450,13 @@ impl TcObjects for AyaTcObjects {
             m.close();
         }
         Ok(())
+    }
+    /// RT2/RT3: a closed runtime holds nothing.
+    fn runtime_infos(&self) -> crate::owner_resources::OwnerInfos {
+        self.0.as_ref().map(AyaTcMaps::runtime_infos).unwrap_or_default()
+    }
+    fn map_metadata(&self) -> BTreeMap<String, MapMetadata> {
+        self.0.as_ref().map(|m| m.map_metadata().clone()).unwrap_or_default()
     }
     fn program_fd(&self, kernel_name: &str) -> Option<i32> {
         use std::os::fd::AsRawFd;
@@ -531,7 +565,8 @@ impl TcObjectLoader for AyaTcLoader<'_> {
                 loads: loads.clone(),
             })
         });
-        Ok(AyaTcMaps { maps, external, programs: Vec::new(), later })
+        let metadata = tc_map_metadata(&self.map_inputs);
+        Ok(AyaTcMaps { maps, external, programs: Vec::new(), later, metadata })
     }
 
     fn load_programs(
@@ -566,7 +601,7 @@ impl AyaTcMaps {
         maps: BTreeMap<String, OwnedFd>,
         later: Option<std::sync::Arc<crate::aya_later::LaterContext>>,
     ) -> Self {
-        Self { maps, external: Vec::new(), programs: Vec::new(), later }
+        Self { maps, external: Vec::new(), programs: Vec::new(), later, metadata: BTreeMap::new() }
     }
 }
 

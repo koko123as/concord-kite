@@ -213,6 +213,12 @@ pub trait TcRuntime: TcDataPlaneOps + Send {
     fn tc_diagnostics(&self) -> crate::tc_diagnostics::TcDiagnostics {
         crate::tc_diagnostics::TcDiagnostics::default()
     }
+    /// RT1/DP1 ([`crate::owner_resources`]): runtime/api.go:55-72 `RuntimeResources`. The default
+    /// is the empty set the test runtimes answer (sing-box inbound_lifecycle_test.go:265-267);
+    /// both production runtimes implement it.
+    fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        crate::runtime_resources::RuntimeResources::default()
+    }
 }
 
 /// D11: lifecycle_resources.go:204-217 `closeTakenTCDataPlane`: `Ok(())` with the slot empty, or
@@ -347,6 +353,10 @@ impl TcRuntime for UnstartedTcRuntime<Arc<TcBackend>> {
     fn tc_diagnostics(&self) -> crate::tc_diagnostics::TcDiagnostics {
         unstarted_tc_diagnostics(self.backend.as_deref().map(crate::tc_diagnostics::BackendSnapshot::of))
     }
+    /// RT1/DP1: `newUnstartedTCRuntime(backend)` has no delivery link, so only the backend's.
+    fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        crate::owner_resources::plane_resources(self.backend.as_deref(), None)
+    }
     fn close(&mut self) -> Result<(), TcError> {
         self.close_backend()
     }
@@ -361,6 +371,14 @@ impl TcRuntime for crate::dataplane_prod::ProdTcDataPlane {
     }
     fn tc_diagnostics(&self) -> crate::tc_diagnostics::TcDiagnostics {
         crate::dataplane_prod::ProdTcDataPlane::tc_diagnostics(self)
+    }
+    /// RT1/DP1: the backend's, then the current delivery link's (`d.delivery`, not the retired).
+    fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        let parts = &self.plane.parts;
+        crate::owner_resources::plane_resources(
+            parts.backend.as_ref().map(|b| &*b.0),
+            parts.delivery.as_ref().map(|d| &d.link.hooks),
+        )
     }
     fn close(&mut self) -> Result<(), TcError> {
         crate::dataplane_prod::ProdTcDataPlane::close(self)

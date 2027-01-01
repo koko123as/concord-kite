@@ -48,6 +48,15 @@ use core_ebpf_selfbypass::selection::{BackendSelection, BackendSelections};
 /// leaving an externally supplied self-bypass map / storage to its owner.
 pub trait TcObjects: Send {
     fn close(&mut self, external_self_map: bool, external_self_storage: bool) -> Result<(), TcError>;
+    /// RT2 ([`crate::owner_resources`]): `b.runtime.programs` / `b.runtime.maps` as
+    /// `RuntimeResources` reads them (runtime_resources.go:75); nothing by default (test objects).
+    fn runtime_infos(&self) -> crate::owner_resources::OwnerInfos {
+        crate::owner_resources::OwnerInfos::default()
+    }
+    /// RT2/RD2: `b.runtime.mapMetadata` (tc.go:417 `mapMetadataFromOverrides(mapOverrides)`).
+    fn map_metadata(&self) -> std::collections::BTreeMap<String, core_ebpf_loader::plan::MapMetadata> {
+        std::collections::BTreeMap::new()
+    }
     /// A loaded program's descriptor by kernel name (`runtime.programs[index].FD()`), `None` when
     /// the object did not load it.
     fn program_fd(&self, _kernel_name: &str) -> Option<i32> {
@@ -244,6 +253,31 @@ impl TcBackend {
         let g = self.lock();
         let objects = g.objects.as_ref().ok_or_else(TcError::closed)?;
         crate::tc_stats::read_tc_stats(|index| objects.tc_stat(index))
+    }
+
+    /// RT2/RT3/RT6: runtime_resources.go:68-79 `RuntimeResources` under `access`: the runtime's
+    /// programs and maps with its map metadata; a closed backend (no runtime) nothing. The ICMP
+    /// echo-reply backend (`b.icmpEchoReply`, merged at :77) is never loaded by this port, so
+    /// its share is empty.
+    pub fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        let g = self.lock();
+        let mut r = crate::runtime_resources::RuntimeResources::default();
+        if let Some(objects) = g.objects.as_ref() {
+            crate::owner_resources::add_owner_infos(&mut r, objects.runtime_infos(), &objects.map_metadata());
+        }
+        r.merge(crate::runtime_resources::RuntimeResources::default());
+        r
+    }
+
+    /// RD1–RD3: runtime_resources.go:84-98 `DeliveryResources` under `access`.
+    pub fn delivery_resources(
+        &self,
+        netkit_programs: &[crate::delivery_hooks::Owned],
+        lookup: Option<&crate::delivery_hooks::Owned>,
+    ) -> crate::runtime_resources::RuntimeResources {
+        let g = self.lock();
+        let metadata = g.objects.as_ref().map(|o| o.map_metadata());
+        crate::owner_resources::delivery_resources(netkit_programs, lookup, metadata.as_ref())
     }
 
     /// tc.go:660-673 `IsClosed`

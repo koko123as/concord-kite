@@ -445,3 +445,47 @@ fn hp2_hp4_netkit_links_with_the_aya_loaded_programs() {
         n.close().unwrap();
     });
 }
+
+/// RT2/RD1/RD2 in the kernel (`crate::owner_resources`; runtime_resources.go:32-60, 75, 84-97;
+/// tc.go:417): the runtime reports every loaded program with its kernel id and every map of the
+/// attempt by C name with its id, its metadata is `tc_map_metadata` of the attempt's inputs; a
+/// netkit program reports itself; the private lookup collection reports its program and its maps
+/// under their C names, `private_control_map` with the runtime's `tc_control` id; once closed a
+/// netkit program reports nothing.
+#[test]
+#[ignore]
+fn rt2_rd2_runtime_and_delivery_infos_over_the_kernel() {
+    if !privileged() {
+        return;
+    }
+    let fs = BpfFs::mount();
+    let maps = runtime(&fs);
+    let infos = maps.runtime_infos();
+    let programs: Vec<_> =
+        infos.programs.iter().map(|p| p.clone().unwrap().expect("a loaded program has an id")).collect();
+    let mut names: Vec<&str> = programs.iter().map(|p| p.name.as_str()).collect();
+    names.sort_unstable();
+    let mut want = maps.program_names();
+    want.sort_unstable();
+    assert_eq!(names, want);
+    let by_name: BTreeMap<String, u32> =
+        infos.maps.iter().map(|(n, m)| (n.clone(), m.clone().unwrap().expect("a map has an id").0)).collect();
+    assert_eq!(by_name.keys().collect::<Vec<_>>(), maps.maps_by_name().keys().collect::<Vec<_>>());
+    assert_eq!(by_name["tc_control"], runtime_map_id(&maps, "tc_control"));
+    assert_eq!(maps.map_metadata(), &core_ebpf_loader::plan::tc_map_metadata(&inputs()));
+
+    let mut netkit = load_native_programs(&maps, false, &netkit_delivery_selections(false, false)).unwrap();
+    let p = netkit[0].runtime_infos().programs.remove(0).unwrap().unwrap();
+    assert_eq!((p.id, p.name.as_str()), (prog_info(netkit[0].fd()).0, "sb_nk_deliver"));
+    netkit[0].close().unwrap();
+    assert!(netkit[0].runtime_infos().programs.is_empty(), "a closed program is nil");
+
+    let lookup = Box::new(load_private_lookup_collection(&maps).unwrap()).into_owned();
+    let l = lookup.runtime_infos();
+    let lp: Vec<_> = l.programs.iter().map(|p| p.clone().unwrap().unwrap().name).collect();
+    assert_eq!(lp, vec![PRIVATE_LOOKUP_PROGRAM.to_owned()]);
+    let lm: BTreeMap<String, u32> = l.maps.iter().map(|(n, m)| (n.clone(), m.clone().unwrap().unwrap().0)).collect();
+    assert_eq!(lm["private_control_map"], runtime_map_id(&maps, "tc_control"));
+    assert_eq!(lm["private_listeners"], runtime_map_id(&maps, "tc_listener_sockets"));
+    assert!(lm.contains_key("private_entry_map"), "{lm:?}");
+}
