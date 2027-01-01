@@ -142,7 +142,6 @@ export const proxyDelay = (name: string, url = TEST_URL) =>
 export const groupDelay = (group: string, url = TEST_URL) =>
   req<Record<string, number>>('GET', `/group/${enc(group)}/delay?url=${enc(url)}&timeout=${TEST_TIMEOUT}`);
 export const getConfigs = () => req<{ mode: string; 'log-level'?: string }>('GET', '/configs');
-export const getConnections = () => req<ConnSnapshot>('GET', '/connections');
 export const closeConnection = (id: string) => req('DELETE', `/connections/${enc(id)}`);
 export const closeAllConnections = () => req('DELETE', '/connections');
 export const getRules = () => req<{ rules: Rule[] }>('GET', '/rules');
@@ -207,5 +206,3 @@ export function lastDelay(p?: Proxy): number | undefined {
   if (!h || !h.length) return undefined;
   return h[h.length - 1].delay;
 }
-
-export const GROUP_TYPES = new Set(['Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Relay', 'Smart']);
