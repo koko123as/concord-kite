@@ -21,6 +21,7 @@ pub mod diagnostics_snapshot;
 pub mod diagnostics_tc_extra;
 pub mod executor;
 pub mod factory;
+pub mod fake6;
 pub mod fakeip_icmp_route;
 pub mod interfaces;
 pub mod listener;

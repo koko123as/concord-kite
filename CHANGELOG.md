@@ -2,6 +2,10 @@
 
 ## 未发布（r10 之后）
 
+### eBPF 入站
+- 本机数据平面为 cgroup 时，生成的 `local.bypass-mark` 不再自动加入 ROUTING_MARK（只写 `EBPF_LOCAL_BYPASS_MARK`），与 NetProxy 一致。此前 Android 15+ 上 cgroup 数据平面必然报「cgroup bypass mark requires bpf_getsockopt(SO_MARK) … attach cgroup SO_MARK probe: Operation not permitted」，监听器起不来。
+- 假 IPv6（`local.fake6`）由核心真正建拆：cgroup 数据平面下创建 dummy 网卡 concord6、假地址与每个无真实 IPv6 的上行网络表里的默认路由，切网时重算，关闭时拆除。此前核心只校验该字段、从未创建 concord6，假 IPv6 一直不生效。socket_assign 下暂不应用（核心日志一条 warn）。
+
 ### 面板
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。
 
