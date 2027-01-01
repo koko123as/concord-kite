@@ -261,3 +261,81 @@ fn dp1_plane_appends_the_delivery_to_the_backend() {
     // without a current delivery link only the backend's
     assert_eq!(plane_resources(Some(&b), None), b.runtime_resources());
 }
+
+// ---- CG ----
+
+/// `cgroupRuntime`: fixed infos and metadata; the close steps succeed.
+struct CgroupRuntime(Objects);
+
+impl crate::cgroup_lifecycle::CgroupRuntimeClose for CgroupRuntime {
+    fn close_release_reader(&mut self) -> Option<Result<(), String>> {
+        None
+    }
+    fn detach_programs(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close_objects(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close_file(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close_slot(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl core_ebpf_config::cgroup_network::CgroupNetworkRuntime for CgroupRuntime {
+    fn host_maps(
+        &mut self,
+    ) -> (&mut dyn core_ebpf_config::ruleset::PrefixSetMap, &mut dyn core_ebpf_config::ruleset::PrefixSetMap) {
+        unreachable!("no host address update here")
+    }
+    fn update_control(&mut self, _: core_ebpf_config::cgroup_network::CgroupControlUpdate) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl RuntimeInfos for CgroupRuntime {
+    fn runtime_infos(&self) -> OwnerInfos {
+        self.0.infos.clone()
+    }
+    fn map_metadata(&self) -> BTreeMap<String, MapMetadata> {
+        self.0.metadata.clone()
+    }
+}
+
+fn cgroup_backend(o: Objects) -> crate::cgroup_lifecycle::CgroupBackend<CgroupRuntime> {
+    let state = core_ebpf_config::cgroup_network::CgroupNetworkState::new(CgroupRuntime(o), 0);
+    crate::cgroup_lifecycle::CgroupBackend::new(state, Box::new(|| {}))
+}
+
+/// CG1 — runtime_resources.go:104-108; cgroup_maps.go:152: the runtime's programs and maps with
+/// its metadata, an unclassified name the zero metadata; info errors joined (runtime_resources.go
+/// :37-41, 51-55).
+#[test]
+fn cg1_cgroup_runtime_programs_and_maps_with_their_metadata() {
+    let mut o = runtime_objects();
+    o.infos.maps.push(("cgroup_broken".into(), Err("get map info: bad file descriptor".into())));
+    let r = cgroup_backend(o).runtime_resources();
+    assert_eq!(ids(&r), (vec![1, 2], vec![10, 11, 12]));
+    assert_eq!(metadata(&r), vec![MapMetadata::CRITICAL_RUNTIME, MapMetadata::RUNTIME, MapMetadata::UNKNOWN]);
+    assert_eq!(r.errors, vec!["get map info: bad file descriptor"]);
+}
+
+/// CG2 — runtime_resources.go:106: a closed cgroup backend reports nothing.
+#[test]
+fn cg2_closed_cgroup_backend_reports_nothing() {
+    let b = cgroup_backend(runtime_objects());
+    b.close_backend().unwrap();
+    assert_eq!(b.runtime_resources(), RuntimeResources::default());
+}
+
+/// CG3 — diagnostics_api.go:83, kernel_runtime_adapter.go:14-16: the backend is a
+/// `kernelRuntimeOwner` answering its own resources.
+#[test]
+fn cg3_cgroup_backend_is_a_kernel_runtime_owner() {
+    use crate::runtime_resources::KernelRuntimeOwner;
+    let b: std::sync::Arc<dyn KernelRuntimeOwner> = std::sync::Arc::new(cgroup_backend(runtime_objects()));
+    assert_eq!(ids(&b.runtime_resources()), (vec![1, 2], vec![10, 11, 12]));
+}

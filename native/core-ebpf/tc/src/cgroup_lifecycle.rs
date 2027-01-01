@@ -124,6 +124,21 @@ impl<R: CgroupNetworkRuntime + CgroupRuntimeClose + Send> CgroupNetworkBackend f
     }
 }
 
+impl<R: crate::owner_resources::RuntimeInfos> CgroupBackend<R> {
+    /// CG1/CG2: runtime_resources.go:100-110 `RuntimeResources` under `b.access`.
+    pub fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        let s = self.access.lock().unwrap_or_else(|e| e.into_inner());
+        crate::owner_resources::runtime_owner_resources(s.network.runtime.as_ref())
+    }
+}
+
+/// CG3: diagnostics_api.go:83 `i.cgroupBackendInstance()` as a `kernelRuntimeOwner`.
+impl<R: crate::owner_resources::RuntimeInfos + Send> crate::runtime_resources::KernelRuntimeOwner for CgroupBackend<R> {
+    fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        CgroupBackend::runtime_resources(self)
+    }
+}
+
 #[cfg(test)]
 #[path = "cgroup_lifecycle_tests.rs"]
 mod tests;

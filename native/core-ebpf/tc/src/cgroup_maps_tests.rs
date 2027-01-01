@@ -14,6 +14,7 @@ struct Fake {
     reader: Option<Result<(), String>>,
     created: std::cell::RefCell<BTreeMap<String, u32>>,
     log: Vec<String>,
+    metadata: Option<BTreeMap<String, core_ebpf_loader::plan::MapMetadata>>,
 }
 
 type Maps = Vec<String>;
@@ -60,6 +61,14 @@ impl CgroupMapOps for Fake {
     }
     fn close_maps(&mut self, _maps: Maps) {
         self.log.push("close".into());
+    }
+    fn record_map_metadata(
+        &mut self,
+        _maps: &mut Maps,
+        metadata: BTreeMap<String, core_ebpf_loader::plan::MapMetadata>,
+    ) {
+        self.log.push("metadata".into());
+        self.metadata = Some(metadata);
     }
 }
 
@@ -260,4 +269,27 @@ fn mp10_eperm_is_explained_and_enomem_joins_memlock() {
     let mut f = Fake { load_errors: vec![Some(create_error(libc::ENOMEM))], ..fake() };
     let e = prepare_cgroup_maps_with_fallback(&mut base.clone(), &mut f, &req(), None, |e, _| e).unwrap_err();
     assert!(e.parts().is_empty());
+}
+
+/// CG1 (owner_resources) — cgroup_maps.go:152: the metadata of the overrides that loaded is
+/// recorded with the maps, before the self-bypass replacement (:153-165); after a failed ring
+/// buffer attempt it is the retry's (:139-148).
+#[test]
+fn cg1_map_metadata_of_the_loaded_overrides() {
+    use core_ebpf_loader::plan::{cgroup_map_metadata, MapMetadata};
+    let mut s = state();
+    let mut f = fake();
+    prepare_cgroup_maps(&mut s, &mut f, &req()).unwrap();
+    assert_eq!(f.log[1..3], ["metadata".to_owned(), "replace bypass".to_owned()]);
+    let md = f.metadata.take().unwrap();
+    assert_eq!(md, cgroup_map_metadata(&map_inputs(&state(), &req(), true, false)));
+    assert_eq!(md["cgroup_udp_release_events"], MapMetadata::UNKNOWN);
+    assert_eq!(md["cgroup_socket_bypass"], MapMetadata::SELF_BYPASS);
+
+    let mut s = state();
+    let mut f = Fake { load_errors: vec![Some(create_error(libc::EINVAL))], ..fake() };
+    prepare_cgroup_maps(&mut s, &mut f, &req()).unwrap();
+    let md = f.metadata.take().unwrap();
+    assert!(!md.contains_key("cgroup_udp_release_events"), "the retry plans no ring buffer");
+    assert_eq!(md["cgroup_udp_release_watch"], MapMetadata::RUNTIME);
 }

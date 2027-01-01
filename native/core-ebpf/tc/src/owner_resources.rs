@@ -20,6 +20,9 @@
 //! | RD2 | delivery with a private lookup collection and a live runtime: each of its programs, and its maps with `private_control_map` = the runtime's `tc_control` metadata, `private_listeners` = the runtime's `tc_listener_sockets` metadata, `private_entry_map` = configured policy, any other name the zero metadata | runtime_resources.go:88-96 |
 //! | RD3 | a private lookup while the backend is closed adds only the netkit programs | runtime_resources.go:88 |
 //! | DP1 | the plane: the backend's resources, then (with a current delivery link) the delivery's programs, maps and error appended | runtime/api.go:63-69 |
+//! | CG1 | the cgroup backend with a runtime reports its programs (a slot without a program is Go's nil) and maps, each map with the runtime's metadata for its C name (`cgroup_map_metadata`, recorded when the maps are created) | runtime_resources.go:104-108; cgroup_maps.go:152 |
+//! | CG2 | a closed cgroup backend (no runtime) reports nothing, no error | runtime_resources.go:106 |
+//! | CG3 | the cgroup backend is a kernel-runtime owner (`cgroupBackendInstance()`) | diagnostics_api.go:83; kernel_runtime_adapter.go:14-16 |
 //!
 //! Decisions (参考 + 理由):
 //! - The Go runtime keeps `programs` as an index-addressed slice with nils; here the runtime's
@@ -51,6 +54,23 @@ pub type MapInfo = Result<Option<(u32, RuntimeMapInfo)>, String>;
 pub struct OwnerInfos {
     pub programs: Vec<ProgramInfo>,
     pub maps: Vec<(String, MapInfo)>,
+}
+
+/// A backend's runtime (`b.runtime`) as `RuntimeResources` reads it: its programs and maps, and
+/// the metadata its loader selected (`b.runtime.mapMetadata`).
+pub trait RuntimeInfos {
+    fn runtime_infos(&self) -> OwnerInfos;
+    fn map_metadata(&self) -> BTreeMap<String, MapMetadata>;
+}
+
+/// CG1/CG2: runtime_resources.go:100-110 past `b.access`: a runtime's programs and maps with its
+/// metadata; no runtime (closed) nothing.
+pub fn runtime_owner_resources<R: RuntimeInfos>(runtime: Option<&R>) -> RuntimeResources {
+    let mut r = RuntimeResources::default();
+    if let Some(runtime) = runtime {
+        add_owner_infos(&mut r, runtime.runtime_infos(), &runtime.map_metadata());
+    }
+    r
 }
 
 /// RT2/RT4/RT5: runtime_resources.go:32-60 `add(programs, maps, metadata)`; `metadata[name]`
