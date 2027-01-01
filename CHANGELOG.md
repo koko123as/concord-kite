@@ -9,7 +9,6 @@
 ### 架构
 - **eBPF 数据面对齐 NetProxy 出货核心**（reF1nd/sing-box e04d310 + sing-ebpf 57b271b，宿主 NetProxy dfa07887）：核心里的 eBPF 入站（`native/core-ebpf`，Rust 移植，仓库内不含 Go）按 sing-box 的 `ebpf` 入站字段工作，分本机（local）与共享 / 热点（shared）两条路径；本机接管方式 `EBPF_LOCAL_DATA_PLANE`（默认 `socket_assign`，可选 `cgroup`）；共享路径 `EBPF_SHARED_DATA_PLANE`（默认关；默认 `socket_assign`，可选 `packet_rewrite`）。不再有 TProxy 端口、iptables / ip6tables 辅助规则和按网卡拦截。
 - 核心异常退出后 concordd 只记录（service.log、run/last_error），不再自动重启、不再替核心清理 eBPF；遗留由下次启动的 eBPF 入站回收（NetProxy 同样只上报）。
-
 - eBPF 入站的 UDP：默认 TCP+UDP + `socket_assign` 下接上回包套接字池的定时清理（sing-box `lifecycle_start.go:258-260` 的 reply sweeper），以前这一步未接线会让默认配置启动失败；关闭顺序照 `lifecycle_close.go:129-135`（NAT → 清理器 → 套接字池）。
 - FakeIP ICMP「本机回应」（`EBPF_FAKEIP_ICMP=reply`）可用：本机 TC 路径与共享 `packet_rewrite` 路径都加载 ICMP echo 回应程序（照 sing-ebpf `tc_icmp_echo_reply.go`、`shared_network_backend.go`），诊断里能看到回应程序状态；以前选它会让 eBPF 入站启动失败。
 - 绕过网段 kite-bypass 不再含 `::ffff:0:0/96`、`64:ff9b::/96`：eBPF 入站按 sing-ebpf `policy.go:169-171` 把 /96 的 IPv4 映射前缀还原成 IPv4，前者等于 `0.0.0.0/0`，会让本机与共享的 IPv4 全部绕过核心；后者会让 NAT64 合成地址（纯 IPv6 网络上的 IPv4 站点）直连。
