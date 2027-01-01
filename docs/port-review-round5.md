@@ -4210,3 +4210,29 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - ck22-m db19f3b → fbc9042（`merge: wip/feat/r19-cgroup-backend (0428635) into batch55`，--no-ff，无冲突，14 文件 +601/−57）（确认）。本地 fmt 三项、零 Go、无本机路径、无删 #[test]（确认）。
 - 预跑：wip/ci/m-r26-3 @fbc9042，jobs=all，run 53107440601：core、concordd、panel、core-ebpf、core-ebpf-ext、core-ebpf-privileged-tc、build 七作业全 success，VERDICT: GREEN（确认）。
 - 推送：integrate/ebpf db19f3b → fbc9042（只推一次）（确认）。
+
+## §206 批 56 审查（一）：c3 PolicyUpdater 对齐 + B2 登记（6dc0f2b）/ TC 写路径 GSO 分组（0e1644e）（第二十七轮机动线，非作者审）
+范围：origin/wip/feat/r26-c3 @0e1644e，相对 fbc9042 两个提交；9 文件 +809/−348。上游（确认打开）：e04d310 protocol/ebpf/inbound_policy.go、common/udpio/batch_offload_linux.go、common/udpio/oob_batch_linux.go、common/udpgso/gso.go。
+作者快通道（ck-cgi14 复查，确认）：6dc0f2b run 53111954428（ext,core-ebpf,privileged-tc,concordd）GREEN；0e1644e run 53112533065（ext,core-ebpf,privileged-tc）GREEN。
+
+### 1. PolicyUpdater 对齐 / 退役 8fcc403 合并 reconcile（6dc0f2b）
+- 删除 `ruleset_retry::{RuleSetRetryState, ReconcileStep, reconcile_policy}` 与 `tc::monitor::RuleSetRetry`，`run_tc_interface_monitor` 去掉 `rule_set` 参数；生产调用点 ext interfaces.rs:446 原即传 `None`，改后只调 `update()`，行为不变（确认读 diff）。
+- 生产路径 `config::bypass_rule_set::BypassRuleSetScopes` 未改；对照 e04d310 inbound_policy.go：:147-161 `refreshDirtyRuleSets`（:158 `refresh <scope>: <err>`）、:195-199 两 scope 取较差、:203-234 `retryRuleSetLocked`（RequiresRebuild 先判，:225 `retry <scope>: <err>`，失败后再判 RequiresRebuild）、:303-337 `applyRuleSetPolicyToBackends`（回滚失败只标 inconsistent 并 `left inconsistent on:`，:316 revert 告警）——迁移用例的断言与这些行一致（确认逐行）。
+- 迁移用例（MIGRATION.md 新节逐条登记，确认）：3 条 ruleset_retry 用例 → bypass_rule_set_tests.rs `migrated_*`（真 `BypassRuleSetScopes` 驱动）；其中「回滚失败无 RequiresRebuild → Recoverable 且保留 needsRetry」按钉住版改判，依据 :225-230 + :318-321，正确（确认）。monitor.rs 两条改经 `BypassRuleSetScopes` + `run_tc_interface_monitor_with_updater`，新增告警文案断言与每轮 `bypass_rule_set` 分量断言；限流用例文案换成 :158/:225/:316 三种（确认）。无用例被删（ruleset_retry 另补 2 条小测）（确认）。
+- scope 名保持 N4 kebab-case（`local.bypass-rule-set`），决定 + 参考（:73/:75、docs/ebpf-config.md §3）+ 理由齐全（确认）。
+- B2 登记：docs/port-baseline-diff.md「定案 B2：按 e04d310 不做」写明决定、参考 shared_rewrite.go e04d310:98-127 对 8fcc403:134-154、dynamic_policy_test.go 仅 8fcc403 有、理由（确认）。open-questions Q-I 更新（确认）。
+- 小建议（不须修）：`failed_rule_set_is_retried_by_the_interface_round_and_arms_the_timer` 去掉了 `updater.updates == 2`，由 `outcomes.len() == 2` 等价覆盖（每轮 update 都 record_outcome），可顺手恢复。遗留 `PolicyError` / tc `UpdatePolicy`（c897f17，钉住版不调用）：保留，只服务文案，不在本批处理（推断无害）。
+
+### 2. TC 写路径 GSO 分组（0e1644e）
+- 核实结论（确认读上游）：e04d310 回写路径 udp_reply_socket_pool.go:81、listener.go:162 均以 `udpgso.Disabled(nil)` 建 writer（默认开 GSO），oob_batch_linux.go:486-490 `write` 经 `w.offload.send`——故 D5（不移植 UDP_SEGMENT 分组）是偏离，撤销正确；docs/port-baseline-diff.md B10 登记（确认）。
+- 逐段对照 batch_offload_linux.go：:36-53 `validMessageControl` = `valid_message_control`；:64-66 disabled/<2 原样发；:76 组首条件（控制合法且 len+CmsgSpace(2)≤64、iov 长度>0）；:80-96 组内条件（≤64 个、长度>0 且≤段长、累计≤65507、namelen 相同、首个 Name 非 nil 时逐字节比较、控制逐字节相同、短包收入即止）；:97-110 组控制 = 首控制 + UDP_SEGMENT(IPPROTO_UDP, CmsgLen(2), native u16)、iovlen=组长；:117-119 组数=报文数发原始；:121-132 错误分类（EINVAL/EIO/ENOPROTOOPT/EOPNOTSUPP 置 disabled 改发原始、EMSGSIZE/ENOBUFS/ENOMEM 改发原始、其余 (0, errno)）；:133-137 按已发组累加原始数——全部一致（确认逐行）。gso.go:9-13 `Disabled` 与 ParseBool 拼写集一致（确认）。
+- iovec 连续性：writer 的 `iovecs` 与 `messages` 同下标一一对应（udp_oob_batch.rs 写路径），pending 窗口是连续后缀，故组内 `msg_iovlen = count` 覆盖相邻 iovec 正确（确认读码）。地址比较用整个 `sockaddr_storage`（128 字节、先清零再写），Go 比 `RawSockaddrAny`（112 字节）——因清零，等价（推断）。
+- 单测 g1–g11 各注上游行号（确认）；g10 真回环套接字。注（不须修）：g10 在内核不支持 UDP_SEGMENT 时会走 EINVAL 回落仍然通过，故它不能单独证明「确已成组发送」——分组逻辑由 g2–g8 的纯函数测试覆盖。
+- 生产接线未做（TC 回写 udp-nat `ReplySend::send_to`、shared 回写 ext shared_udp 仍逐包），作者已列遗留，与 §193/SH9 一致（确认）。
+
+### 3. 须修
+- **M-206-1（须修，确认）**：`OobPacketBatchWriter::offload_disabled()`（udp_oob_batch.rs:1059）是无条件 `pub` 的只读访问器，全仓调用者只有 udp_oob_batch_tests.rs:874、:886（`git grep` 确认），无生产调用、无上游对应（上游只有 `DisableGSO`，Rust 已有 `disable_gso()`）。按规则「测试专用 API 不得无条件 pub」改为 `#[cfg(test)]`（测试模块在同 crate 内，可见）。修后重跑快通道（ext,core-ebpf,privileged-tc）。
+
+### 结论
+- **6dc0f2b：过，无须修**（确认）→ 以提交 6dc0f2b 并入批 56。
+- **0e1644e：须修 1 项（M-206-1），暂不合**（确认）；修好并 GREEN 后机动线复审增量再合。
