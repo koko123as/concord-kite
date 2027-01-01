@@ -220,8 +220,10 @@ def main():
         # (fix/panel-overflow) a device screenshot (Android portrait, ~412dp) showed a long listener
         # error widening the dashboard's single grid track past the screen: every card clipped on the
         # right, the download block cut in half, the outbound mode's 全局 pushed out. At 360px the
-        # cards stay inside the viewport, the error wraps (folded, 展开全部 shows all of it) and a
-        # running core with a listener fault is not shown as 运行中.
+        # cards stay inside the viewport and the error wraps (folded, 展开全部 shows all of it). With
+        # the core running, a listener fault in run/last_error is what a refused apply / reload left
+        # behind (the running profile was put back, review §251): the card says 上次错误 and the
+        # badge stays 运行中.
         long_err = (
             "listener kite-ebpf is not started: cgroup bypass mark requires bpf_getsockopt(SO_MARK) on the selected "
             "connect/sendmsg hooks /sys/fs/cgroup/uid_0/pid_1234/cgroup.procs,cgroup/connect4,cgroup/connect6,"
@@ -231,9 +233,8 @@ def main():
         page.set_viewport_size({"width": 360, "height": 780})
         with open(os.path.join(DATA, "run/last_error"), "w", encoding="utf-8") as f:
             f.write(long_err + "\n")
-        check(wait_for(lambda: page.locator(".error-card", has_text="监听器没有启动").count() > 0), "narrow: long listener error shown in the error card (title 监听器没有启动)")
-        check(wait_for(lambda: page.locator(".status-card .chip", has_text="监听器故障").count() > 0), "narrow: running core with a listener fault badged 监听器故障, not 运行中")
-        check(page.locator(".status-card .chip", has_text="运行中").count() == 0, "narrow: no 运行中 badge while a listener is not started")
+        check(wait_for(lambda: page.locator(".error-card", has_text="上次错误").count() > 0), "narrow: long listener error shown in the error card (title 上次错误 while the core runs)")
+        check(page.locator(".status-card .chip", has_text="运行中").count() > 0 and page.locator(".status-card .chip", has_text="监听器故障").count() == 0, "narrow: running core keeps its 运行中 badge (a refused apply's listener fault, the running profile was put back)")
         page.wait_for_timeout(400)
         shot("02c-dashboard-narrow-error", full=True)
         overflow = page.evaluate("""() => {

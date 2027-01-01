@@ -34,10 +34,11 @@ export function dnsModeText(d: { local: string; shared: string } | undefined): s
 
 /** Whether status.lastError reports a listener the core did not start or a server that failed
  * (concordd service.rs listener_faults: `listener <name> is not started: …`, `Start <x> server
- * error: …`, written to run/last_error as is or as `监听器没有启动：…`). NetProxy's dashboard shows
- * the service as running only when it is ready (CatalogDashboardContent.kt serviceSummary,
- * DashboardSnapshotReducer ready = state == "ready"); a core process with a listener fault is not
- * ready, so the badge says so instead of 运行中. */
+ * error: …`, written to run/last_error as is or as `监听器没有启动：…`). Only the error card's title
+ * reads it, and only while the core is stopped (a start that failed on its listeners). While the
+ * core runs, the same text is what an apply / reload / rollback the core refused left behind, with
+ * the running profile put back (review §251): the core is fine, so the badge stays 运行中 and the
+ * card says 上次错误. */
 export function listenerFault(lastError: string | undefined | null): boolean {
   const e = lastError || '';
   return /监听器没有启动/.test(e) || /(^|\n|: )listener \S+ is not started: /.test(e) || /(^|\n|: )Start \S+ server error: /.test(e);
@@ -65,8 +66,6 @@ function StatusCard() {
   const running = !!st?.running;
   const [opErr, setOpErr] = useState('');
   const failed = !running && !!st?.lastError;
-  // the core answers but a listener did not start (the eBPF data plane is not taking traffic)
-  const degraded = running && listenerFault(st?.lastError);
   const coreBusy = pending.some((p) => CORE_OPS.includes(p));
   const toggle = async () => {
     if (coreBusy) return;
@@ -91,11 +90,7 @@ function StatusCard() {
         icon="status"
         title="状态"
         badge={
-          degraded ? (
-            <Chip tone="error" dot>
-              监听器故障
-            </Chip>
-          ) : running ? (
+          running ? (
             <Chip tone="success" dot>
               运行中
             </Chip>
@@ -117,7 +112,7 @@ function StatusCard() {
             <span class="status-big">Concord</span>
           </div>
           <div class="status-chips">
-            <Chip tone={degraded ? 'error' : running ? 'success' : 'plain'}>eBPF</Chip>
+            <Chip tone={running ? 'success' : 'plain'}>eBPF</Chip>
           </div>
         </div>
         <button class={`power ${coreBusy ? 'busy' : ''}`} aria-label={running ? '停止' : '启动'} aria-busy={coreBusy} disabled={coreBusy} onClick={toggle}>
@@ -421,7 +416,7 @@ function ErrorCard() {
   const msg = se || st?.lastError || '';
   const [open, setOpen] = useState(false);
   if (!msg) return null;
-  const title = se ? '无法连接模块' : listenerFault(msg) ? (running ? '监听器没有启动' : '启动失败') : '上次错误';
+  const title = se ? '无法连接模块' : !running && listenerFault(msg) ? '启动失败' : '上次错误';
   const folds = errorFolds(msg);
   const copy = async () => {
     try {
