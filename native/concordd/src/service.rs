@@ -1190,13 +1190,6 @@ fn log_since(p: &Path, mark: &LogMark) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// The core's services faults in its log lines (`concord run` prints `[LEVEL] text`,
-/// bins/desktop/src/standalone.rs print_logs), in order, each once: a built-in listener or the DNS
-/// server that did not bind (`Start <label> server error: ...`, concord-inbound lib.rs ListenError,
-/// engine/listeners.rs DnsListen::sync) and a listener not started (`listener <name> is not
-/// started: ...`: an extension listener such as kite-ebpf whose factory failed, core-patches 0002
-/// engine/ext.rs ExtensionListeners::reconcile, or one the profile could not build, inbounds.rs).
-/// These are what the engine keeps as its service faults (engine/listeners.rs hand_over).
 /// B1/B2: why a core exited during the start, from its log: the first fatal / panic / error
 /// line (NetProxy lifecycle_diagnostics.go:158-178 coreFailureLine: FATAL, panic:, fatal
 /// error:), without its level; else its last lines (at most 5, joined by " | "), else that it
@@ -1229,6 +1222,13 @@ fn exit_reason(log: &str) -> String {
     }
 }
 
+/// The core's services faults in its log lines (`concord run` prints `[LEVEL] text`,
+/// bins/desktop/src/standalone.rs print_logs), in order, each once: a built-in listener or the DNS
+/// server that did not bind (`Start <label> server error: ...`, concord-inbound lib.rs ListenError,
+/// engine/listeners.rs DnsListen::sync) and a listener not started (`listener <name> is not
+/// started: ...`: an extension listener such as kite-ebpf whose factory failed, core-patches 0002
+/// engine/ext.rs ExtensionListeners::reconcile, or one the profile could not build, inbounds.rs).
+/// These are what the engine keeps as its service faults (engine/listeners.rs hand_over).
 fn listener_faults(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for l in text.lines() {
