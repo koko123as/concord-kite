@@ -4098,3 +4098,40 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 可选：O1 用例文件名 shared_udp_netns_e2e_tests.rs 现含 TCP，可在无关批次改名（需同步 MIGRATION/测试标识）；O2 T4 旧内核分支如上。
 - 合入：integrate/ebpf 6129414 ← `merge --no-ff 4b45986`，预跑 jobs=all（含 core、privileged-tc），在 privileged-tc 日志确认 e2e_shared_tcp_* 与 e2e_shared_udp_* ok 后推。
 - CI 与推送（确认）：合并 6129414 → 97a64c5（merge --no-ff 4b45986，无冲突），2 文件 +425/−22；本地 fmt（concordd、core-ebpf、ext rustfmt --check）通过、零 Go、无本机路径。预跑 run 53075602304（wip/ci/m-r25-10 @97a64c5，jobs=all）七作业全绿，VERDICT: GREEN，第 1 轮即绿。privileged-tc job 164356419328：built objects（shared_network.o 359544 bytes，TC objects built in: true）、KITE_EBPF_TEST_CGROUP_MARK: required、e2e_shared_tcp_* 与 e2e_shared_udp_* ok、pk12 ok、54 passed + 15；core-ebpf job 164353125704：T4 env 生效，pk12 与 cgroup_bypass_mark_capability ok，两条 netns 用例 ok。**已推入** integrate/ebpf 6129414 → 97a64c5（只推一次）。下一节 §202。
+
+## §202 批 53 审查：编码1 E1-B1（26c0560 / 3a5b531）+ c3 O1 改名（00c41fe）/ S2 注释与单测（a4a38d6）
+
+范围：origin/wip/feat/r19-b6-dataplane @3a5b531（相对 97a64c5 两个提交）与 origin/wip/feat/r26-c3 @a4a38d6（两个提交）；合并树 8 文件 +457/−31。审查者：机动线（非作者）。上游：sing-box 8fcc403 protocol/ebpf/shared_rewrite.go、inbound.go、diagnostics_snapshot.go；sing-ebpf c897f17 shared_network_flow.h。
+快通道（ck-cgi14 确认）：c1 run 53093038320 @3a5b531、c3 run 53092860801 @00c41fe（VERDICT: GREEN）。
+
+### 1. E1-B1：bypass 流缓存判定（26c0560）
+- 上游（确认打开 8fcc403）：`newSharedRewrite` :53-56 以 `inbound.sharedBypassFlowCachePossible(options)` 决定容量；:69-75 首个 if 的各项依次为 `sharedBypassPrivate`、`sharedBypassRules.hasRuleSets()`、include/exclude source CIDR、include/exclude MAC，:73-74 为 preMatch 四项，:77-100 为 router 静态 bypass 规则。`sharedBypassPrivate` 默认开（inbound.go:344 `BypassPrivateAddress == nil || *...`）。
+- Rust：`SharedRewriteOptions::bypass_flow_cache_possible` = `bypass_private` ∪ e04d310 五项（rule sets、两 CIDR、两 MAC），preMatch / router 项不跟——与用户 2027-01-01 定案 A+B1 一致（确认）。`SharedRewrite::new` 改用该函数，其余 K2-1 字段不变（确认读 diff）。
+- 接线：ext `executor.rs::shared_rewrite_options(spec)` 把原内联构造抽成函数并加 `bypass_private: spec.shared_bypass_private`；启动路径改调此函数，字段逐一等同原内联（确认）。单测 `k2_1a_shared_rewrite_options_carry_bypass_private` 覆盖默认开与显式 false 两种 inbound；`k2_1a_bypass_flow_cache_possible` 覆盖逐项与「无项时 false」；`k2_1_new` 追加 bypass_private 单开 → 全容量、Android → compact 容量（确认）。
+- 偏离登记：shared_rewrite.rs 模块头「Deviation E1」与 docs/port-baseline-diff.md 均写「决定 + 参考 NetProxy（出货 e04d310，不依赖动态编译策略）+ 理由（只删 starting policy 会误代理；B2 另立项）」，符合定案规则（确认）。行号核对：e04d310 prepareBackend :98-127、8fcc403 :134-154 两处为作者引用，未逐行复核 e04d310（推断无误，§K2 前批已核 e04d310 :97-126）。
+
+### 2. E1-B1 特权用例 BP1–BP3（3a5b531）
+- `over_veth` 把原 `shared_end_to_end` 的 veth+netns 支架抽成闭包参数，原 UDP/TCP 用例调用方式等价（`exchange(..., tcp)` 原样作 body）（确认读 diff）。
+- BP1：按 bypass_private 单开算容量 = SHARED_BYPASS_CAPACITY，并以 BPF_OBJ_GET_INFO_BY_FD 读已加载 `shared_bypass_flow` 的 max_entries 等于该值——验证的是内核真实 map，而非仅 Rust 计算（确认）。
+- BP2：三个私网目的地（192.168/10/172.16 段，均不在客户端子网，经路由端）各发一包，首包后立刻出现在缓存，三条发完后仍同时在——容量为 1 时第二条会挤掉第一条，故能区分 E1 前后行为（确认逻辑）。监听器 300 ms 内无包（bypass 未被改写），token 预留失败 0（确认）。
+- BP3：把条目写成 last_seen 过期两个活动间隔 + `reserved` 哨兵，再发一包：last_seen 被刷新且哨兵保留 ⇒ 走 `load_cached_bypass` + `refresh_activity_timestamp`（命中），未命中会经 `cache_bypass` 整值重写清掉哨兵（作者依 shared_network_flow.h 论证；推断正确，CI 真内核通过确认结果）。
+- 特权门：`#[ignore]`，`KITE_EBPF_PRIV` 未设时 eprintln+return——与同文件 e2e_shared_udp/tcp 既有写法一致，属环境原因；其余缺条件处皆 expect/assert panic，不静默跳过（确认）。
+- CI：run 53093038320 privileged-tc job 164412249322 日志 `e2e_shared_bypass_private_caches_private_destinations_over_the_kernel ... ok`，55 passed（确认）。
+- 新辅助函数各有单测并注出处：map_max_entries（非 BPF fd 报错）、monotonic_ns、bypass_key（c897f17 shared_network.bpf.c:150-247）（确认）。
+
+### 3. c3：O1 改名（00c41fe）与 S2 外层 Arc（a4a38d6）
+- O1：`git mv` 纯改名 shared_udp_netns_e2e_tests.rs → shared_netns_e2e_tests.rs，lib.rs 模块声明随之改、文件头一行措辞；用例函数名不变；MIGRATION.md 登记测试路径前缀变化；合并树 `git grep shared_udp_netns_e2e` 除 MIGRATION 外无残留，release.yml 不按该前缀过滤（确认）。
+- S2：决定**保留**外层 `Arc`（队列⑤原写「去外层 Arc」）。理由成立：owner 含非 Sized 类型（`Arc<dyn SharedFlowBackend>`、cgroup 读取闭包 `Arc<dyn Fn>`），`Weak<dyn Trait>` 不能 unsize 成 `Weak<dyn Any>`（无 trait upcast 到 Any），需要一次装箱；用 `Arc` 装箱令 `Clone` 为计数 +1（确认，Rust 语义）。只加文档与单测 `s2_cloned_and_paired_owners_keep_the_allocation`（clone 与 pair 在原 owner、后端都 drop 后仍保住分配、仍与记录值相等），无行为变化（确认读 diff）。§200 的小建议就此以「不改 + 说明」关闭。
+- 与 c1 的交叉：c1 改旧文件名、c3 改名，试合并由 rename 检测自动合并，无冲突；合并后文件同时含 BP1–BP3 与新模块名（确认）。
+
+### 结论
+- **批 53 审查：过**（确认）。无须修项。
+- 小建议（不须修）：shared_netns_e2e_tests.rs 首行模块说明可补一句 BP（bypass-private 缓存）用例。
+- CI 与推送（确认）：97a64c5 → a92ca07（merge --no-ff 3a5b531）→ 65c9dfc（merge --no-ff a4a38d6），无冲突，c1 的 BP1–BP3 / over_veth 落在改名后的 shared_netns_e2e_tests.rs，lib.rs 只剩新 mod；本地 fmt 三项过、零 Go、无本机路径、无删 #[test]。预跑 run 53094950227（wip/ci/m-r26-1 @65c9dfc，jobs=all）七作业全绿（panel、core、core-ebpf、core-ebpf-ext、concordd、core-ebpf-privileged-tc、build），VERDICT: GREEN，第 1 轮即绿；privileged-tc job 164418075495：`shared_netns_e2e_tests::e2e_shared_bypass_private_caches_private_destinations_over_the_kernel`、`…e2e_shared_tcp_*`、`…e2e_shared_udp_*` ok，55 passed。**已推入** integrate/ebpf 97a64c5 → 65c9dfc（只推一次）。编码2 b18aafb/3e6b879 不在本批（见第 4 小节）。下一节 §203。
+
+### 4. 附：编码2 udp.receive 批 a（b18aafb）/ 批 b（3e6b879）只审不合
+范围：origin/wip/feat/r19-cgroup-backend @3e6b879，相对 97a64c5 两个提交。作者快通道 run 53093431281 @b18aafb、run 53095228764 @3e6b879 在批 53 预跑时仍 PENDING，按收尾指示不并入批 53，留第二十七轮合入（确认）。
+- 批 a（oob_batch，tc/src/udp_oob_batch.rs + 测试）：逐段对照 sing-box 8fcc403 common/udpio/oob_batch_linux.go——:69-84 创建（UDP_GRO 成功才置 gro、SO_RXQ_OVFL 忽略错误、SO_RCVBUF 失败为 0）、:86-96 初始化（batch≤0→1，窗口 min(4,batch)）、:96-141 recvmmsg（EINTR 重试、EAGAIN 交还、0 → EOF、其它 `raw read: recvmmsg:`）、:142-198 逐消息（TRUNC/CTRUNC 与无效 cmsg 计 truncated、overflow 存最新值、4in6 解包、满批/部分批、max batch）、:245-257 adaptWindow、:281-286 缓冲大小、:288-334 appendDatagrams（GRO 缓冲压缩拷贝/分段 ceil、非 GRO 首段原地）、:336-365 cmsg 解析、:430-484/:492-524 writer 与 writeMMsgBatch——行为一致（确认读码）。D1–D5 偏离各有「决定 + NetProxy + 理由」，合理（确认）。测试 OB1–OB22 均注上游 文件:行号（含 oob_batch_linux_test.go 对应用例），全部为非特权回环套接字用例，无 #[ignore] 需求；零 Go、无 iptables、无删测试（确认）。
+- 批 b（读循环切换，tc_udp_loop.rs / tc_listeners.rs）：对照 common/listener/listener_udp.go:131-152 `loopUDPIn`（批处理接口 + reader 建成才走批路径，先 Initialize(BatchSize=64) 再发布 udpBatchReader，否则回落单包）、:221-229 `UDPReadDiagnostics`、:231-251 `loopUDPInOOBBatch`（读前记 FullBatches、错误时 shutdown∧IsClosed 静默返回，否则 Close + `UDP listener closed: `、满批判定 `len>=batchSize || FullBatches 增长` 后 Gosched）——LB1–LB7 一致（确认）。注：Rust 注释写 `listener_udp.go` 未带目录，上游实为 common/listener/listener_udp.go（不须修，下批顺手补）。
+- 小建议（不须修）：`write_oob_packet_batch` 把 `&[mmsghdr]` 的指针转 `*mut` 交给 sendmmsg（内核回写 msg_len），宜改从 `messages.as_mut_ptr()` 派生；`raw_read` 注释「recvmmsg returns 0 after shutdown」与 ob6 测试注释（空读计作 0 长消息）不一致，实际由 shutdown 标志判定，行为无碍。
+- 结论：**批 a、批 b 审查：过，无须修项**（确认读码；正确性待作者两次 run 与合批 jobs=all 预跑）。第二十七轮：两 run GREEN 后由机动线合为批 54。
