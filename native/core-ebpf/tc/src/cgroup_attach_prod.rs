@@ -351,13 +351,6 @@ impl CgroupAttachOps for ProdCgroupAttachOps {
     }
 }
 
-/// The link of `slot`, while attached through `BPF_LINK_CREATE`.
-impl ProdCgroupAttachOps {
-    pub fn link_fd(&self, slot: CgroupSlot) -> Option<RawFd> {
-        self.links[slot_index(slot)].as_ref().map(|l| l.as_raw_fd())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

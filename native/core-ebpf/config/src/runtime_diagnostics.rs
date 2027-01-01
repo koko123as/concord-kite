@@ -617,12 +617,6 @@ pub struct EbpfMapDiagnostics {
     pub entry_breakdown: Vec<EbpfMapEntryCount>,
 }
 
-impl EbpfMapDiagnostics {
-    pub fn known_entries(&self) -> Option<u32> {
-        self.supported.then_some(self.entries)
-    }
-}
-
 /// adapter/ebpf.go::EBPFMapOccupancyDiagnostics
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EbpfMapOccupancyDiagnostics {

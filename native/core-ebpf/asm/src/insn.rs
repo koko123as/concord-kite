@@ -160,10 +160,6 @@ impl Insn {
             1
         }
     }
-
-    pub fn raw_insn(&self) -> RawInsn {
-        self.raw
-    }
 }
 
 fn alu(op: u8, src: u8, dst: Reg, s: u8, imm: i32) -> Insn {
