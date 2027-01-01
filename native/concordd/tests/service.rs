@@ -457,6 +457,46 @@ fn service() {
         format!("apply (DNS retry rejected): rc {} {}", o.rc, o.both()),
     );
     s.ini("SUB_DNS", "0");
+    // fix/audit-listener-state: the running profile put back after a failed apply / rollback /
+    // reload does not start its listeners either: the core is stopped, run/last_error names the
+    // put-back's fault (NetProxy dfa0788 config_transaction.go:337-359 rollbackConfigApply →
+    // reloadConfigSnapshot → startCore → failServiceStart, lifecycle.go:604-630: sing-box exited
+    // on the failed reload and the restored snapshot does not become ready either). Outside the
+    // golden transcript.
+    let stopped_after = |s: &S, c: &mut Checks, o: &Out, rc: i32, what: &str| {
+        c.check(
+            o.rc == rc
+                && o.out.contains("回退后监听器仍没有启动，核心已停止：listener kite-ebpf is not started")
+                && !s.core_up()
+                && read(s.d.join("run/last_error")).contains("监听器没有启动：listener kite-ebpf is not started"),
+            &format!("{what}: the put-back profile's listeners did not start either: core stopped"),
+            format!("{what} (put-back fault): rc {} core {} {}", o.rc, s.core_up(), o.both()),
+        );
+        let o = s.svc(&["start"]);
+        c.check(
+            o.rc == 0 && s.core_up(),
+            &format!("{what}: put-back fault: the core starts again"),
+            format!("{what} (restart after put-back fault): rc {} {}", o.rc, o.both()),
+        );
+    };
+    write(&ctlq, "204ebpf 204ebpf\n");
+    let o = s.svc(&["apply"]);
+    stopped_after(&s, &mut c, &o, 2, "apply");
+    write(&ctlq, "204ebpf 204ebpf\n");
+    let o = s.svc(&["rollback", &rev]);
+    stopped_after(&s, &mut c, &o, 2, "rollback");
+    write(&ctlq, "204ebpf 204ebpf\n");
+    let o = s.svc(&["reload"]);
+    stopped_after(&s, &mut c, &o, 1, "reload");
+    // the put-back started its listeners: the core keeps running (the cases above)
+    write(&ctlq, "204ebpf\n");
+    let o = s.svc(&["reload"]);
+    c.check(
+        o.rc == 1 && !o.out.contains("核心已停止") && s.core_up(),
+        "reload: listener fault, the profile put back starts them: core kept",
+        format!("reload (fault, put-back ok): rc {} core {} {}", o.rc, s.core_up(), o.both()),
+    );
+    rm(d.join("run/last_error"));
     rm(s.t.join("ctl.log"));
     s.svc(&["stop"]);
     // Q-G ④ (docs/open-questions.md Q-G): a listener the core cannot start at `service start`

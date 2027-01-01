@@ -600,10 +600,11 @@ impl<'a> Svc<'a> {
                     // the running profile goes back (NetProxy config.go:323-325 rollbackConfigApply,
                     // config_transaction.go:337-359)
                     let _ = fs::remove_file(&next);
-                    let back = self.put_back();
+                    let (back, still) = self.put_back_checked();
                     let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
                     self.log(&format!("core took the profile but did not start its listeners ({why}), {back}"));
-                    self.say(&format!("REJECTED 核心已接受配置，但监听器没有启动：{why}（{}）", back_zh(&back)));
+                    let tail = self.stop_if_still_faulty(still);
+                    self.say(&format!("REJECTED 核心已接受配置，但监听器没有启动：{why}（{}{tail}）", back_zh(&back)));
                     return 2;
                 }
                 // the core runs the profile's own mode again: bring it to the actual mode (mode.rs)
@@ -703,10 +704,14 @@ impl<'a> Svc<'a> {
                 if let Some(why) = self.listener_faults_since(&mark) {
                     // as apply: the revision's listeners did not start, the running profile goes back
                     let _ = fs::remove_file(&next);
-                    let back = self.put_back();
+                    let (back, still) = self.put_back_checked();
                     let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
                     self.log(&format!("revision {ts} taken but its listeners did not start ({why}), {back}"));
-                    self.say(&format!("REJECTED 核心没有接受这份修订：监听器没有启动：{why}（{}）", back_zh(&back)));
+                    let tail = self.stop_if_still_faulty(still);
+                    self.say(&format!(
+                        "REJECTED 核心没有接受这份修订：监听器没有启动：{why}（{}{tail}）",
+                        back_zh(&back)
+                    ));
                     return 2;
                 }
                 // the core runs the profile's own mode again: bring it to the actual mode (mode.rs)
@@ -741,11 +746,16 @@ impl<'a> Svc<'a> {
                 // the core runs the profile's own mode again: bring it to the actual mode (mode.rs)
                 crate::mode::calibrate(self.p);
                 if let Some(why) = faults {
-                    // the same profile again: nothing to put back (NetProxy lifecycle.go:360-390
-                    // reloadTransaction restores the same snapshot); the reload failed
+                    // the reload failed (NetProxy lifecycle.go:360-390 reloadTransaction →
+                    // rollbackConfigApply restores the same snapshot, a fresh start of the core
+                    // because sing-box exited): the same profile is put back once more, and a
+                    // core whose listeners still do not start is stopped (stop_if_still_faulty)
+                    let (back, still) = self.put_back_checked();
                     let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
-                    self.log(&format!("profile reloaded but its listeners did not start ({why})"));
-                    self.say(&format!("ERROR reload：监听器没有启动：{why}"));
+                    self.log(&format!("profile reloaded but its listeners did not start ({why}), {back}"));
+                    let tail = self.stop_if_still_faulty(still);
+                    let tail = tail.strip_prefix("；").map(|t| format!("（{t}）")).unwrap_or_default();
+                    self.say(&format!("ERROR reload：监听器没有启动：{why}{tail}"));
                     return 1;
                 }
                 self.say("OK");
@@ -799,10 +809,39 @@ impl<'a> Svc<'a> {
         let back = self.api("PUT", "/configs?force=true", &reload_body(&self.genf()));
         crate::mode::calibrate(self.p);
         match back {
-            Some((200 | 204, _)) => "put the running one back".into(),
+            Some((200 | 204, _)) => PUT_BACK_OK.into(),
             Some((code, _)) => format!("could not put the running one back (HTTP {code})"),
             None => "could not put the running one back (no answer)".into(),
         }
+    }
+
+    /// [`Self::put_back`], then the services faults the put-back itself logged (None when it was
+    /// not taken: there is nothing new to read, the core keeps what it had).
+    fn put_back_checked(&mut self) -> (String, Option<String>) {
+        let mark = log_mark(&self.logf());
+        let back = self.put_back();
+        let still = if back == PUT_BACK_OK { self.listener_faults_since(&mark) } else { None };
+        (back, still)
+    }
+
+    /// Decision (fix/audit-listener-state): when the running profile put back after a failed
+    /// apply / rollback / reload does not start its listeners either, the core is stopped and
+    /// run/last_error names the put-back's faults; returns the `；…` the answer line gets ("" when
+    /// the put-back started its listeners).
+    /// Reference: NetProxy dfa0788 `host/config_transaction.go:337-359` rollbackConfigApply →
+    /// `:361-` restoreConfigApply → `host/lifecycle.go` reloadConfigSnapshot (sing-box exited on
+    /// the failed reload, sing-box e04d310 `cmd/sing-box/cmd_run.go:202-206`, so the snapshot is
+    /// a fresh startCore) → startCore's `waitForServiceReady` failure → failServiceStart
+    /// (`lifecycle.go:604-630`: the process terminated, state `failed`).
+    /// Reason: concord keeps running when a listener fails (docs/open-questions.md Q-G), so
+    /// without this the panel shows 运行中 and the eBPF chip on a core whose kite-ebpf listener is
+    /// not started; NetProxy ends in 启动失败 with the core gone.
+    fn stop_if_still_faulty(&mut self, still: Option<String>) -> String {
+        let Some(why) = still else { return String::new() };
+        self.stop_core();
+        let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
+        self.log(&format!("ERROR: the profile put back did not start its listeners either ({why}), core stopped"));
+        format!("；回退后监听器仍没有启动，核心已停止：{why}")
     }
 
     // ------------------------------------------------------------------ status / diag
@@ -1164,6 +1203,9 @@ fn listener_faults(text: &str) -> Vec<String> {
     }
     out
 }
+
+/// put_back's answer when the core took the running profile back
+const PUT_BACK_OK: &str = "put the running one back";
 
 /// put_back's outcome in the REJECTED line
 fn back_zh(back: &str) -> String {
