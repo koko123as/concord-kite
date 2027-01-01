@@ -566,8 +566,13 @@ fn service() {
         "restart after a forced stop: status 1, no new core started",
         format!("rc {} up {} core runs {calls_before} -> {calls_after}", r.rc, s.core_up()),
     );
-    // a stale core (no pid file) that ignores SIGTERM: killed, the start fails
+    // a stale core (no pid file) that ignores SIGTERM: killed, the start fails. Its command line
+    // must read `<d>/bin/concord run …` as a real stale core's does (service.rs procs_matching), so
+    // the loader does not rename it concord-fake-core here (STUB_KEEP_ARGV0)
     rm(d.join("run/concord.pid"));
+    let mut stale_cfg = stubborn.clone();
+    stale_cfg.push(("STUB_KEEP_ARGV0", "1"));
+    stub_with(d.join("bin/concord"), "core-loader", &stale_cfg);
     let mut stale = Bg::spawn(Command::new(d.join("bin/concord")).args(["run", "-c", "x", "-d", "y"]));
     sleep(0.5);
     let r = s.svc(&["start"]);
