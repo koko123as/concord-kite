@@ -316,11 +316,6 @@ impl<R: InboundResources + 'static> InboundLifecycle<R> {
         self.lifecycle.lock().unwrap().close_resources()
     }
 
-    /// Run `f` under `lifecycleAccess` (startInbound and diagnostics hold it the same way).
-    pub fn with_resources<T>(&self, f: impl FnOnce(&mut R) -> T) -> T {
-        f(&mut self.lifecycle.lock().unwrap())
-    }
-
     pub fn is_retained(self: &Arc<Self>) -> bool {
         self.registry.contains(&self.retained_cleanup_entry())
     }

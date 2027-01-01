@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use crate::action_policy::{combine_destination_decisions, compile_bypass_cidr_decisions};
-use crate::policy::{CidrDecision, Decision};
+use crate::policy::CidrDecision;
 use crate::prefix::Prefix;
 use crate::Error;
 
@@ -620,14 +620,10 @@ pub fn check_destination_cidr_capacity(
     }))
 }
 
-/// Build intercept/pass decisions for a static rule set's prefixes.
-pub fn decisions_for(prefixes: &[Prefix], action: Decision) -> Vec<CidrDecision> {
-    prefixes.iter().map(|p| CidrDecision::new(*p, action)).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::Decision;
 
     fn i(s: &str) -> CidrDecision {
         CidrDecision::new(Prefix::must(s), Decision::INTERCEPT)
