@@ -4719,3 +4719,4 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 ## 批 74 与 r10 发版（确认）
 - integrate 3c4bf46（14f51db ⑤b a75106c、0d4485d ⑦ e6f6527、3c4bf46 ⑧ r10 fd5e208）run 53166902396 **GREEN**。
 - 用户 2027-01-02 00:21 CST 点头发 r10：main 合并 f8164b3（parents 49e4d9a 3c4bf46，树同 integrate，非 force；PR #36 显示 merged）；release.yml 不在 push main 触发，dispatch main jobs=all run 53169596167 **GREEN**；tag r10（annotated 3badf7b → f8164b3）已推，tag run 53172114303 跟进。
+- r10 已发布：tag run 53172114303 **GREEN**，https://github.com/koko123as/concord-kite/releases/tag/r10（资产 concord_tproxy-r10.zip + .sha256，说明为 CHANGELOG r10 段）（确认）。下一节 §245。
