@@ -329,6 +329,35 @@ fn sue4_shared_reply_writes_through_the_session_and_ends_it() {
     nat.close();
 }
 
+/// SU-E4 — shared_rewrite_connection.go @8fcc403:178-189 (`WritePacket`: `destination.AddrPort()`
+/// at :182 is invalid for an FQDN, so `ensureReplyBinding` fails and the write is rejected): a reply
+/// from a domain is `InvalidInput` before the writer; nothing is reserved or sent, and the session
+/// stays open (its flow is released only when the session ends).
+#[test]
+fn sue4_shared_reply_from_a_domain_is_invalid_input() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let b = Arc::new(Backend::default());
+    *b.answer.lock().unwrap() = Some(Ok((addr("1.1.1.1:53"), Vec::new(), flow(7))));
+    let h = Arc::new(Recording::default());
+    let d = recording_deps(&rt, &b, &h);
+    let nat = d.nat(std::time::Duration::from_secs(60));
+    d.new_packet(&nat, b"q", &pktinfo([198, 18, 0, 1]), addr("10.0.0.2:5353"));
+    let reply = h.replies.lock().unwrap().first().cloned().expect("the session's reply");
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let domain = Address::new("dns.example", 53);
+    assert!(matches!(domain, Address::Domain(..)), "{domain:?}");
+    let sent = reply.poll_write_back(&mut cx, b"a", &domain);
+    let Poll::Ready(Err(e)) = sent else { panic!("{sent:?}") };
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(e.to_string(), "shared eBPF UDP reply from a domain");
+    assert!(b.reserved.lock().unwrap().is_empty(), "no reply token for a domain");
+    assert!(b.released.lock().unwrap().is_empty(), "the session is not closed");
+    assert_eq!(d.table.count(), 1);
+    reply.session_ended();
+    assert_eq!(d.table.count(), 0);
+    nat.close();
+}
+
 /// SU-E5 — shared_rewrite.go @e04d310:151-160 (@8fcc403:178-191), listener.go (loopUDPIn): only
 /// started UDP listeners get a read loop; a set with none starts nothing and is not an error
 /// (the started path binds with IP_TRANSPARENT: core-ebpf-tc `shared_udp_e2e_tests` SE1-SE2).
