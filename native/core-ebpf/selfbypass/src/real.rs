@@ -238,9 +238,6 @@ impl LoadedProgram for SysProgram {
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
         self
     }
-    fn fd(&self) -> Option<i32> {
-        Some(self.0.fd())
-    }
 }
 
 /// A probe socket; dropping it closes the descriptor.

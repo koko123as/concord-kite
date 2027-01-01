@@ -149,6 +149,7 @@ pub mod tc_listeners;
 pub mod tc_start;
 pub mod tc_stats;
 pub mod tc_udp_loop;
+pub mod tracker_resources;
 pub mod udp_oob_batch;
 pub mod udp_reply_socket;
 pub mod udp_send;

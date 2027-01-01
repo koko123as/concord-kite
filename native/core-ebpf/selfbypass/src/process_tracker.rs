@@ -379,15 +379,14 @@ impl ProcessTracker {
     /// runtime_resources.go:146-162 `ProcessTracker.RuntimeResources` under `t.access.RLock()`:
     /// `f` sees the descriptors of what the tracker holds while its lock is held (so none can be
     /// closed and reused under it). Go's `t.programs` are the programs its links keep attached
-    /// (release cleanup first, then the hooks, process_tracker.go:161-171, :229) plus any loaded
-    /// one not attached; its maps are `owners`, `stats`, `policy` (`policyUID`) and `metadata`, a
+    /// (release cleanup first, then the hooks, process_tracker.go:161-171, :229; a program that
+    /// failed to attach is closed during rollback here, so none is held unattached); its maps are `owners`, `stats`, `policy` (`policyUID`) and `metadata`, a
     /// nil one (or, here, one with no descriptor) absent. `Close` never clears `metadata`
     /// (process_tracker.go:457-494: the map is the SelfBypass's), so a closed tracker with a UID
     /// policy still names it.
     pub fn with_kernel_objects<R>(&self, f: impl FnOnce(&TrackerKernelObjects) -> R) -> R {
         let s = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let mut programs: Vec<i32> = s.links.iter().flatten().filter_map(|l| l.program_fd()).collect();
-        programs.extend(s.programs.iter().flatten().filter_map(|p| p.fd()));
+        let programs: Vec<i32> = s.links.iter().flatten().map(|l| l.program_fd()).filter(|fd| *fd >= 0).collect();
         let maps = [
             ("owners", s.owners.as_ref().map(|m| m.fd())),
             ("stats", s.stats.as_ref().map(|m| m.fd())),
