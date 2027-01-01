@@ -4453,3 +4453,11 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 批 66：be52187 → ebb30b8（`merge: wip/feat/r28-c2b (855b566) into batch66`）；预跑 wip/ci/m-r28-9 run 53144876561 GREEN；推送 → ebb30b8。
 - 无依赖改动，0005 无需同步。integrate 自身 run：edfe6b0 53145742516、be52187 53147470722 被并发取消，ebb30b8 run 53147511056 覆盖三批（推送时进行中）。批 61–63 的 integrate run 53142077658 GREEN（确认）。
 - 未合：c3b（§217 须修 M1）；c2 r28-s2（作者 run 53141643463 RED，未登记待审）。
+
+## §218 审查：c1 后端有前端无入口的决定 + 删 clash.ts 死代码（origin/wip/feat/r28-c1c @23592ff）（第二十八轮机动线，非作者审）
+范围：相对 ff70426 四个提交；3 文件 +28/−11（panel/src/clash.ts 删 `getEbpf`/`EbpfState`/`getVersion`，tests/panel/e2e.py 新断言，docs/interface-sweep.md §5）。作者 run 53144291394（core,concordd,panel,build）GREEN（据 queue/c1.md）。
+- D-S2a（GET a=mode 不加面板入口）、D-S2b（ebpf_diag 的 scope/raw=1 不加）：对照 NetProxy dfa07887 管理端——ServiceRepository.kt:49-51 只 `PUT /mode`，ConfigRepository.kt:86-87 `ebpfStatus(mode="configured")` 无 raw（确认打开）。与出货面板一致，决定 + 参考 + 理由齐全（确认）。
+- D-S3：删除的三项全仓无调用者（tsc 通过即证，build 作业绿）；e2e 钉住「从不请求核心 /ebpf、/version」「ebpf_diag 只默认 scope、无 raw」「a=mode 只 POST」（确认）。
+- 规则：无删测试、零 Go（确认）。
+### 结论
+- **3444f87 / aceaccf / 8f7ae3b / 23592ff：过，无须修**（确认）→ 入批 67（预跑 jobs=all）。
