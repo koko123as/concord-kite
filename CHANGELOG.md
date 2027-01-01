@@ -6,7 +6,7 @@
 - 本机数据平面为 cgroup 时，生成的 `local.bypass-mark` 不再自动加入 ROUTING_MARK（只写 `EBPF_LOCAL_BYPASS_MARK`），与 NetProxy 一致。此前 Android 15+ 上 cgroup 数据平面必然报「cgroup bypass mark requires bpf_getsockopt(SO_MARK) … attach cgroup SO_MARK probe: Operation not permitted」，监听器起不来。
 - socket_assign 数据平面同样不再自动把 ROUTING_MARK 写进 `local.bypass-mark`（两种数据平面都只写用户设置的 `EBPF_LOCAL_BYPASS_MARK`，为空不写该键），与 NetProxy 默认的 socket_assign 配置一致。核心自己的连接照旧不被接管：每个核心套接字按 cookie 登记进自旁路表，TC 本机出口程序先查它再放行（与 NetProxy / sing-box 相同）。
 - cgroup 数据平面 SO_MARK 探测挂载失败时的报错改用 Go 文本，与 sing-ebpf 一致：`attach cgroup SO_MARK probe: (create link: operation not permitted | attach program: operation not permitted)`，不再是 Rust 的 `Operation not permitted (os error 1)`。
-- 假 IPv6（`local.fake6`）由核心真正建拆：cgroup 数据平面下创建 dummy 网卡 concord6、假地址与每个无真实 IPv6 的上行网络表里的默认路由，切网时重算，关闭时拆除。此前核心只校验该字段、从未创建 concord6，假 IPv6 一直不生效。socket_assign 下暂不应用（核心日志一条 warn）。
+- 假 IPv6（`local.fake6`）由核心真正建拆：cgroup 数据平面下创建 dummy 网卡 concord6、假地址与每个无真实 IPv6 的上行网络表里的默认路由，切网时重算，关闭时拆除。此前核心只校验该字段、从未创建 concord6，假 IPv6 一直不生效。socket_assign 下同样应用，并把本机出口程序也挂到 concord6（clsact egress），进入 concord6 的应用 IPv6 由核心接管。
 
 ### 面板
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。

@@ -262,14 +262,23 @@ impl Inner {
         // (removed first on close); its failure fails the start like any capability (§5: no
         // silent off)
         if result.is_ok() {
-            use crate::fake6::{fake6_plan, socket_assign_warning, Fake6Plan, Fake6Resource};
-            match fake6_plan(self.spec.fake6, self.spec.data_planes.local) {
-                Fake6Plan::Off => {}
-                Fake6Plan::NotWithSocketAssign(addr) => tracing::warn!("{}", socket_assign_warning(addr)),
-                Fake6Plan::Apply(addr) => match Fake6Resource::start(addr, &self.deps) {
-                    Ok(resource) => owned.resources.hooks.push(Box::new(resource)),
-                    Err(e) => result = Err(e),
-                },
+            use crate::fake6::{fake6_plan, Fake6Egress, Fake6Plan, Fake6Resource};
+            let started = match fake6_plan(self.spec.fake6, self.spec.data_planes.local) {
+                Fake6Plan::Off => None,
+                Fake6Plan::Apply(addr) => Some(Fake6Resource::start(addr, None, &self.deps)),
+                // Q8: the local egress program of this start's TC backend also on concord6
+                Fake6Plan::ApplyWithEgress(addr) => Some(match owned.start.started_backend.clone() {
+                    Some(backend) => {
+                        let egress = Fake6Egress { backend, priority: self.spec.tc_priority };
+                        Fake6Resource::start(addr, Some(egress), &self.deps)
+                    }
+                    None => Err("local.fake6: the TC data plane has no backend for concord6".to_string()),
+                }),
+            };
+            match started {
+                None => {}
+                Some(Ok(resource)) => owned.resources.hooks.push(Box::new(resource)),
+                Some(Err(e)) => result = Err(e),
             }
         }
         match result {
