@@ -4267,3 +4267,8 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - **M-206-1 复审（确认）**：`OobPacketBatchWriter::offload_disabled()` 改 `#[cfg(test)] pub(crate)`，唯一调用者 udp_oob_batch_tests.rs（同 crate）。**已修，无须修**。故 0e1644e 随 e061e81 一并合入。c3 之后的 7c4369f（GSO 写入器接入 TC/shared 回写）不在本批，待 c3.md 标 CI 全绿后另审。
 - **c2 B1–B3（作者 run 53113150931 / 53113307476 / 53113523682 均 GREEN，据 c2.md 与主代理转告）**：B1 `tc::runtime_resources`（sing-ebpf 57b271b runtime_resources.go / map_occupancy.go / map_count.go 的检查与预算枚举）、B2 `runtime_resources_prod`（BPF_OBJ_GET_INFO_BY_FD、BPF_MAP_GET_FD_BY_ID、NextKey；element-count 迭代器不加载 → Hash/LRUHash 报 kernel_count_unavailable，按无 BTF 路径处理，已登记）、B3 ext `ListenerRuntime::kernel_owners`（lifecycle 锁内快照运行中的 owners，K2 对未接资源读取的 owner 报 unknown 点名）。抽查：7 文件 +1614/−6；新增 pub 函数均有生产调用者（`git grep` 逐个确认：kernel_owner_resources、inspect_kernel_owners、register_listener_with_kernel_owners、read_kernel_map_counts、map_occupancy_status、inspect_socket_metadata 等）；特权用例 RP2 为 `#[ignore]` + KITE_EBPF_PRIV=1；零 Go、无本机路径、无删测试（确认）。未逐行对照 57b271b 全部 runtime_resources.go（推断一致，依作者行为清单与 CI）。owner 自身资源读取未接属已登记遗留，不作须修（主代理定）。**过，无须修**。
 - 合并冲突（确认）：de6ec2f 与批 56/c1 在 ext/src/diagnostics_snapshot.rs 模块头「Not wired yet」列表、tc/src/lib.rs 模块声明冲突；解法：列表保留 c2 的 owners 遗留说明、删去已接的 `cgroup.` 行；lib.rs 三个模块按字母序并存。
+
+### 批 56 合入（确认）
+- ck22-m fbc9042 → bce1dca（`merge: wip/feat/r19-cgroup-backend (2f221f6) into batch56`）→ 5f8cfb2（`merge: wip/feat/r26-c3 (6dc0f2b) into batch56`），--no-ff，无冲突。
+- 预跑 wip/ci/m-r27-1 @5f8cfb2，jobs=all，run 53115085959：panel、core、core-ebpf、core-ebpf-ext、concordd、core-ebpf-privileged-tc、build 七作业全 success，VERDICT: GREEN。
+- 推送：integrate/ebpf fbc9042 → 5f8cfb2（只推一次）。
