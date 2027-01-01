@@ -4738,3 +4738,13 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 合并提示：service.rs 与 fix/audit-life-stop-timeout（§252）同文件，二者都改 stop_core 周边；fb53d68 改 stop_core 返回值的话，这里 `self.stop_core();` 需随之处理（见 §252）。
 ### 结论
 - **bdf54ee：可合**（确认）。
+
+## §247 审查：保留的 eBPF listener 让出 self-bypass 槽（origin/fix/audit-selfbypass-slot @1fe0953，基于 4f7dcae）（非作者审）
+- 问题复核（确认，代码）：旧 `close_resources` 在钩子卸不掉时提前返回，tracker 仍在进程级槽内且已 claim；下一个 listener 的 build `prepare_self_bypass` → `NetworkSelfBypass::set` 报 `eBPF self-bypass tracker is already configured`，走不到 initialize 的 `System::retry_retained`，kite-ebpf 要到核心重启才回来。§243/docs 原句「直到 ebpfcleanup 重试成功」确实不成立，本分支在 docs/ebpf-config.md 就地更正。
+- 上游核对（确认，sing-box e04d310）：`protocol/ebpf/lifecycle_close.go:43-46` 卸载失败保留 owner 与依赖（含 self-bypass）；`route/network_ebpf.go` 槽 `ebpfSelfBypassState` 挂在每个箱子的 network manager 上；`cmd/sing-box/cmd_run.go:202-206` 重载即新建箱子；`common/dialer/ebpf_self_bypass_linux.go:350-395` PrepareEBPFSelfBypass 新建 tracker 放进（新箱子的空）槽。引用准确。
+- 实现（确认）：抽出 `close_owned(owned, slot)`；保留分支只 `slot.clear(tracker)`，tracker 留在实例上、registry 不关（不违反上游「钩子仍挂时不撤 self-bypass」的注释，已登记的 socket 仍旁路）。`clear` 是 ptr_eq 的 CAS（socket_hook.rs:96-102，对应 ClearEBPFSelfBypass），重试关闭时对旧 tracker 的 clear 不会清掉后继的 tracker——单测末段断言了这一点。非保留分支与旧代码逐行等价（仅 `network()` 换成参数 `slot`）。
+- 残留差异（推断，非阻断）：保留期间旧钩子只认旧 tracker，后继 listener 新建的自身 socket 登记在新 tracker；这与上游「旧箱子 ebpfcleanup 里的 inbound + 新箱子新 tracker」的局面相同，不是本分支引入的偏离。
+- 测试（确认，读码）：`retained_close_lets_the_slot_go_for_the_next_listener`（StuckHook 可切换失败），覆盖保留 → 槽空 → 后继 set 成功 → 重试关闭只关旧的。注释带上游文件:行号。
+- CI（确认）：run 53184861892（1fe0953）**GREEN**。
+### 结论
+- **1fe0953：可合**（确认）。
