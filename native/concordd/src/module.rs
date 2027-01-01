@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::settings::Ini;
+use crate::settings::{setting, Ini};
 use crate::util::{alive, now_secs, self_exe, Paths};
 
 const USAGE: &str = "usage: concordd install MODPATH [BOOTMODE] | boot | uninstall";
@@ -175,14 +175,6 @@ fn set_perm_recursive(dir: &Path, uid: u32, gid: u32, dmode: u32, fmode: u32) {
     }
 }
 
-/// a version tag newer than another: the digit runs compared as numbers, a missing one is 0
-/// (customize.sh's awk); a build of main (v0.1.1+3-main.7305c41) is newer than the release it
-/// follows, and of two builds of different commits after the same release the new one wins
-/// (corebin::tag_cmp)
-fn tag_newer(old: &str, new: &str) -> bool {
-    matches!(crate::corebin::tag_cmp(old, new), Some(std::cmp::Ordering::Less) | None)
-}
-
 // ---------------------------------------------------------------- install
 pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
     let data = &p.dir;
@@ -195,29 +187,18 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
         let _ = fs::create_dir_all(data.join(d));
     }
 
-    // always refresh binaries, scripts, panel; a core upgraded from the panel (bin/concord.user)
-    // is kept unless this module bundles a newer one
-    if bin.join("concord.user").is_file() && bin.join("concord").is_file() {
+    // always refresh binaries, scripts, panel. The core is updated with the module only (the
+    // panel's separate core upgrade is gone: NetProxy has none): a core an older install upgraded
+    // from the panel (bin/concord.user) is replaced by the bundled one
+    if bin.join("concord.user").is_file() {
         let old = sub(&bin.join("concord.tag"));
-        let new = sub(&mbin.join("concord.tag"));
-        // the module's core is static with the eBPF data plane; a core upgraded from the panel
-        // before that (upstream's dynamic release) is replaced whatever its version
-        let usable =
-            || crate::corebin::inspect(&bin.join("concord")).is_ok_and(|i| crate::corebin::refuse(&i).is_none());
-        if tag_newer(&old, &new) {
-            let _ = fs::remove_file(bin.join("concord.user"));
-        } else if !usable() {
-            say(&format!("- Replacing the core upgraded from the panel ({old}): not a static core with eBPF"));
-            let _ = fs::remove_file(bin.join("concord.user"));
-        } else {
-            say(&format!("- Keeping the core upgraded from the panel ({old})"));
-            let _ = fs::rename(mbin.join("concord"), mbin.join("concord.keep"));
-            let _ = fs::rename(mbin.join("concord.tag"), mbin.join("concord.tag.keep"));
-        }
+        say(&format!("- Replacing the core upgraded from the panel ({old}): the core comes with the module"));
+        let _ = fs::remove_file(bin.join("concord.user"));
     }
     cp_glob(&mbin, &bin, true);
-    let _ = fs::remove_file(bin.join("concord.keep"));
-    let _ = fs::remove_file(bin.join("concord.tag.keep"));
+    for f in ["concord.keep", "concord.tag.keep", "concord.bak", "concord.tag.bak"] {
+        let _ = fs::remove_file(bin.join(f));
+    }
     // the core is a static ELF built from source: the musl loader and libraries upstream's dynamic
     // release needed (lib/) are no longer shipped, an older install's copy goes
     rm_rf(&data.join("lib"));
@@ -367,17 +348,6 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
     0
 }
 
-/// `${K:-default}` of the settings (the environment when settings.ini does not set it, as the
-/// sourced file left it)
-fn setting(ini: &Ini, k: &str, d: &str) -> String {
-    let v = ini.raw(k).map(str::to_string).or_else(|| std::env::var(k).ok()).unwrap_or_default();
-    if v.is_empty() {
-        d.to_string()
-    } else {
-        v
-    }
-}
-
 fn ms(var: &str, d: u64) -> Duration {
     Duration::from_millis(std::env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(d))
 }
@@ -465,21 +435,6 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tags_like_the_awk() {
-        assert!(tag_newer("v1.19.2", "v1.19.20"));
-        assert!(!tag_newer("v1.19.10", "v1.19.3"));
-        assert!(!tag_newer("v1.19.3", "v1.19.3"));
-        assert!(tag_newer("v1.19", "v1.19.0.1"));
-        assert!(tag_newer("", "v1"));
-        assert!(!tag_newer("alpha-2", "alpha"));
-        assert!(tag_newer("v1.19.17+3", "v1.19.17+4"));
-        assert!(tag_newer("v0.1.1+3", "v0.1.1+3-main.7305c41"));
-        assert!(!tag_newer("v0.1.1+3-main.7305c41", "v0.1.1+3"));
-        assert!(tag_newer("v0.1.1+3-main.1234abc", "v0.1.1+3-main.7305c41"));
-        assert!(!tag_newer("v0.1.1+3-main.7305c41", "v0.1.1+3-main.7305c41"));
-    }
 
     #[test]
     fn set_perm_tree() {

@@ -1,0 +1,10 @@
+[package]
+name = "core-ebpf-asm"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "BPF programs sing-ebpf assembles in Go (cilium/ebpf asm), hand-built as instruction sequences in Rust"
+publish = false
+
+[lib]
+name = "core_ebpf_asm"

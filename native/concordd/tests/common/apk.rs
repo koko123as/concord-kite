@@ -1,4 +1,4 @@
-//! Test APKs for concordd's icon / label reader (native/concordd/src/apk.rs), written from scratch
+//! Test APKs and zips (once for concordd's APK icon / label reader, src/apk.rs, deleted in b3: the panel e2e still lists the test apps), written from scratch
 //! (was tests/apk/mkapk.py): binary AndroidManifest.xml (UTF-16 string pool), resources.arsc
 //! (UTF-8 pools, a plain and a sparse type chunk, densities, locales), deflated and stored zip
 //! entries.

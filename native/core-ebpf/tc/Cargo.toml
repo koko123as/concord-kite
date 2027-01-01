@@ -1,0 +1,40 @@
+[package]
+name = "core-ebpf-tc"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "kite-ebpf TC runtime: tc_control state and its rollback, destination policy updates behind the LPM gate, clsact filter attach/detach, the assignment janitor and the interface-monitor hooks (sing-ebpf internal/core/tc*.go, runtime/tc_*.go)"
+publish = false
+
+[lib]
+name = "core_ebpf_tc"
+
+# The build script only embeds the TC objects named by CORE_EBPF_TC_OBJ_DIR (N3, see build.rs):
+# `cargo test -p core-ebpf-tc` needs no nightly / bpf-linker.
+# Kernel effects (map writes, rtnetlink) sit behind traits; the system implementations are in
+# `sys` and `netlink`, the decisions and their rollback are pure and tested here. Nothing here
+# depends on the concord core: the FlowHandler glue is ext's.
+[dependencies]
+# aya_load: the TcObjectLoader over aya and the object rewriter (b.2)
+aya = { version = "0.16", default-features = false }
+core-ebpf-abi = { path = "../abi" }
+# map_count_prod: the hand-built sb_map_count iterator program (map_count.go:29-67)
+core-ebpf-asm = { path = "../asm" }
+core-ebpf-config = { path = "../config" }
+core-ebpf-loader = { path = "../loader" }
+core-ebpf-maps = { path = "../maps" }
+core-ebpf-probe = { path = "../probe" }
+core-ebpf-runtime-core = { path = "../runtime-core" }
+# delivery: BackendSelection (sing-ebpf internal/selection/model.go), shared with self-bypass
+core-ebpf-selfbypass = { path = "../selfbypass" }
+libc = "0.2"
+
+[dev-dependencies]
+# cgroup_udp_e2e_tests: the cgroup UDP session rules (newCgroupPacket, cgroupPacketWriter) run on
+# the production backend in the privileged end-to-end test; udp-nat depends only on config
+core-ebpf-udp-nat = { path = "../udp-nat" }
+# differential test against the Go reference (src/policy_update_goref.rs; skipped unless
+# CK_GOREF_BIN is set) and property tests of the netlink filter against a transcription of the
+# Go parsers (N1-N3)
+proptest = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"

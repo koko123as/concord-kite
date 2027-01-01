@@ -1,29 +1,25 @@
-//! update: the module's and the core's own updates (was scripts/upgrade.sh).
-//!   check [CHANNEL]  -> {"module":{installed, latest, available} | {error, detail}, "core":{...}}
-//!   module           -> download the newer module zip, check its sha256, install (reboot to apply)
-//!   core [CHANNEL]   -> CHANNEL auto|release|alpha; swap in the newer core, roll back if it does
-//!                       not start
-//! Downloads go through fetch (bin/curl). With UPDATE_VIA_CORE=1 and the core running they go
-//! through the core's loopback listener (PROBE_PORT) instead of directly.
-//! Test hooks (env): UPDATE_JSON, CORE_REPO, CORE_ASSET_RE (a suffix, "...$"), CONCORD_GITHUB_API,
-//! CHECK_CT / CHECK_MT (check limits).
+//! update: the module's own update (was scripts/upgrade.sh).
+//!   check   -> {"module":{installed, latest, available} | {error, detail}}
+//!   module  -> download the newer module zip, check its sha256, install (reboot to apply)
+//! The check follows NetProxy src/netproxyd/internal/httpapi/updates.go::latestRelease: only the
+//! release metadata (update.json: version, versionCode) is read, at most 16 KiB, version 1-64
+//! characters and versionCode >= 1, within 12 seconds. The core has no update of its own (NetProxy
+//! has none): it comes with the module.
+//! Downloads go through fetch (bin/curl), directly (UPDATE_VIA_CORE is retired).
+//! Test hooks (env): UPDATE_JSON, CHECK_CT / CHECK_MT (check limits).
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crate::corebin;
 use crate::fetch::{self, Opts};
 use crate::json::{self, Map, Value};
 use crate::paths::Layout;
-use crate::settings::Ini;
-use crate::util::{self, kv_get, log, read_text, run_service, Limit};
+use crate::util::{self, kv_get, log, read_text, Limit};
 
+/// latestRelease reads at most 16384 bytes of update.json
+const MAX_UPDATE_JSON: u64 = 16384;
 const DEFAULT_UPDATE_JSON: &str = "https://raw.githubusercontent.com/koko123as/concord-kite/main/update.json";
-
-fn env_or(k: &str, d: &str) -> String {
-    std::env::var(k).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| d.to_string())
-}
 
 fn prop(lay: &Layout, k: &str) -> String {
     read_text(&lay.module_prop)
@@ -45,13 +41,6 @@ fn update_json_url(lay: &Layout) -> String {
     } else {
         u
     }
-}
-
-/// true when version a < b: the release parts as numbers (v0.1.1+3 -> 0 1 1 3), a build of main
-/// (v0.1.1+3-main.7305c41) after the release it follows; never for two builds of different commits
-/// (corebin::tag_cmp)
-pub fn vlt(a: &str, b: &str) -> bool {
-    corebin::tag_cmp(a, b) == Some(std::cmp::Ordering::Less)
 }
 
 /// A private work directory, removed when dropped.
@@ -77,21 +66,18 @@ impl Drop for Work {
     }
 }
 
-fn via_core(lay: &Layout) -> bool {
-    Ini::load(&lay.settings_ini()).raw("UPDATE_VIA_CORE") == Some("1") && fetch::core_running(lay)
-}
-
-fn opts(lay: &Layout, check: bool) -> Opts {
+fn opts(check: bool) -> Opts {
     let mut o = if check {
         let n = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d);
         Opts {
+            // latestRelease: 12 s for the whole request, a body of at most 16 KiB
             ct: n("CHECK_CT", 8),
-            mt: n("CHECK_MT", 20),
+            mt: n("CHECK_MT", 12),
             retry: 0,
             headers: Vec::new(),
             via_core: false,
             deadline: None,
-            max_bytes: None,
+            max_bytes: Some(MAX_UPDATE_JSON),
             as_root: false,
         }
     } else {
@@ -100,7 +86,8 @@ fn opts(lay: &Layout, check: bool) -> Opts {
         o.deadline = Some(std::time::Instant::now() + Limit::Download.dur());
         o
     };
-    o.via_core = via_core(lay);
+    // always direct (UPDATE_VIA_CORE retired, docs/settings-schema-6.md §2.4)
+    o.via_core = false;
     o
 }
 
@@ -134,81 +121,20 @@ fn module_info(lay: &Layout, w: &Work, o: &Opts) -> Result<ModuleInfo, String> {
     let j = get_json(lay, &url, w, "update.json", o)?;
     let s = |k: &str| j.get(k).map(Value::js_string).unwrap_or_default();
     let m_code = digits_of(j.get("versionCode"));
+    let version = s("version");
+    // latestRelease: version 1-64 characters, versionCode >= 1, else "暂时无法获取更新信息"
+    if !release_ok(&version, &m_code) {
+        return Err(format!("{}：update.json 缺少有效的 version / versionCode", fetch::host(&url)));
+    }
     let i_code = util::digits(&prop(lay, "versionCode"));
-    let available = !m_code.is_empty() && m_code.parse::<u64>().unwrap_or(0) > i_code.parse::<u64>().unwrap_or(0);
-    Ok(ModuleInfo { installed: prop(lay, "version"), latest: s("version"), zip: s("zipUrl"), available })
+    let available = m_code.parse::<u64>().unwrap_or(0) > i_code.parse::<u64>().unwrap_or(0);
+    Ok(ModuleInfo { installed: prop(lay, "version"), latest: version, zip: s("zipUrl"), available })
 }
 
-// ------------------------------------------------------------------ core
-
-struct CoreInfo {
-    installed: String,
-    tag: String,
-    url: String,
-    sums: String,
-    available: bool,
-}
-
-fn asset_matches(u: &str, re: &str) -> bool {
-    match re.strip_suffix('$') {
-        Some(suf) => u.ends_with(suf),
-        None => u.contains(re),
-    }
-}
-
-/// the installed core's version: bin/concord.tag, else `concord --version`
-fn core_version(lay: &Layout) -> String {
-    let tag = util::cat(&lay.bin("concord.tag"));
-    let tag = tag.lines().next().unwrap_or("").trim_end_matches('\r').to_string();
-    if !tag.is_empty() {
-        return tag;
-    }
-    let v = run_core_version(&lay.bin("concord"));
-    format!("v{}", v.trim_start_matches(|c: char| !c.is_ascii_digit()))
-}
-
-/// `CORE --version`, run directly: the module's core is a static ELF (corebin)
-fn run_core_version(bin: &Path) -> String {
-    let mut c = std::process::Command::new(bin);
-    c.arg("--version");
-    let o = util::run_limited(c, None, Duration::from_secs(10));
-    o.stdout.lines().next().unwrap_or("").to_string()
-}
-
-/// GitHub releases, newest first: release = newest non-prerelease with an aarch64 musl core,
-/// alpha = newest of all
-fn core_info(lay: &Layout, ch: &str, w: &Work, o: &Opts) -> Result<CoreInfo, String> {
-    let repo = env_or("CORE_REPO", "concord-net/concord");
-    let re = env_or("CORE_ASSET_RE", "aarch64-unknown-linux-musl$");
-    let api = env_or("CONCORD_GITHUB_API", "https://api.github.com");
-    let mut o = o.clone();
-    o.headers.push("Accept: application/vnd.github+json".into());
-    let j = get_json(lay, &format!("{api}/repos/{repo}/releases?per_page=10"), w, "rel.json", &o)?;
-    let alpha = ch == "alpha";
-    let (mut tag, mut url, mut sums) = (String::new(), String::new(), String::new());
-    for r in j.as_arr().map(Vec::as_slice).unwrap_or(&[]) {
-        if !alpha && r.get("prerelease") == Some(&Value::Bool(true)) {
-            continue;
-        }
-        let assets: Vec<String> = r
-            .get("assets")
-            .and_then(Value::as_arr)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.get("browser_download_url").and_then(Value::as_str).map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(u) = assets.iter().find(|u| asset_matches(u, &re)) {
-            tag = r.get("tag_name").map(Value::js_string).unwrap_or_default();
-            url = u.clone();
-            sums = assets.iter().find(|u| u.ends_with("SHA256SUMS")).cloned().unwrap_or_default();
-            break;
-        }
-    }
-    let installed = core_version(lay);
-    let available = !tag.is_empty() && vlt(&installed, &tag);
-    Ok(CoreInfo { installed, tag, url, sums, available })
+/// updates.go::latestRelease's checks on the metadata: `len(Version) == 0 || len(Version) > 64 ||
+/// Build < 1` is refused
+fn release_ok(version: &str, code: &str) -> bool {
+    !version.is_empty() && version.len() <= 64 && code.parse::<u64>().is_ok_and(|c| c >= 1)
 }
 
 // ------------------------------------------------------------------ check
@@ -238,52 +164,34 @@ fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) 
     rx.recv_timeout(Duration::from_secs(secs)).ok()
 }
 
-/// The panel's check: short limits (8 s to connect, 20 s per part, no retry), module and core read
-/// in parallel, each part its result or {error, detail}. Failures go to service.log too.
-pub fn check(lay: &Layout, ch: &str) -> String {
-    let o = opts(lay, true);
-    // each part at most CHECK_MT + 2 s (and never past the panel's limit, CONCORDD_LIMIT_CHECK)
+/// The panel's check: short limits (8 s to connect, 12 s in all, no retry, at most 16 KiB), the
+/// module's update.json only, its result or {error, detail}. Failures go to service.log too.
+pub fn check(lay: &Layout) -> String {
+    let o = opts(true);
+    // at most CHECK_MT + 2 s (and never past the panel's limit, CONCORDD_LIMIT_CHECK)
     let lim = (o.mt + 2).min(Limit::Check.secs());
     let mut o = o;
     o.deadline = Some(std::time::Instant::now() + Duration::from_secs(lim));
-    let route = if o.via_core { "经核心" } else { "直连 GitHub" };
-    let (l1, o1) = (lay.clone(), o.clone());
-    let module = std::thread::spawn(move || {
-        within(lim, move || {
-            let w = Work::new(&l1, "m");
-            match module_info(&l1, &w, &o1) {
-                Ok(m) => part_ok(&m.installed, &m.latest, m.available),
-                Err(e) => part_err("无法读取 update.json", &e),
-            }
-        })
-    });
-    let (l2, o2, ch2) = (lay.clone(), o.clone(), ch.to_string());
-    let core = std::thread::spawn(move || {
-        within(lim, move || {
-            let w = Work::new(&l2, "c");
-            match core_info(&l2, &ch2, &w, &o2) {
-                Ok(c) => part_ok(&c.installed, &c.tag, c.available),
-                Err(e) => part_err("无法读取核心 Release", &e),
-            }
-        })
-    });
-    let m = module.join().ok().flatten().unwrap_or_else(|| {
+    let l1 = lay.clone();
+    let m = within(lim, move || {
+        let w = Work::new(&l1, "m");
+        match module_info(&l1, &w, &o) {
+            Ok(m) => part_ok(&m.installed, &m.latest, m.available),
+            Err(e) => part_err("无法读取 update.json", &e),
+        }
+    })
+    .unwrap_or_else(|| {
         part_err(
             "无法读取 update.json",
-            &format!("{}：{lim} 秒内没有完成（{route}，网络慢或被拦截）", fetch::host(&update_json_url(lay))),
+            &format!("{}：{lim} 秒内没有完成（直连 GitHub，网络慢或被拦截）", fetch::host(&update_json_url(lay))),
         )
     });
-    let c = core.join().ok().flatten().unwrap_or_else(|| {
-        part_err("无法读取核心 Release", &format!("api.github.com：{lim} 秒内没有完成（{route}，网络慢或被拦截）"))
-    });
-    let (mj, cj) = (json::compact(&Value::Obj(m.clone())), json::compact(&Value::Obj(c.clone())));
-    if m.contains("error") || c.contains("error") {
-        let strip = |s: &str| s[1..s.len() - 1].to_string();
-        log(lay, "upgrade", &format!("check failed: module {{{}}} core {{{}}}", strip(&mj), strip(&cj)));
+    let mj = json::compact(&Value::Obj(m.clone()));
+    if m.contains("error") {
+        log(lay, "upgrade", &format!("check failed: module {{{}}}", &mj[1..mj.len() - 1]));
     }
     let mut all = Map::new();
     all.insert("module", Value::Obj(m));
-    all.insert("core", Value::Obj(c));
     json::compact(&Value::Obj(all))
 }
 
@@ -307,9 +215,35 @@ fn fetch_hex(f: &Path) -> Option<String> {
     crate::sha256::file_hex(f).ok()
 }
 
+/// Whether a zip file's central directory names `name` (the module zip must carry module.prop; the
+/// root manager's installer reads the rest). Only the end-of-central-directory record and the
+/// central directory headers are read (was apk.rs's zip reader).
+fn zip_has(path: &Path, name: &str) -> bool {
+    let Ok(d) = fs::read(path) else { return false };
+    let u16le = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let u32le = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    // EOCD: PK\5\6, at most 22 + 65535 bytes from the end
+    let lo = d.len().saturating_sub(22 + 0xffff);
+    let Some(e) = (lo..d.len().saturating_sub(21)).rev().find(|&i| d[i..].starts_with(b"PK\x05\x06")) else {
+        return false;
+    };
+    let (Some(n), Some(mut o)) = (u16le(e + 10), u32le(e + 16)) else { return false };
+    for _ in 0..n {
+        if !d.get(o..).is_some_and(|r| r.starts_with(b"PK\x01\x02")) {
+            return false;
+        }
+        let (Some(nl), Some(xl), Some(cl)) = (u16le(o + 28), u16le(o + 30), u16le(o + 32)) else { return false };
+        if d.get(o + 46..o + 46 + nl) == Some(name.as_bytes()) {
+            return true;
+        }
+        o += 46 + nl + xl + cl;
+    }
+    false
+}
+
 /// Download the newer module, check it, install it with the root manager's own installer.
 pub fn module(lay: &Layout) -> Result<String, String> {
-    let o = opts(lay, false);
+    let o = opts(false);
     let w = Work::new(lay, "module");
     let m = module_info(lay, &w, &o).map_err(|e| format!("读取 update.json 失败：{e}"))?;
     if !m.available {
@@ -332,7 +266,7 @@ pub fn module(lay: &Layout) -> Result<String, String> {
     if !sha_ok(&want, &zip) {
         return Err("sha256 不匹配，已放弃安装".into());
     }
-    if !crate::apk::Zip::open(&zip).is_some_and(|z| z.has("module.prop")) {
+    if !zip_has(&zip, "module.prop") {
         return Err("下载到的不是模块 zip".into());
     }
     let mut c = if let Some(k) = find_cmd("ksud", &["/data/adb/ksud"]) {
@@ -361,100 +295,17 @@ pub fn module(lay: &Layout) -> Result<String, String> {
     Ok(format!("已安装 {}，重启手机后生效", m.latest))
 }
 
-fn core_status_running(lay: &Layout) -> bool {
-    let o = run_service(lay, &["status"], true, Limit::Quick);
-    o.stdout.lines().any(|l| l.starts_with("running"))
-}
-
-/// Swap in the newer core; a core that does not start is rolled back. `locked`: the caller holds
-/// the state lock (the panel API), so `service restart` does not wait for it.
-pub fn core(lay: &Layout, ch: &str, locked: bool) -> Result<String, String> {
-    let o = opts(lay, false);
-    let w = Work::new(lay, "core");
-    let ci = core_info(lay, ch, &w, &o).map_err(|e| format!("读取核心 Release 失败：{e}"))?;
-    if ci.url.is_empty() {
-        return Err("Release 里没有 aarch64 musl 核心".into());
-    }
-    if !ci.available {
-        return Ok(format!("核心已是最新（{}）", ci.installed));
-    }
-    let dl = w.f("core.dl");
-    fetch::get(lay, &ci.url, &dl, &o).map_err(|e| format!("下载核心失败：{}", e.why))?;
-    if !ci.sums.is_empty() {
-        let sf = w.f("sums");
-        fetch::get(lay, &ci.sums, &sf, &o).map_err(|e| format!("下载 SHA256SUMS 失败：{}", e.why))?;
-        let name = ci.url.rsplit('/').next().unwrap_or("");
-        let want = util::cat(&sf)
-            .lines()
-            .find_map(|l| {
-                let (h, f) = l.split_once(' ')?;
-                let f = f.trim_start_matches(' ').trim_start_matches('*');
-                (f == name).then(|| h.to_string())
-            })
-            .unwrap_or_default();
-        if !sha_ok(&want, &dl) {
-            return Err("核心 sha256 不匹配，已放弃".into());
-        }
-    }
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dl, fs::Permissions::from_mode(0o755));
-    }
-    // upstream's release assets are dynamically linked and have no eBPF data plane: the module's
-    // core is a static build with it (cargo xtask build-core), updated with the module
-    let info = corebin::inspect(&dl).map_err(|e| format!("下载到的核心无法识别（{e}），已放弃"))?;
-    if let Some(why) = corebin::refuse(&info) {
-        log(lay, "upgrade", &format!("core {} refused: {why}", ci.tag));
-        return Err(format!("{} 的核心{why}，不能替换模块内置的静态核心；核心随模块更新，已放弃", ci.tag));
-    }
-    let v = run_core_version(&dl);
-    let first = v.split('.').next().unwrap_or("");
-    if !(v.contains('.') && !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit())) {
-        return Err("新核心无法运行（缺少库或架构不对），已放弃".into());
-    }
-    let was = core_status_running(lay);
-    let (bin, tagf) = (lay.bin("concord"), lay.bin("concord.tag"));
-    let (bak, tagbak) = (lay.bin("concord.bak"), lay.bin("concord.tag.bak"));
-    let _ = fs::copy(&bin, &bak);
-    let _ = fs::copy(&tagf, &tagbak);
-    let next = lay.bin("concord.new");
-    if fs::copy(&dl, &next).is_err() || fs::rename(&next, &bin).is_err() {
-        return Err("无法替换核心文件".into());
-    }
-    let _ = fs::write(&tagf, format!("{}\n", ci.tag));
-    let _ = fs::write(lay.bin("concord.user"), "");
-    if was {
-        let r = run_service(lay, &["restart"], locked, Limit::Start);
-        if r.code != 0 || !core_status_running(lay) {
-            let _ = fs::rename(&bak, &bin);
-            let _ = fs::rename(&tagbak, &tagf);
-            let _ = fs::remove_file(lay.bin("concord.user"));
-            let _ = run_service(lay, &["restart"], locked, Limit::Start);
-            log(lay, "upgrade", &format!("core {} did not start, rolled back to {}", ci.tag, ci.installed));
-            return Err(format!("新核心 {} 启动失败，已回退到 {}", ci.tag, ci.installed));
-        }
-    }
-    log(lay, "upgrade", &format!("core {} -> {}", ci.installed, ci.tag));
-    Ok(format!("核心已升级到 {}{}", ci.tag, if was { "，已重启" } else { "" }))
-}
-
-/// `concordd update check|module|core [auto|release|alpha]` (run from the terminal; upgrade.sh is gone): check prints
-/// the JSON answer, the upgrades one line "OK message" / "ERROR message".
+/// `concordd update check|module` (run from the terminal; upgrade.sh is gone): check prints the
+/// JSON answer, the upgrade one line "OK message" / "ERROR message".
 pub fn main(lay: &Layout, args: &[String]) -> i32 {
-    let ch = args.get(1).map(String::as_str).unwrap_or("");
-    if !matches!(ch, "" | "auto" | "release" | "alpha") {
-        eprintln!("bad channel {ch}");
-        return 2;
-    }
-    let res = match args.first().map(String::as_str) {
-        Some("check") => {
-            println!("{}", check(lay, if ch.is_empty() { "release" } else { ch }));
+    let res = match args {
+        [c] if c == "check" => {
+            println!("{}", check(lay));
             return 0;
         }
-        Some("module") => module(lay),
-        Some("core") => core(lay, if ch.is_empty() { "auto" } else { ch }, false),
+        [m] if m == "module" => module(lay),
         _ => {
-            eprintln!("usage: concordd update check|module|core [auto|release|alpha]");
+            eprintln!("usage: concordd update check|module");
             return 2;
         }
     };
@@ -475,17 +326,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn versions() {
-        assert!(vlt("v0.1.1", "v0.1.2"));
-        assert!(vlt("v0.1.1+3", "v0.1.1+4"));
-        assert!(!vlt("v0.1.10", "v0.1.9"));
-        assert!(!vlt("v1.0", "v1.0.0"));
-        assert!(vlt("", "v1"));
-        assert!(vlt("v0.1.1+3", "v0.1.1+3-main.7305c41"));
-        assert!(!vlt("v0.1.1+3-main.7305c41", "v0.1.1+3"));
-        assert!(vlt("v0.1.1+3-main.7305c41", "v0.1.1+4"));
-        assert!(!vlt("v0.1.1+3-main.7305c41", "v0.1.1+3-main.1234abc"));
-        assert!(asset_matches("x/concord-aarch64-unknown-linux-musl", "aarch64-unknown-linux-musl$"));
-        assert!(!asset_matches("x/concord-aarch64-unknown-linux-musl.gz", "aarch64-unknown-linux-musl$"));
+    fn module_zip_needs_module_prop() {
+        // a stored zip with one entry `name` (no data): local header, central directory, EOCD
+        let zip = |name: &str| {
+            let n = name.as_bytes();
+            let mut z = Vec::new();
+            z.extend_from_slice(b"PK\x03\x04");
+            z.extend_from_slice(&[0u8; 22]);
+            z.extend_from_slice(&(n.len() as u16).to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(n);
+            let cd = z.len() as u32;
+            z.extend_from_slice(b"PK\x01\x02");
+            z.extend_from_slice(&[0u8; 24]);
+            z.extend_from_slice(&(n.len() as u16).to_le_bytes());
+            z.extend_from_slice(&[0u8; 16]);
+            z.extend_from_slice(n);
+            let cl = z.len() as u32 - cd;
+            z.extend_from_slice(b"PK\x05\x06");
+            z.extend_from_slice(&[0u8; 4]);
+            z.extend_from_slice(&1u16.to_le_bytes());
+            z.extend_from_slice(&1u16.to_le_bytes());
+            z.extend_from_slice(&cl.to_le_bytes());
+            z.extend_from_slice(&cd.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z
+        };
+        let t = std::env::temp_dir().join(format!("concordd-zip-{}", std::process::id()));
+        fs::write(&t, zip("module.prop")).unwrap();
+        assert!(zip_has(&t, "module.prop"));
+        fs::write(&t, zip("other.txt")).unwrap();
+        assert!(!zip_has(&t, "module.prop"));
+        fs::write(&t, b"not a zip").unwrap();
+        assert!(!zip_has(&t, "module.prop"));
+        let _ = fs::remove_file(&t);
+    }
+
+    #[test]
+    fn release_metadata_like_latest_release() {
+        // updates.go::latestRelease: version 1-64 characters, versionCode >= 1
+        assert!(release_ok("v1.0", "1"));
+        assert!(release_ok(&"x".repeat(64), "42"));
+        assert!(!release_ok("", "1"));
+        assert!(!release_ok(&"x".repeat(65), "1"));
+        assert!(!release_ok("v1", "0"));
+        assert!(!release_ok("v1", ""));
     }
 }

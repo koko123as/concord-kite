@@ -376,10 +376,6 @@ export function confirmDialog(o: { title: string; message: ComponentChildren; co
   });
 }
 
-export function messageDialog(title: string, message: ComponentChildren): Promise<boolean> {
-  return confirmDialog({ title, message, cancelText: false, confirmText: '好' });
-}
-
 function InputBody(props: {
   o: { title: string; label: string; value?: string; placeholder?: string; multiline?: boolean; mono?: boolean; hint?: string; validate?: (v: string) => string };
   close: () => void;

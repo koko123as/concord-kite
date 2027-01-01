@@ -1,1 +1,1 @@
-{"ok":true,"changed":"DNS_UPSTREAMS","message":"eBPF 数据面已重新应用","apply":{"state":"SAVED","message":"核心未运行，启动时生效"}}
+{"ok":true,"changed":"DNS_UPSTREAMS","message":"","apply":{"state":"SAVED","message":"核心未运行，启动时生效"}}

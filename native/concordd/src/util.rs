@@ -317,8 +317,6 @@ pub enum Limit {
     Start,
     /// service stop (supervisor stop, kill -9 fallback, data plane down)
     Stop,
-    /// `concordd service rules up / down` (up / down) and `concordd ebpf status / diag`
-    Dataplane,
     /// quick reads (service status, pm)
     Quick,
     /// one proxy-group icon download
@@ -335,7 +333,6 @@ impl Limit {
             Limit::Apply => ("APPLY", 90),
             Limit::Start => ("START", 120),
             Limit::Stop => ("STOP", 45),
-            Limit::Dataplane => ("DATAPLANE", 60),
             Limit::Quick => ("QUICK", 15),
             Limit::Icon => ("ICON", 20),
         }
@@ -366,37 +363,6 @@ pub fn set_caller(who: &str) {
 
 fn caller() -> String {
     CALLER.with(|c| c.borrow().clone())
-}
-
-/// Run the data plane's `up` / `down` (`concordd service rules up|down`: the helper rules around
-/// the core's eBPF data plane) with a time limit and its own process group. Tests put a stub in its
-/// place with CONCORDD_EBPF_CMD (a program that gets the same arguments).
-pub fn run_ebpf<S: AsRef<OsStr>>(p: &Paths, args: &[S], locked: bool, limit: Limit) -> Out {
-    let first = args.first().map(|a| a.as_ref().to_string_lossy().into_owned()).unwrap_or_default();
-    let mut c = ebpf_cmd(p, &first);
-    c.args(args.iter().skip(1));
-    run_child(p, "ebpf", c, args, None, locked, limit)
-}
-
-/// The data plane command for `arg`: `up` / `down` are `concordd service rules up|down`, anything
-/// else (status, diag) `concordd ebpf ARG`; the test stub CONCORDD_EBPF_CMD gets `arg` as it is.
-/// CONCORD_DIR set.
-pub fn ebpf_cmd(p: &Paths, arg: &str) -> Command {
-    let mut c = match std::env::var_os("CONCORDD_EBPF_CMD") {
-        Some(stub) => Command::new(stub),
-        None => {
-            let mut c = Command::new(self_exe(p));
-            if matches!(arg, "up" | "down") {
-                c.args(["service", "rules"]);
-            } else {
-                c.arg("ebpf");
-            }
-            c
-        }
-    };
-    c.arg(arg);
-    c.env("CONCORD_DIR", &p.dir);
-    c
 }
 
 /// Run `concordd service args` (this binary; the start / stop / apply / diag work that keeps its

@@ -1,0 +1,15 @@
+[package]
+name = "core-ebpf-tools"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "kite-ebpf `concord tools ebpf`: the system implementation of core-ebpf-config's EbpfTools"
+publish = false
+
+[lib]
+name = "core_ebpf_tools"
+
+[dependencies]
+core-ebpf-config = { path = "../config" }
+core-ebpf-probe = { path = "../probe" }
+core-ebpf-runtime-core = { path = "../runtime-core" }

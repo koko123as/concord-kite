@@ -165,15 +165,6 @@ export function useProxies(): { proxies: Record<string, Proxy>; loaded: boolean;
   return { proxies, loaded: proxiesLoaded, error: proxiesError };
 }
 
-/** The selected node of every group, one string: changes whenever any selection changes. */
-export function selectionKey(all: Record<string, Proxy>): string {
-  return Object.keys(all)
-    .filter((n) => Array.isArray(all[n].all))
-    .sort()
-    .map((n) => `${n}=${all[n].now || ''}`)
-    .join('|');
-}
-
 // ---------------------------------------------------------------- outbound mode (shared: dashboard / proxies page)
 let coreMode = '';
 let coreModeError = '';

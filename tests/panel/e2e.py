@@ -114,17 +114,12 @@ def main():
             # the API's documented "this app / group has no icon" answer
             if ("/cgi-bin/api?a=appicon" in u or "/cgi-bin/api?a=groupicon" in u) and r.status == 404:
                 return
-            # the failure the error-path tests provoke on purpose (exit address down); the update
-            # check always answers 200 with each part's own error
-            if r.status == 502 and re.search(r"a=exitip\b", u):
-                expected.setdefault("502", []).append(re.search(r"a=(\w+)", u).group(1))
-                return
-            # strict CN direct in global mode reads the core's GET /ebpf (F3-1); the mock controller
-            # has no such route, so the panel falls back to its generic note (counted below)
-            if r.status == 404 and r.request.method == "GET" and re.search(r"//127\.0\.0\.1:\d+/ebpf$", u):
-                expected["ebpf-404"] = expected.get("ebpf-404", 0) + 1
-                return
+            # (the exit-address 502 and the strict CN direct GET /ebpf 404 went with exitip.rs and
+            # cngate.rs in b3, MIGRATION.md: either is now an unexpected answer)
             # the time limit answers the hung-action tests provoke on purpose (counted below)
+            # S1 F3: the mock core's "all proxies timeout" for AUTO's group delay test, on purpose
+            if r.status == 504 and "/group/AUTO/delay" in u:
+                return
             if r.status == 504 and re.search(r"a=(diag|core)\b", u):
                 expected["504"].append(re.search(r"a=(\w+)", u).group(1))
                 return
@@ -134,8 +129,12 @@ def main():
         page.on("pageerror", lambda e: console_errors.append(f"pageerror: {e}"))
         page.on("response", on_response)
         page.on("requestfailed", lambda r: failed_requests.append((r.method, r.url, r.failure)))
-        # the exit address is looked up by concordd through the core (doubles::mock_probe), never by the
-        # browser: any request to an IP service from the page is a failure
+        # every concordd API call the panel makes (method, url), for the "backend has it, the
+        # panel does not ask" checks (docs/interface-sweep.md §5)
+        api_requests = []
+        page.on("request", lambda r: api_requests.append((r.method, r.url)) if "/cgi-bin/api?" in r.url else None)
+        # no exit address lookup at all since b3 (exitip.rs deleted); the browser never asks an IP
+        # service itself either: any request to one from the page is a failure
         page.route("https://ipinfo.io/**", lambda route: (failed_requests.append(("GET", route.request.url, "browser asked ipinfo.io")), route.abort()))
 
         def shot(name, full=False):
@@ -198,8 +197,10 @@ def main():
         check(wait_for(lambda: page.locator(".status-card >> text=运行中").count() > 0), "status: running after start")
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "WS" and c.get("p") == "/traffic")), "streams: traffic websocket opened")
         check(wait_for(lambda: page.locator(".speed-block .figure").first.inner_text().strip() not in ("0B/s", "0\nB/s", "0")), "dashboard: live upload speed shown")
-        check(wait_for(lambda: page.locator(".status-big", has_text=re.compile(r"203\.0\.113\.")).count() > 0), "dashboard: exit IP card (looked up through the core)")
-        check(wait_for(lambda: page.locator(".status-meta .meta-value", has_text="Example Net").count() > 0), "dashboard: organisation shown")
+        # (b4) the exit IP card is gone with a=exitip (b3); the card shows the saved DNS modes
+        # instead (status dnsMode {local, shared}: EBPF_LOCAL_DNS_MODE / EBPF_SHARED_DNS_MODE)
+        check(wait_for(lambda: page.locator(".status-meta .meta-value", has_text="本机 遵循策略 · 共享 劫持").count() > 0), "dashboard: DNS modes shown (status dnsMode local / shared)")
+        check(page.locator(".status-big", has_text=re.compile(r"\d+\.\d+\.\d+\.\d+")).count() == 0, "dashboard: no exit address card (a=exitip gone)")
         check(wait_for(lambda: page.locator(".mini-row", has_text="PROXY").count() > 0), "dashboard: proxy groups card")
         page.wait_for_timeout(1500)
         shot("02-dashboard")
@@ -207,40 +208,13 @@ def main():
 
         # outbound mode
         page.locator(".seg", has_text="全局").click()
-        check(wait_for(lambda: ctl(lambda c: c.get("m") == "PATCH" and c.get("p") == "/configs" and (c.get("b") or {}).get("mode") == "global")), "mode: PATCH /configs global")
+        check(wait_for(lambda: ctl(lambda c: c.get("m") == "PATCH" and c.get("p") == "/configs" and (c.get("b") or {}).get("mode") == "global")), "mode: PATCH /configs global (through concordd a=mode)")
+        check(wait_for(lambda: '"saved":"global"' in read(os.path.join(DATA, "run/mode.json")).replace(" ", "")), "mode: default mode saved by concordd (run/mode.json)")
         page.locator(".seg", has_text="规则").click()
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PATCH" and (c.get("b") or {}).get("mode") == "rule")), "mode: back to rule")
 
-        # strict CN direct and a core switched to global at run time (F3-1): the core pauses CN
-        # direct (direct-cn-modes: [rule, direct]); the mock has no GET /ebpf, so the panel says
-        # what the core does in global mode without claiming the state it read. Here, while the
-        # core runs (the mode buttons are disabled otherwise).
-        cn_file = os.path.join(DATA, "run/cn_direct.json")
-        with open(cn_file, "w") as f:
-            json.dump({"enabled": True, "mode": "strict", "active": True, "gateOk": True, "reason": "", "index": 0, "rule": "", "warnings": []}, f, ensure_ascii=False)
-        def patches(mode):
-            return sum(1 for l in read(CTL_CALLS).splitlines() if '"PATCH"' in l and f'"mode":"{mode}"' in l.replace(" ", ""))
-        open_tool("网络")
-        check(wait_for(lambda: page.locator(".row", has_text="重新生成配置后生效").count() > 0, 10), "cn-direct: the strict generation is read (status cnDirect; setting still off)")
-        check(page.locator(".row", has_text="当前是全局模式").count() == 0, "cn-direct: no global-mode note in rule mode (strict)")
-        back()  # the dock is hidden on a tool page
-        tab("仪表盘")
-        n_global = patches("global")
-        page.locator(".seg", has_text="全局").click()
-        check(wait_for(lambda: patches("global") > n_global), "cn-direct: core switched to global")
-        open_tool("网络")
-        check(wait_for(lambda: page.locator(".row", has_text="当前是全局模式").locator("text=/切回规则模式后自动恢复/").count() > 0, 10), "cn-direct: strict + global says the core pauses CN direct until rule mode")
-        check(page.locator("text=/国内 IP 仍在 eBPF 层直连/").count() == 0, "cn-direct: strict + global no longer claims CN IPs stay direct")
-        back()  # the dock is hidden on a tool page
-        tab("仪表盘")
-        n_rule = patches("rule")
-        page.locator(".seg", has_text="规则").click()
-        check(wait_for(lambda: patches("rule") > n_rule), "cn-direct: core back to rule")
-        open_tool("网络")
-        check(wait_for(lambda: page.locator(".row", has_text="当前是全局模式").count() == 0, 10), "cn-direct: global-mode note gone back in rule mode")
-        os.remove(cn_file)
-        back()
-        tab("仪表盘")
+        # (the strict CN direct / global-mode checks went with cngate.rs and status cnDirect in b3:
+        # kite-cn is a plain bypass rule set of each path, MIGRATION.md; its switches are below)
 
         # ------------------------------------------------------------ proxies
         tab("代理")
@@ -260,7 +234,16 @@ def main():
         page.locator(".group-head", has_text="PROXY").first.locator("[aria-label='延迟测试']").click()
         check(wait_for(lambda: ctl(lambda c: c.get("p") == "/group/PROXY/delay")), "proxies: group delay test")
         check(wait_for(lambda: page.locator(".proxy-card", has_text="JP-02").locator(".delay.bad").count() > 0), "proxies: timeout shown for a node without delay")
-        page.locator(".proxy-card", has_text="HK 01").locator(".delay").click()
+        # S1 F3: a group where no member answers (the core's 504 "all proxies timeout") shows its
+        # members as timed out, not an error banner, as a single node's 504 does
+        page.locator(".group-head", has_text="AUTO").first.click()
+        page.wait_for_selector('.proxy-card[data-proxy^="AUTO"]')
+        page.locator(".group-head", has_text="AUTO").first.locator("[aria-label='延迟测试']").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("p") == "/group/AUTO/delay")), "proxies: group delay test (all members time out)")
+        check(wait_for(lambda: page.locator('.proxy-card[data-proxy^="AUTO"]', has_text="US 03").locator(".delay.bad").count() > 0), "proxies: group 504 marks every member timed out")
+        check(page.locator(".banner", has_text="all proxies timeout").count() == 0, "proxies: group 504 is no error banner")
+        page.locator(".group-head", has_text="AUTO").first.click()
+        page.locator(".proxy-card", has_text="HK 01").first.locator(".delay").click()
         check(wait_for(lambda: ctl(lambda c: c.get("p") == "/proxies/HK 01/delay")), "proxies: single node delay test")
         check(wait_for(lambda: page.locator(".proxy-card", has_text="HK 01").locator(".delay", has_text="88 ms").count() > 0), "proxies: delay value shown")
         page.locator(".proxy-card", has_text="US 03").click()
@@ -274,21 +257,12 @@ def main():
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PUT" and c.get("p") == "/providers/proxies/sub1")), "providers: update")
         shot("05-providers")
         back()
-        # the node selected last (US 03) is the exit the dashboard shows: looked up again on a switch
+        # (the exit address following the selected node, its failure and retry went with a=exitip)
         tab("仪表盘")
-        check(wait_for(lambda: page.locator(".status-big", has_text="203.0.113.3").count() > 0), "dashboard: exit IP follows the selected node (looked up again)")
-        check(page.locator(".status-meta .meta-value", has_text="Example Net US 03").count() > 0, "dashboard: organisation of the selected node")
-        # the node fails: the reason is shown, not a dash; retry works once it is back
-        flag("exitip.down")
-        page.locator(".seg", has_text="全局").click()
-        check(wait_for(lambda: page.locator(".status-ip-error", has_text="HTTP 502").count() > 0, 15), "dashboard: exit lookup failure shows the core's answer")
-        check(page.locator(".status-big", has_text="查询失败").count() > 0, "dashboard: failed lookup says so instead of a dash")
-        shot("02d-exitip-error")
-        flag("exitip.down", False)
-        page.locator(".status-ip-error .op-retry").click()
-        check(wait_for(lambda: page.locator(".status-big", has_text="203.0.113.3").count() > 0, 15), "dashboard: exit lookup retry")
-        page.locator(".seg", has_text="规则").click()
-        check(wait_for(lambda: ctl(lambda c: c.get("m") == "PATCH" and (c.get("b") or {}).get("mode") == "rule")), "mode: back to rule after the exit tests")
+        check(not ctl(lambda c: c.get("p", "").startswith("/ebpf")), "dashboard: the core's GET /ebpf is never asked (kited-era state gone)")
+        # §5 decision: clash.ts getEbpf / getVersion deleted (no page used them); the version comes
+        # from concordd's status (工具 → 关于), the eBPF view from a=ebpf_diag
+        check(not ctl(lambda c: c.get("p", "") == "/version"), "dashboard: the core's GET /version is never asked (version from a=status)")
         check("ipinfo.io" not in json.dumps(failed_requests), "dashboard: the browser never asks an IP service itself")
 
         # ------------------------------------------------------------ profiles
@@ -347,6 +321,26 @@ def main():
         page.locator(".save-bar .btn", has_text="保存").click()
         check(wait_for(lambda: page.locator(".row", has_text="e2e.example").count() > 0), "profiles: custom rules saved")
         check("DOMAIN-SUFFIX,e2e.example,DIRECT" in read(os.path.join(DATA, "profiles", pid[0], "rules")), "profiles: rules file written")
+        # S1 F4: the group names cannot be read (a=groups answers no JSON): adding a rule still
+        # works, the target is typed in (it used to be an empty list, a dead end)
+        groups_route = re.compile(r"/cgi-bin/api\?a=groups")
+        page.route(groups_route, lambda route: route.fulfill(status=200, content_type="application/json", body="not json"))
+        back()
+        page.locator(".profile-item", has_text="E2E-2").locator("[aria-label='更多']").click()
+        page.locator(".sheet .row", has_text="自定义规则").click()
+        page.wait_for_selector(".bar-title >> text=自定义规则")
+        check(banner("读取策略组名失败"), "profiles: rules page says the group names could not be read")
+        page.locator(".bar-btn[aria-label='添加规则']").click()
+        page.locator(".sheet .row", has=page.locator(".row-title", has_text=re.compile("^DOMAIN-SUFFIX$"))).first.click()
+        page.locator(".dialog input").first.fill("f4.example")
+        page.locator(".dialog .btn", has_text="确定").click()
+        page.wait_for_timeout(300)
+        check(page.locator(".dialog", has_text="策略组名").count() > 0, "profiles: rule target typed in when the group names are missing")
+        page.locator(".dialog input").first.fill("DIRECT")
+        page.locator(".dialog .btn", has_text="确定").click()
+        check(wait_for(lambda: "DOMAIN-SUFFIX,f4.example,DIRECT" in read(os.path.join(DATA, "profiles", pid[0], "rules"))), "profiles: rule with a typed target saved")
+        idle()
+        page.unroute(groups_route)
         shot("09-rules")
         back()
         # script
@@ -382,6 +376,15 @@ def main():
         check(wait_for(lambda: page.locator(".profile-item", has_text="Pasted").count() == 0), "profiles: delete (profile_delete)")
         idle()
         shot("06b-profiles")
+        # S1 F2: the dashboard's profile card update says when applying the update failed (it
+        # used to say success), as the profiles page does
+        flag("apply.fail")
+        tab("仪表盘")
+        page.locator(".card [aria-label='更新']").first.click()
+        check(wait_for(lambda: page.locator(".banner.error", has_text="生成配置失败").count() > 0), "dashboard: profile update whose apply failed is an error")
+        idle()
+        flag("apply.fail", False)
+        tab("配置")
 
         # ------------------------------------------------------------ tools: requests / rules / resources / logs
         tab("工具")
@@ -406,9 +409,10 @@ def main():
         open_tool("资源")
         page.wait_for_selector(".row >> text=Country.mmdb")
         shot("13-resources")
-        page.locator(".btn", has_text="全部更新").click()
-        check(banner("已更新: Country.mmdb GeoSite.dat，核心已重载"), "resources: geo update (geo_update, concordd geo: newer databases)")
-        check(wait_for(lambda: calls_has("service reload")), "resources: core reloaded after the geo update")
+        check(page.locator(".btn", has_text="全部更新").count() == 0, "resources: no Geo database update (geo_update gone; the databases ship with the module)")
+        page.locator(".btn", has_text="更新国内网段").click()
+        check(banner("kite-cn 网段已更新（1000 条）"), "resources: kite-cn update (kitecn_update: the new list's count)")
+        check(wait_for(lambda: calls_has("service reload")), "resources: core reloaded after the kite-cn update")
         page.locator(".row", has_text="ads").locator("[aria-label='更新']").click()
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PUT" and c.get("p") == "/providers/rules/ads")), "resources: rule provider update")
         back()
@@ -437,14 +441,53 @@ def main():
             check(wait_for(lambda: ini(key) == value), f"settings: {page_title} / {title} ({key}={value})")
             idle()
 
+        def pick(page_title, title, label, key, value):
+            row(title).click()
+            page.locator(".sheet .row", has_text=label).first.click()
+            check(wait_for(lambda: ini(key) == value), f"settings: {page_title} / {title} -> {label} ({key}={value})")
+            idle()
+
+        def applies():
+            return read(CALLS).count("service apply")
+
         open_tool("网络")
         shot("15-network")
-        n0 = read(CALLS).count("ebpf up")
-        toggle("网络", "代理热点 / USB 共享", "PROXY_HOTSPOT")
-        check(read(CALLS).count("ebpf up") > n0, "settings: data plane re-applied after a dp key")
-        text_setting("网络", "共享网卡", "HOTSPOT_IFACES", "ap+ rndis+")
-        toggle("网络", "IPv6 透明代理", "IPV6_TPROXY")
-        check(calls_has("service restart"), "settings: IPV6_TPROXY restarts the core")
+        # schema 6 (b4): the two paths of the eBPF inbound. A regen key is saved, then the profile is
+        # generated and applied (the listener is rebuilt by the core's reload); there is no separate
+        # data plane command any more (was `ebpf up` after PROXY_HOTSPOT, a dp key)
+        n0 = applies()
+        toggle("网络", "接管共享流量", "EBPF_SHARED_ENABLED")  # was 代理热点 / USB 共享, PROXY_HOTSPOT
+        check(applies() > n0, "settings: the profile is applied again after a regen key (was: data plane re-applied after a dp key)")
+        text_setting("网络", "共享网卡", "EBPF_SHARED_INTERFACE", "wlan2 rndis0")  # was HOTSPOT_IFACES=ap+ rndis+
+        # exact names only (settings-schema-6 §3): a wildcard is refused in the dialog
+        row("共享网卡").click()
+        page.locator(".dialog input, .dialog textarea").first.fill("ap+ rndis+")
+        check(wait_for(lambda: page.locator(".dialog", has_text="不支持通配").count() > 0, 5) and page.locator(".dialog .btn", has_text="确定").is_disabled(), "settings: 共享网卡 wildcard refused (exact names, was HOTSPOT_IFACES ap+)")
+        page.locator(".dialog .btn", has_text="取消").click()
+        idle()
+        # S1 F1: an optional list (settings.def default "") can be cleared again; concordd takes the
+        # empty value (settings.rs validate), the dialog used to keep 确定 disabled for it
+        text_setting("网络", "绕过排除", "EBPF_LOCAL_BYPASS_EXCLUDE", "10.0.0.0/8")
+        text_setting("网络", "绕过排除", "EBPF_LOCAL_BYPASS_EXCLUDE", "")
+        # P2 (user decision 2027-01-01): the listener's udp-fragment / fakeip-icmp (settings.def
+        # EBPF_UDP_FRAGMENT bool 0, EBPF_FAKEIP_ICMP enum:off/reply "off") next to the paths, both
+        # regen keys saved through a=settings
+        check(ini("EBPF_UDP_FRAGMENT") == "0" and ini("EBPF_FAKEIP_ICMP") == "off", "settings: P2 defaults as settings.def (EBPF_UDP_FRAGMENT=0, EBPF_FAKEIP_ICMP=off)")
+        check("on" not in (row("UDP 分片").locator(".switch").get_attribute("class") or "") and row("FakeIP ICMP").locator("text=关闭").count() > 0, "settings: P2 controls show the defaults (UDP 分片 off, FakeIP ICMP 关闭)")
+        n0 = applies()
+        toggle("网络", "UDP 分片", "EBPF_UDP_FRAGMENT")
+        check(applies() > n0, "settings: EBPF_UDP_FRAGMENT regenerates the profile (regen)")
+        toggle("网络", "UDP 分片", "EBPF_UDP_FRAGMENT")  # back to 0
+        n0 = applies()
+        # (the 关闭 option's sub must not contain 本机回应: pick() clicks the first row with the text)
+        check(page.locator(".sheet .row", has_text="本机回应").count() == 0, "settings: FakeIP ICMP sheet closed before picking")
+        pick("网络", "FakeIP ICMP", "本机回应", "EBPF_FAKEIP_ICMP", "reply")
+        check(applies() > n0 and row("FakeIP ICMP").locator("text=本机回应").count() > 0, "settings: EBPF_FAKEIP_ICMP=reply shown and regenerates the profile")
+        pick("网络", "FakeIP ICMP", "关闭", "EBPF_FAKEIP_ICMP", "off")
+        n0 = applies()
+        toggle("网络", "IPv6", "EBPF_LOCAL_IPV6")  # was IPv6 透明代理, IPV6_TPROXY
+        check(applies() > n0, "settings: EBPF_LOCAL_IPV6 regenerates the profile (was: IPV6_TPROXY restarts the core)")
+        toggle("网络", "IPv6", "EBPF_LOCAL_IPV6")  # back on (default 1): 虚拟 IPv6 below needs it
         # fake IPv6 off: the priority tile is there but disabled, no status block
         if ini("IPV6_FAKE") != "1":
             check("disabled" in (row("IPv6 优先级").get_attribute("class") or ""), "fake6: IPv6 优先级 disabled while 虚拟 IPv6 is off")
@@ -464,92 +507,91 @@ def main():
             check(page.locator("text=1020 (wlan0)").count() > 0, "fake6: networks with the fake default route shown")
             check(page.locator(".row", has_text="内核支持 dummy 网卡").locator("text=支持").count() > 0, "fake6: dummy link support shown")
             check(page.locator(".row", has_text="状态").locator("text=已生效").count() > 0, "fake6: feature state shown")
-            n0 = read(CALLS).count("ebpf up")
+            n0 = applies()
             row("IPv6 优先级").click()
             page.locator(".sheet .row", has_text="优先 IPv6").first.click()
             check(wait_for(lambda: ini("FAKE6_PREFER") == "ipv6"), "settings: 网络 / IPv6 优先级 -> 优先 IPv6 (FAKE6_PREFER=ipv6)")
             idle()
-            check(read(CALLS).count("ebpf up") > n0, "fake6: changing the priority re-applies the data plane")
+            check(applies() > n0, "fake6: changing the priority regenerates the profile (was: re-applies the data plane)")
             check(wait_for(lambda: page.locator(".row", has_text="当前假地址").locator("text=重新应用后生效").count() > 0, 10), "fake6: pending address change shown (settings vs applied)")
             shot("15b-network-fake6")
             row("IPv6 优先级").click()
             page.locator(".sheet .row", has_text="优先 IPv4").first.click()
             check(wait_for(lambda: ini("FAKE6_PREFER") == "ipv4"), "settings: 网络 / IPv6 优先级 -> 优先 IPv4（推荐） (FAKE6_PREFER=ipv4)")
             idle()
-        # eBPF CN direct (EBPF_DIRECT_CN 0 off / 1 strict / 2 loose): the three-way choice, what the
-        # last generation decided with its reason (status API cnDirect reads run/cn_direct.json)
-        # and, in loose mode, the overridden rules and the global-mode note
-        cn_file = os.path.join(DATA, "run/cn_direct.json")
-        check(row("国内 IP 直连").count() > 0, "cn-direct: choice on 网络")
-        with open(cn_file, "w") as f:
-            json.dump({"enabled": True, "mode": "strict", "active": False, "gateOk": False, "reason": "第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启", "index": 2, "rule": "DOMAIN-SUFFIX,google.com,PROXY", "warnings": []}, f, ensure_ascii=False)
-        def cn_pick(label, value):
-            row("国内 IP 直连").click()
-            page.locator(".sheet .row", has_text=label).first.click()
-            check(wait_for(lambda: ini("EBPF_DIRECT_CN") == value), f"settings: 网络 / 国内 IP 直连 -> {label} (EBPF_DIRECT_CN={value})")
-            idle()
-        n0 = read(CALLS).count("service apply")
-        cn_pick("严格", "1")
-        check(read(CALLS).count("service apply") > n0, "cn-direct: switching it re-generates the profile")
-        check(wait_for(lambda: page.locator(".row", has_text="未生效").locator("text=/第 2 条规则/").count() > 0, 10), "cn-direct: reason with the rule shown (status cnDirect)")
-        check(page.locator("text=全局模式下国内 IP 仍直连").count() == 0, "cn-direct: no global-mode note in strict mode")
-        shot("15c-network-cn-direct")
-        # loose: always active, the rules it overrides listed, global mode does not stop it
-        with open(cn_file, "w") as f:
-            json.dump({"enabled": True, "mode": "loose", "active": True, "gateOk": False, "reason": "第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启", "index": 2, "rule": "DOMAIN-SUFFIX,google.com,PROXY", "warnings": ["第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）：对国内 IP 不再生效，国内 IP 直接直连"]}, f, ensure_ascii=False)
-        n0 = read(CALLS).count("service apply")
-        cn_pick("宽松", "2")
-        check(read(CALLS).count("service apply") > n0, "cn-direct: loose re-generates the profile")
-        check(wait_for(lambda: page.locator(".row", has_text="已生效（宽松）").count() > 0, 10), "cn-direct: loose shown as active")
-        check(page.locator("text=全局模式下国内 IP 仍直连").count() > 0, "cn-direct: loose says global mode still sends CN IPs direct")
-        check(page.locator(".row", has_text="被覆盖的规则（1）").locator("text=/DOMAIN-SUFFIX,google.com,PROXY/").count() > 0, "cn-direct: loose lists the overridden rule (status cnDirect warnings)")
-        shot("15d-network-cn-loose")
-        # the title counts rules, not lines: the mode note is no rule, 「另有 K 条」 adds K (P3)
-        with open(cn_file, "w") as f:
-            json.dump({"enabled": True, "mode": "loose", "active": True, "gateOk": False, "reason": "", "index": 2, "rule": "DOMAIN-SUFFIX,google.com,PROXY", "warnings": ["配置是 global 模式：国内 IP 仍在 eBPF 层直连，不按这个模式走核心", "第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）：对国内 IP 不再生效，国内 IP 直接直连", "第 3 条规则「DOMAIN-SUFFIX,youtube.com,PROXY」（域名类规则）：对国内 IP 不再生效，国内 IP 直接直连", "另有 3 条规则同样对国内 IP 不再生效"]}, f, ensure_ascii=False)
-        check(wait_for(lambda: page.locator(".row", has_text="被覆盖的规则（5）").count() > 0, 10), "cn-direct: loose counts the overridden rules, not the warning lines")
-        with open(cn_file, "w") as f:
-            json.dump({"enabled": True, "mode": "loose", "active": True, "gateOk": True, "reason": "", "index": 0, "rule": "", "warnings": ["配置是 global 模式：国内 IP 仍在 eBPF 层直连，不按这个模式走核心"]}, f, ensure_ascii=False)
-        check(wait_for(lambda: page.locator(".row", has_text="注意事项（1）").count() > 0, 10), "cn-direct: loose notes without rules are not counted as rules")
-        cn_pick("关闭", "0")
-        check(wait_for(lambda: page.locator(".row", has_text="已关闭，重新生成配置后生效").count() > 0, 10), "cn-direct: pending change shown (settings vs last generation)")
-        check(page.locator("text=被覆盖的规则").count() == 0, "cn-direct: no overridden rules once off")
-        # process rules handed to the core by uid (#31 cnx: cnDirect uidRules / excludeUids)
-        with open(cn_file, "w") as f:
-            json.dump({"enabled": True, "mode": "strict", "active": True, "gateOk": True, "reason": "", "index": 0, "rule": "", "warnings": [], "uidRules": [{"index": 1, "rule": "PROCESS-NAME,com.example.vpn,前置节点"}], "excludeUids": 2}, f, ensure_ascii=False)
-        check(wait_for(lambda: page.locator(".row", has_text="按应用交给核心的规则（1 条，2 个 uid）").locator("text=/com.example.vpn/").count() > 0, 10), "cn-direct: uid-covered process rules listed (status cnDirect uidRules)")
-        # EBPF_LOCAL_PLANE: the choice is on 网络 (tc by default)
-        check(row("本机接管方式").count() > 0 and ini("EBPF_LOCAL_PLANE") == "tc", "local-plane: choice on 网络, tc by default")
-        # Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the list (saved without regenerating anything, the
-        # daemon reads it) and what its last pass saw and did (status API wifiDirect reads
-        # run/wifi_direct.json)
-        check(row("Wi-Fi 名称").count() > 0, "wifi-direct: list on 网络")
-        with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
-            json.dump({"active": True, "prevMode": "rule", "manual": False, "wifi": True, "iface": "wlan0", "ssid": "家里", "source": "nl80211", "note": "", "checked": 1798454101, "last": "direct", "lastAt": 1798454101, "error": ""}, f, ensure_ascii=False)
-        n0 = read(CALLS).count("service apply")
-        text_setting("网络", "Wi-Fi 名称", "WIFI_DIRECT_SSIDS", "Home 家里")
-        check(read(CALLS).count("service apply") == n0, "wifi-direct: saving the list regenerates nothing")
+        # kite-cn (b3): mainland-China destinations go direct in the kernel per path
+        # (EBPF_LOCAL_BYPASS_CN / EBPF_SHARED_BYPASS_CN, kite-cn added to bypass_rule_set), no rule-order
+        # gate, no strict / loose modes, no status cnDirect (was EBPF_DIRECT_CN 0 / 1 / 2, MIGRATION.md)
+        check(row("国内 IP 直连").count() == 0 and page.locator("text=被覆盖的规则").count() == 0, "kite-cn: no strict / loose choice left (EBPF_DIRECT_CN retired)")
+        n0 = applies()
+        toggle("网络", "绕过中国大陆 IP", "EBPF_LOCAL_BYPASS_CN")
+        check(applies() > n0, "kite-cn: switching the local path re-generates the profile (was: cn-direct switching re-generates)")
+        toggle("网络", "绕过中国大陆 IP", "EBPF_LOCAL_BYPASS_CN")
+        shot("15c-network-kite-cn")
+        # the local data plane (was EBPF_LOCAL_PLANE tc / cgroup): socket_assign by default
+        check(ini("EBPF_LOCAL_DATA_PLANE") == "socket_assign" and row("数据面").locator("text=socket_assign").count() > 0, "local data plane: choice on 网络, socket_assign by default (was: local-plane tc by default)")
+        n0 = applies()
+        pick("网络", "数据面", "cgroup", "EBPF_LOCAL_DATA_PLANE", "cgroup")
+        check(applies() > n0, "local data plane: cgroup regenerates the profile")
+        pick("网络", "数据面", "socket_assign", "EBPF_LOCAL_DATA_PLANE", "socket_assign")
+        # DNS of the phone (was DNS_HIJACK 1 / 0 on DNS): hijack / respect_policy / off per path
+        n0 = applies()
+        pick("网络", "DNS 模式", "劫持", "EBPF_LOCAL_DNS_MODE", "hijack")
+        check(applies() > n0, "dns mode: EBPF_LOCAL_DNS_MODE regenerates the profile")
+        check(wait_for(lambda: page.evaluate("fetch('/cgi-bin/api?a=status',{headers:{'X-Token':localStorage.getItem('concord/token')}}).then(r=>r.json()).then(j=>j.dnsMode && j.dnsMode.local)") == "hijack"), "dns mode: status dnsMode.local follows the setting (was dnsHijack)")
+        pick("网络", "DNS 模式", "遵循策略", "EBPF_LOCAL_DNS_MODE", "respect_policy")
+        # Wi-Fi policy (b3 wifipolicy.rs, NetProxy wifi; was Wi-Fi 自动直连, WIFI_DIRECT_SSIDS): the
+        # switch, the list (saved without regenerating anything, concordd reads it) and what its last
+        # pass saw and did (status wifiPolicy reads run/mode.json)
+        check(row("黑名单").count() > 0 and row("Wi-Fi 名称").count() == 0, "wifi-policy: blacklist on 网络 (was the WIFI_DIRECT_SSIDS list)")
+        n0 = applies()
+        toggle("网络", "启用", "WIFI_POLICY_ENABLED")
+        text_setting("网络", "黑名单", "WIFI_BLACKLIST", "Home 家里")
+        check(applies() == n0, "wifi-policy: saving the switch and the list regenerates nothing")
         # findings F2-3: a name with spaces between single quotes, its spaces kept as they are
-        text_setting("网络", "Wi-Fi 名称", "WIFI_DIRECT_SSIDS", "Home 'My  Cafe 5G' 家里")
-        row("Wi-Fi 名称").click()
+        text_setting("网络", "黑名单", "WIFI_BLACKLIST", "Home 'My  Cafe 5G' 家里")
+        row("黑名单").click()
         page.locator(".dialog input, .dialog textarea").first.fill("Home 'My Cafe")
-        check(wait_for(lambda: page.locator(".dialog", has_text="单引号没有闭合").count() > 0, 5) and page.locator(".dialog .btn", has_text="确定").is_disabled(), "wifi-direct: a quote left open is refused")
+        check(wait_for(lambda: page.locator(".dialog", has_text="单引号没有闭合").count() > 0, 5) and page.locator(".dialog .btn", has_text="确定").is_disabled(), "wifi-policy: a quote left open is refused")
         page.locator(".dialog .btn", has_text="取消").click()
         idle()
-        check(ini("WIFI_DIRECT_SSIDS") == "Home 'My  Cafe 5G' 家里", "wifi-direct: refused value not saved")
-        check(wait_for(lambda: page.locator(".row", has_text="已自动切到直连").locator("text=/家里/").count() > 0, 10), "wifi-direct: switched state with the Wi-Fi shown (status wifiDirect)")
-        shot("15e-network-wifi-direct")
-        with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
-            json.dump({"active": False, "manual": False, "wifi": True, "iface": "wlan0", "ssid": "", "note": "系统隐藏了 Wi-Fi 名称（<unknown ssid>）：请打开系统定位", "checked": 1798454101}, f, ensure_ascii=False)
-        check(wait_for(lambda: page.locator(".row", has_text="请打开系统定位").count() > 0, 10), "wifi-direct: hidden SSID reason shown (Android 10+ location)")
-        text_setting("网络", "Wi-Fi 名称", "WIFI_DIRECT_SSIDS", "")
-        check(wait_for(lambda: page.locator(".row", has_text="未开启").count() > 0, 10), "wifi-direct: off when the list is empty")
-        os.remove(os.path.join(DATA, "run/wifi_direct.json"))
-        toggle("网络", "阻止 IPv6", "BLOCK_IPV6")
+        check(ini("WIFI_BLACKLIST") == "Home 'My  Cafe 5G' 家里", "wifi-policy: refused value not saved")
+        mode_file = os.path.join(DATA, "run/mode.json")
+        mode_saved = read(mode_file)
+        def mode_state(**kv):
+            st = {"saved": "rule", "policyDirect": False, "wifi": False, "ssid": "", "note": "", "genDirect": False}
+            st.update(kv)
+            with open(mode_file, "w") as f:
+                json.dump(st, f, ensure_ascii=False)
+        mode_state(policyDirect=True, wifi=True, ssid="家里")
+        check(wait_for(lambda: page.locator(".row", has_text="实际模式已切到直连").locator("text=/家里/").count() > 0, 10), "wifi-policy: switched state with the Wi-Fi shown (status wifiPolicy)")
+        shot("15e-network-wifi-policy")
+        mode_state(wifi=True, note="读不到 wlan0 的 Wi-Fi 名称（nl80211 没有给出），保持当前模式")
+        check(wait_for(lambda: page.locator(".row", has_text="读不到 wlan0 的 Wi-Fi 名称").count() > 0, 10), "wifi-policy: name not read: the reason shown (status wifiPolicy note)")
+        toggle("网络", "启用", "WIFI_POLICY_ENABLED")
+        check(wait_for(lambda: page.locator(".row", has_text="未开启").count() > 0, 10), "wifi-policy: off when switched off (the list is kept)")
+        check(ini("WIFI_BLACKLIST") == "Home 'My  Cafe 5G' 家里", "wifi-policy: turning it off keeps the list")
+        with open(mode_file, "w") as f:
+            f.write(mode_saved)
+        # BLOCK_IPV6 retired in b3 step 4 (eBPF takes IPv6 per path): no switch left
+        check(row("阻止 IPv6").count() == 0, "settings: no 阻止 IPv6 switch (BLOCK_IPV6 retired)")
+        # P1 (user decision 2027-01-01, after NetProxy: no floor on DNS servers): DNS_UPSTREAMS can be
+        # cleared and concordd takes it (settings.rs Ipv4List); a non-dotted-quad entry is refused in
+        # the dialog with the same rule as concordd (0-255, no leading zeros)
+        n0 = applies()
+        text_setting("网络", "上游 DNS 地址", "DNS_UPSTREAMS", "")
+        check(applies() > n0, "settings: empty DNS_UPSTREAMS saved and the profile regenerated (P1)")
+        for bad in ["256.1.1.1", "1.2.3", "01.2.3.4"]:
+            row("上游 DNS 地址").click()
+            page.locator(".dialog input, .dialog textarea").first.fill(bad)
+            check(wait_for(lambda: page.locator(".dialog .btn", has_text="确定").is_disabled(), 5), f"settings: DNS_UPSTREAMS {bad} refused in the dialog (P1, as concordd)")
+            page.locator(".dialog .btn", has_text="取消").click()
+            idle()
+        check(ini("DNS_UPSTREAMS") == "", "settings: refused DNS_UPSTREAMS values not written")
         text_setting("网络", "上游 DNS 地址", "DNS_UPSTREAMS", "223.5.5.5 1.12.12.12")
         back()
         open_tool("DNS")
-        toggle("DNS", "接管 DNS", "DNS_HIJACK")
+        check(row("接管 DNS").count() == 0, "settings: no 接管 DNS switch on DNS (DNS_HIJACK -> 网络 / DNS 模式)")
         toggle("DNS", "使用订阅的 DNS", "SUB_DNS")
         shot("16-dns")
         back()
@@ -566,27 +608,26 @@ def main():
         check(wait_for(lambda: "SNIFFER=0" in read(os.path.join(DATA, "override/options"))), "settings: 覆写 / 域名嗅探 (options SNIFFER)")
         idle()
         check("LOG_LEVEL=debug" in read(os.path.join(DATA, "override/options")), "settings: options keep the other values")
-        toggle("覆写", "健康检查优化", "HEALTH_TUNE")
-        text_setting("覆写", "最短检查间隔", "HEALTH_MIN_INTERVAL", "3600")
-        toggle("覆写", "保活优化", "KEEPALIVE_TUNE")
-        toggle("覆写", "跳过无效节点", "SKIP_BAD_NODES")
+        # HEALTH_TUNE / HEALTH_MIN_INTERVAL / KEEPALIVE_TUNE / SKIP_BAD_NODES retired in b3 (NetProxy
+        # has none, MIGRATION.md): their rows are gone
+        check(all(row(t).count() == 0 for t in ["健康检查优化", "最短检查间隔", "保活优化", "跳过无效节点"]), "settings: 覆写 has no retired rows (HEALTH_TUNE, HEALTH_MIN_INTERVAL, KEEPALIVE_TUNE, SKIP_BAD_NODES)")
         back()
         open_tool("常规")
         shot("18-general")
         toggle("常规", "开机自启", "AUTO_START")
         toggle("常规", "面板后台开机自启", "WEB_AUTO_START")
-        toggle("常规", "核心守护", "WATCHDOG")
+        check(row("核心守护").count() == 0, "settings: no 核心守护 switch (WATCHDOG retired: the core is not restarted)")
         text_setting("常规", "User-Agent", "SUB_UA", "clash.meta e2e")
-        toggle("常规", "校验证书", "SUB_TLS_VERIFY")
+        check(row("校验证书").count() == 0, "settings: no 校验证书 switch (SUB_TLS_VERIFY retired: always verified)")
         back()
         open_tool("更新")
         toggle("更新", "自动更新订阅", "SUB_AUTO_UPDATE")
-        toggle("更新", "自动更新 Geo 数据", "GEO_AUTO_UPDATE")
-        text_setting("更新", "Geo 更新间隔", "GEO_UPDATE_HOURS", "48")
+        check(row("自动更新 Geo 数据").count() == 0, "settings: no 自动更新 Geo 数据 switch (GEO_AUTO_UPDATE retired with geo.rs)")
+        check(row("Geo 更新间隔").count() == 0, "settings: no Geo 更新间隔 row (GEO_UPDATE_HOURS retired with geo.rs)")
         page.locator(".btn", has_text="检查更新").click()
         check(wait_for(lambda: page.locator(".row", has_text="可更新").count() > 0), "update: check (update op=check)")
-        # the core ships with the module: no upgrade button on its row, the section says so
-        check(page.locator(".row", has_text="核心").locator(".btn", has_text="升级").count() == 0, "update: no core upgrade button (the core ships with the module)")
+        # the core ships with the module and has no update of its own (b3): no core row, the section says so
+        check(row("核心").count() == 0 and page.locator(".btn", has_text="升级").count() == 1, "update: no core upgrade button (the core ships with the module; no core row since b3)")
         check(page.locator(".section-footer", has_text="核心随模块发布").count() > 0, "update: the section says the core comes with the module")
         page.locator(".row", has_text="模块").locator(".btn", has_text="升级").click()
         page.locator(".dialog .btn", has_text="升级").click()
@@ -599,7 +640,7 @@ def main():
 
         # the settings API agrees with settings.ini (nothing sent that it would refuse)
         s = page.evaluate("fetch('/cgi-bin/api?a=settings',{headers:{'X-Token':localStorage.getItem('concord/token')}}).then(r=>r.json())")
-        check(s["editable"]["SUB_UA"] == "clash.meta e2e" and s["editable"]["GEO_UPDATE_HOURS"] == "48", "settings: GET settings returns the saved values")
+        check(s["editable"]["SUB_UA"] == "clash.meta e2e" and "GEO_UPDATE_HOURS" not in s["editable"], "settings: GET settings returns the saved values (no retired GEO_* key)")
         check(not re.search(r"^DATAPLANE=", read(os.path.join(DATA, "settings.ini")), re.M), "settings: no DATAPLANE written")
 
         # ------------------------------------------------------------ access control
@@ -616,12 +657,14 @@ def main():
         page.locator(".save-bar .btn", has_text="保存").click()
         check(wait_for(lambda: ini("APP_MODE") == "bypass" and ini("BYPASS_PACKAGES") == "com.example.video" and ini("PROXY_PACKAGES") == "com.example.chat"), "access: blacklist saved, whitelist kept")
         idle()
-        check(wait_for(lambda: page.locator("img.app-icon[src^='blob:']").count() >= 2), "access: app icons read from the APKs (appicon, no BB, no cache)")
-        row("显示系统应用").click()  # com.android.settings: framework icon only -> placeholder
+        # app icons and labels are no longer read from the APKs (apk.rs deleted in b3, NetProxy has
+        # none): every row shows the placeholder, no a=appicon request
+        check(page.locator("img.app-icon[src^='blob:']").count() == 0 and "a=appicon" not in json.dumps(failed_requests + bad_responses), "access: no icons from the APKs (a=appicon gone), placeholders only")
+        row("显示系统应用").click()
         check(wait_for(lambda: page.evaluate("""() => { const r = [...document.querySelectorAll('.row')].filter(x => x.querySelector('.checkbox'));
             return r.length >= 3 && r.every(x => { const i = x.querySelector('img.app-icon'); const s = i && getComputedStyle(i);
               return i && i.getAttribute('src') && s.visibility !== 'hidden' && s.display !== 'none' && i.complete && i.naturalWidth > 0 }) }""")), "access: every row has a visible icon or the placeholder")
-        check(page.locator(".row-title", has_text="聊天").count() > 0, "access: app label from the APK shown (聊天)")
+        check(page.locator(".row-title", has_text="聊天").count() == 0 and page.locator(".row-title", has_text=re.compile("^chat$")).count() > 0, "access: the package name shown, no label from the APK (was 聊天)")
         shot("20b-access-icons")
         back()
 
@@ -680,8 +723,8 @@ def main():
         open_tool("更新")
         flag("check.hang")
         page.locator(".btn", has_text=re.compile("检查更新|重试")).first.click()
-        check(wait_for(lambda: page.locator(".row", has_text="核心").locator("text=秒内没有完成").count() > 0, 20), "hung: update check rows say they did not finish in time")
-        check(page.locator(".row", has_text="模块").locator("text=秒内没有完成").count() > 0, "hung: module row has its own reason")
+        check(wait_for(lambda: page.locator(".row", has_text="模块").locator("text=秒内没有完成").count() > 0, 20), "hung: the update check row says it did not finish in time (module only since b3)")
+        check(row("核心").count() == 0, "hung: no core row waiting (core update gone)")
         flag("check.hang", False)
         page.locator(".btn", has_text="重试").first.click()
         check(wait_for(lambda: page.locator(".row", has_text="可更新").count() > 0, 15), "update: retry after the error works")
@@ -689,17 +732,16 @@ def main():
         flag("check.fail")
         page.locator(".btn", has_text=re.compile("检查更新|重试")).first.click()
         check(wait_for(lambda: page.locator(".row", has_text="模块").locator("text=curl 28").count() > 0, 15), "update: failed module part shows curl's reason")
-        check(page.locator(".row", has_text="核心").locator("text=api.github.com").count() > 0, "update: failed core part names its host")
+        check(row("核心").count() == 0, "update: no core part to fail (core update gone, was: failed core part names its host)")
         shot("19b-update-failed")
         flag("check.fail", False)
-        # only the core part fails: the module row shows its version, the core row its own reason
+        # a failing core download no longer matters: the module row shows its version
         flag("check.partial")
         page.locator(".btn", has_text="重试").first.click()
-        check(wait_for(lambda: page.locator(".row", has_text="模块").locator("text=可更新").count() > 0, 15), "update: module part still shown when the core part fails")
-        check(page.locator(".row", has_text="核心").locator("text=curl 28").count() > 0, "update: core part's own error with curl's reason")
+        check(wait_for(lambda: page.locator(".row", has_text="模块").locator("text=可更新").count() > 0, 15), "update: module part shown although the core release fails (the check asks no core release)")
         flag("check.partial", False)
-        # the switch for updates through the core is on this page
-        check(page.locator(".row", has_text="检查更新 / 升级经核心").count() > 0, "update: via-core switch shown")
+        # UPDATE_VIA_CORE retired in b3: the check always goes direct
+        check(page.locator(".row", has_text="检查更新 / 升级经核心").count() == 0, "update: no via-core switch (UPDATE_VIA_CORE retired)")
         back()
         # pause whose script hangs: error + retry on the dashboard, status from the module
         tab("仪表盘")
@@ -713,20 +755,37 @@ def main():
         check(banner("已停止", 15000), "pause: retry works")
         page.locator(".power").click()
         check(banner("已启动", 15000), "core: started again")
-        # findings F2-5: the 出站模式 card says when the direct mode was set by Wi-Fi auto direct
-        # (status wifiDirect from run/wifi_direct.json) and when a manual choice paused it
-        with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
-            json.dump({"active": True, "prevMode": "global", "manual": False, "wifi": True, "iface": "wlan0", "ssid": "家里", "source": "nl80211", "note": "", "checked": 1798454101, "last": "direct", "lastAt": 1798454101, "error": ""}, f, ensure_ascii=False)
-        page.locator(".mode-card .seg", has_text="直连").click()
-        check(wait_for(lambda: page.locator(".mode-card .mode-note", has_text="Wi-Fi 自动直连").locator("text=/家里.*全局/").count() > 0, 15), "mode: card names Wi-Fi auto direct as the source of direct (F2-5)")
-        shot("02d-mode-wifi-direct")
+        # findings F2-5: the 出站模式 card says when the direct mode was set by the Wi-Fi policy (status
+        # wifiPolicy from run/mode.json, b3 wifipolicy.rs): a default mode chosen on a Wi-Fi the policy
+        # sends direct is saved, the core runs direct, the note says what comes back on leaving.
+        # (A manual choice no longer pauses the policy: NetProxy has no manual mark, MIGRATION.md.)
+        open_tool("网络")
+        toggle("网络", "启用", "WIFI_POLICY_ENABLED")
+        back()
+        tab("仪表盘")
+        mode_file = os.path.join(DATA, "run/mode.json")
+        mode_saved = read(mode_file)
+        with open(mode_file, "w") as f:
+            json.dump({"saved": "rule", "policyDirect": True, "wifi": True, "ssid": "家里", "note": "", "genDirect": True}, f, ensure_ascii=False)
+        page.locator(".mode-card .seg", has_text="全局").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("m") == "PATCH" and (c.get("b") or {}).get("mode") == "direct")), "mode: the policy keeps the core direct while global is chosen (PATCH direct)")
+        check(wait_for(lambda: page.locator(".mode-card .mode-note", has_text="Wi-Fi 自动切换").locator("text=/家里.*全局/").count() > 0, 15), "mode: card names the Wi-Fi policy as the source of direct (F2-5)")
+        shot("02d-mode-wifi-policy")
+        with open(mode_file, "w") as f:
+            json.dump({"saved": "global", "policyDirect": False, "wifi": True, "ssid": "Cafe", "note": "", "genDirect": False}, f, ensure_ascii=False)
+        check(wait_for(lambda: page.locator(".mode-card .mode-note").count() == 0, 15), "mode: no source note once the policy no longer sends it direct")
+        def patches(mode):
+            return sum(1 for l in read(CTL_CALLS).splitlines() if '"PATCH"' in l and f'"mode":"{mode}"' in l.replace(" ", ""))
+        n_rule = patches("rule")
         page.locator(".mode-card .seg", has_text="规则").click()
-        check(wait_for(lambda: page.locator(".mode-card .mode-note").count() == 0, 10), "mode: no source note while the mode is not the automatic direct")
-        with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
-            json.dump({"active": False, "prevMode": "", "manual": True, "ssidFor": "家里", "wifi": True, "iface": "wlan0", "ssid": "家里", "source": "nl80211", "note": "", "checked": 1798454101, "last": "direct", "lastAt": 1798454101, "error": ""}, f, ensure_ascii=False)
-        check(wait_for(lambda: page.locator(".mode-card .mode-note", has_text="已手动选择").count() > 0, 15), "mode: card says a manual choice paused Wi-Fi auto direct")
-        os.remove(os.path.join(DATA, "run/wifi_direct.json"))
-        check(wait_for(lambda: page.locator(".mode-card .mode-note").count() == 0, 15), "mode: no note without Wi-Fi auto direct")
+        check(wait_for(lambda: patches("rule") > n_rule), "mode: back to rule once the policy lets go")
+        with open(mode_file, "w") as f:
+            f.write(mode_saved)
+        open_tool("网络")
+        toggle("网络", "启用", "WIFI_POLICY_ENABLED")
+        back()
+        tab("仪表盘")
+        check(wait_for(lambda: page.locator(".mode-card .mode-note").count() == 0, 15), "mode: no note with the Wi-Fi policy off")
         open_tool("模块日志")
         check(wait_for(lambda: page.locator(".pre", has_text="module started").count() > 0), "module logs: service log")
         page.locator(".seg", has_text="核心").click()
@@ -734,8 +793,20 @@ def main():
         page.locator(".seg", has_text="面板").click()
         page.wait_for_timeout(600)
         back()
+        # §5 decision: the eBPF diagnosis asks only the default scope's readable report, as
+        # NetProxy's manager does (ConfigRepository.kt:86-89 ebpfStatus(mode = "configured"), no
+        # raw; its only caller InboundRepository.kt:96); a=ebpf_diag's scope / raw=1 stay for the
+        # command line. The core's real pre-check is not run here: the answer is a stand-in.
+        ebpf_route = re.compile(r"/cgi-bin/api\?a=ebpf_diag")
+        page.route(ebpf_route, lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True, "text": "e2e eBPF pre-check report"})))
+        open_tool("eBPF 诊断")
+        check(wait_for(lambda: page.locator("pre.diag-text", has_text="e2e eBPF pre-check report").count() > 0), "ebpf diag: the readable report is shown")
+        diag_urls = [u for m, u in api_requests if "a=ebpf_diag" in u]
+        check(bool(diag_urls) and all(re.search(r"a=ebpf_diag(&|$)", u) and "scope=" not in u and "raw=" not in u for u in diag_urls), f"ebpf diag: default scope, readable text only, no scope / raw=1 ({diag_urls})")
+        page.unroute(ebpf_route)
+        back()
         open_tool("关于")
-        page.wait_for_selector("text=TPROXY_PORT")
+        page.wait_for_selector("text=CONTROLLER_PORT")  # (TPROXY_PORT retired in b3)
         shot("22-about")
         n = read(CALLS).count("service restart")
         row("重启核心").click()
@@ -789,9 +860,14 @@ def main():
             shot("41-wide-proxies")
 
         page.wait_for_timeout(500)
+        # §5 decision: the panel never reads GET a=mode (it shows the core's mode from GET /configs
+        # and the default mode from status.wifiPolicy), as NetProxy's manager never reads GET
+        # /api/v1/mode (only ServiceRepository.kt:49-52 PUT; the dashboard shows the status'
+        # outbound mode, DashboardSnapshotReducer.kt:24-25); POST a=mode switches it
+        mode_gets = [u for m, u in api_requests if m == "GET" and re.search(r"[?&]a=mode(&|$)", u)]
+        check(not mode_gets and any(m == "POST" and "a=mode" in u for m, u in api_requests), f"mode: the panel only POSTs a=mode, never GETs it ({mode_gets[:3]})")
         check(expected["wrong-token"] == 1, "network: exactly one 401 (the wrong password)")
         check(sorted(expected["504"]) == ["core", "diag"], f"network: the provoked time limit answers only ({expected['504']})")
-        check(expected.get("ebpf-404", 0) >= 1, f"network: strict + global asked the core's GET /ebpf ({expected.get('ebpf-404', 0)} x 404 from the mock)")
         check(not bad_responses, "network: no unexpected 4xx/5xx" + ("" if not bad_responses else ": " + "; ".join(bad_responses[:8])))
         # Chromium reports the empty body of a 204 answer (the controller's usual reply to PUT /
         # PATCH / DELETE) as net::ERR_ABORTED although fetch() resolved with 204; those are fine

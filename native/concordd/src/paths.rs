@@ -45,10 +45,6 @@ pub struct Layout {
     /// /data/user_de: the device-encrypted twin of /data/user (readable before the user unlocks,
     /// e.g. a paused work profile; its package directories have their real names)
     pub user_de_dir: PathBuf,
-    /// /data/adb/modules: other modules (transparent proxies that conflict with ours)
-    pub modules_dir: PathBuf,
-    /// kited's bpffs pins
-    pub kited_pin: PathBuf,
     pub module_prop: PathBuf,
     pub diag_file: PathBuf,
 }
@@ -59,7 +55,7 @@ impl Layout {
         Layout::at(env("CONCORD_DIR", "/data/adb/concord"), env)
     }
 
-    fn at(dir: PathBuf, env: impl Fn(&str, &str) -> PathBuf) -> Self {
+    pub(crate) fn at(dir: PathBuf, env: impl Fn(&str, &str) -> PathBuf) -> Self {
         let run = dir.join("run");
         Layout {
             prof: dir.join("profiles"),
@@ -69,8 +65,6 @@ impl Layout {
             pkg_list: env("CONCORD_PKG_LIST", "/data/system/packages.list"),
             user_dir: env("CONCORD_USER_DIR", "/data/user"),
             user_de_dir: env("CONCORD_USER_DE_DIR", "/data/user_de"),
-            modules_dir: env("CONCORD_MODULES_DIR", "/data/adb/modules"),
-            kited_pin: env("CONCORD_KITED_PIN_DIR", "/sys/fs/bpf/concord_kited"),
             module_prop: env("CONCORD_MODULE_PROP", "/data/adb/modules/concord_tproxy/module.prop"),
             diag_file: env("CONCORD_DIAG_FILE", "/sdcard/concord-diag.txt"),
             run,
@@ -93,7 +87,7 @@ impl Layout {
         self.dir.join("bin").join(name)
     }
     /// bin/concord, run directly: the core is a static ELF since it is built from source
-    /// (corebin); with `wrap` (bin/gidrun: the core's group) it runs as `wrap bin/concord`.
+    /// (a static ELF); with `wrap` (bin/gidrun: the core's group) it runs as `wrap bin/concord`.
     /// SSL_CERT_DIR names Android's CA store (ANDROID_CA_DIRS), which the core reads next to the CA
     /// bundle it embeds (r9-fix1 had neither and failed every TLS handshake with UnknownIssuer).
     pub fn core_cmd(&self, wrap: &str) -> Command {
@@ -133,13 +127,6 @@ impl Layout {
     /// run/providers/sub.yaml: the current subscription as the core's file provider
     pub fn sub_provider(&self) -> PathBuf {
         self.run.join("providers").join("sub.yaml")
-    }
-    /// run/skipped.txt: nodes the core could not parse, dropped by the generator
-    pub fn skipped(&self) -> PathBuf {
-        self.run.join("skipped.txt")
-    }
-    pub fn sanitize_cache(&self) -> PathBuf {
-        self.run.join("sanitize.cache")
     }
     /// private scratch directory for one job: run/<what>.<pid>
     pub fn scratch(&self, what: &str) -> PathBuf {

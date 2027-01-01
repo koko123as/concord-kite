@@ -1,0 +1,33 @@
+[package]
+name = "concord-core-ebpf-ext"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "What the concord core installs into concord_common::ext from kite/core-ebpf (feature ebpf of bins/desktop)"
+publish = false
+
+[lib]
+name = "concord_core_ebpf_ext"
+
+# Built only inside the prepared concord source (cargo xtask build-core copies native/core-ebpf to
+# kite/core-ebpf): concord-common is the core's own crate, so this crate is excluded from the
+# workspace in ../Cargo.toml and never built on its own. The rest of native/core-ebpf stays
+# independent of the core.
+[dependencies]
+concord-common = { path = "../../../crates/common" }
+core-ebpf-config = { path = "../config" }
+core-ebpf-probe = { path = "../probe" }
+core-ebpf-runtime-core = { path = "../runtime-core" }
+core-ebpf-selfbypass = { path = "../selfbypass" }
+core-ebpf-tc = { path = "../tc" }
+core-ebpf-tools = { path = "../tools" }
+core-ebpf-udp-nat = { path = "../udp-nat" }
+libc = "0.2"
+serde_json = "1"
+# b.4 (tc_conn): accepted TC connections become the core's tokio streams; the core's workspace
+# requirement (tokio is in its Cargo.lock already, patched to vendor/tokio).
+tokio = { version = "1.54.1", default-features = false, features = ["net", "rt"] }
+# concord logs through tracing and does not bridge the `log` facade (upstream 7305c41): `log::`
+# records would be dropped. Not `workspace = true`: kite/ is excluded from the core workspace;
+# same requirement as the core's workspace entry, so the core's Cargo.lock needs no new package.
+tracing = { version = "0.1", default-features = false, features = ["std"] }

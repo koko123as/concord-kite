@@ -1,0 +1,4 @@
+# SK_STORAGE maps are BTF map definitions (the kernel needs their key/value BTF): bpf-linker
+# must emit BTF, and BTF needs debug info.
+[target.bpfel-unknown-none]
+rustflags = ["-C", "debuginfo=2", "-C", "link-arg=--btf"]

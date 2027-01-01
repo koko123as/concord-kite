@@ -59,7 +59,8 @@ small module. Device paths come from `src/paths.rs` (`Layout`).
 
 Build: `cargo build --release --target aarch64-unknown-linux-musl` (CI: `.github/workflows/release.yml`).
 Tests: `cargo test` runs the unit tests and the integration tests in `tests/*.rs` (settings, lock,
-static checks, gen, profile, geo, service, api, daemon, dataplane, panel_e2e; `CONCORDD=path` tests
+static checks, gen, profile, geo, service, api, daemon, dataplane, panel_e2e, core_listener (the packed
+real core, Q-G; `CONCORD_CORE=path` names another); `CONCORDD=path` tests
 another build of the binary, `UPDATE_GOLDEN=1` rewrites a golden file). Their doubles are Rust, in
 `tests/common/`: the phone's programs are the multi-call `concord-stub` (`tests/common/stub.rs`, a
 test-only `[[bin]]` picked by argv[0], calls recorded in `$STUB_DIR/calls`), the network peers run

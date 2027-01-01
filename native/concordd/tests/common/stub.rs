@@ -11,7 +11,6 @@
 //!
 //! By name (symlinks, common::stub):
 //!
-//!   ip, iptables, ip6tables, tc, pidof          the helper rules' commands (tests/dataplane.rs)
 //!   ping                                        no network: `PING <host>: unknown host`, 2
 //!
 //! Baked roles (common::stub_with: a copy of this binary with its settings appended, so they hold
@@ -20,9 +19,9 @@
 //! role reads: STUB_DIR (where calls are recorded, the test's temp dir), STUB_CONCORDD (the
 //! concordd under test), STUB_DATA (its data dir), STUB_REAL_CURL (the host's curl).
 //!
-//! Calls are appended to $STUB_DIR/calls (default for the named roles: the directory above the
-//! link's bin/), canned answers are read from there too. STUB_NOISE=1 / STUB_FAIL=ERE work as
-//! before for ip / iptables / ip6tables (the ERE goes to grep -E, as it did).
+//! Calls are appended to $STUB_DIR/calls, canned answers are read from there too. (The helper
+//! rules' ip / iptables / ip6tables / tc / pidof and `cmd` / `dumpsys` went with tests/dataplane.rs
+//! and tests/wifi_direct.rs, MIGRATION.md.)
 #[allow(dead_code)]
 #[path = "http.rs"]
 mod http;
@@ -60,133 +59,6 @@ fn append(file: &Path, line: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(file) {
         let _ = f.write_all(format!("{line}\n").as_bytes());
     }
-}
-
-/// `cat file 2>/dev/null`; whether it existed
-fn cat(file: &Path) -> bool {
-    match fs::read(file) {
-        Ok(b) => {
-            let mut o = std::io::stdout().lock();
-            let _ = o.write_all(&b);
-            let _ = o.flush();
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-/// The file name canned answers use for a command line: `echo "$*" | tr ' /' '__'`.
-fn canned(prefix: &str, args: &str) -> String {
-    format!("{prefix}.{}", args.replace([' ', '/'], "_"))
-}
-
-/// The record directory: $STUB_DIR, else the directory holding the link's bin/ (or the link's
-/// own directory when it is not in a bin/).
-fn stub_dir(argv0: &str) -> PathBuf {
-    let d = env("STUB_DIR");
-    if !d.is_empty() {
-        return PathBuf::from(d);
-    }
-    let link = if argv0.contains('/') {
-        PathBuf::from(argv0)
-    } else {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .map(|p| p.join(argv0))
-            .find(|p| p.exists())
-            .unwrap_or_else(|| PathBuf::from(argv0))
-    };
-    let dir = link.parent().map(Path::to_path_buf).unwrap_or_default();
-    if dir.file_name().is_some_and(|n| n == "bin") {
-        dir.parent().map(Path::to_path_buf).unwrap_or(dir)
-    } else {
-        dir
-    }
-}
-
-/// STUB_NOISE / STUB_FAIL, shared by ip, iptables and ip6tables.
-fn noise_and_fail(name: &str, line: &str) {
-    if env("STUB_NOISE") == "1" {
-        out(&format!("{name} out: {line}\n"));
-        err(&format!("{name} err: {line}\n"));
-    }
-    let ere = env("STUB_FAIL");
-    if !ere.is_empty() {
-        // printf '%s\n' "$name $*" | grep -qE -- "$STUB_FAIL"
-        let hit = Command::new("grep")
-            .args(["-qE", "--", &ere])
-            .stdin(Stdio::piped())
-            .spawn()
-            .and_then(|mut c| {
-                if let Some(mut i) = c.stdin.take() {
-                    let _ = i.write_all(format!("{name} {line}\n").as_bytes());
-                }
-                c.wait()
-            })
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if hit {
-            err(&format!("{name}: forced failure\n"));
-            exit(1);
-        }
-    }
-}
-
-fn iptables(t: &Path, name: &str, args: &[String], line: &str) -> i32 {
-    noise_and_fail(name, line);
-    // chains created/deleted, so "-S CHAIN" answers whether one exists
-    let mut prev = "";
-    for a in args {
-        match prev {
-            "-N" => {
-                let _ = fs::write(t.join(format!("chains/{name}.{a}")), "");
-            }
-            "-X" => {
-                let _ = fs::remove_file(t.join(format!("chains/{name}.{a}")));
-            }
-            "-S" => return if t.join(format!("chains/{name}.{a}")).is_file() { 0 } else { 1 },
-            _ => {}
-        }
-        prev = a;
-    }
-    let spaced = format!(" {line} ");
-    if spaced.ends_with(" -S ") {
-        cat(&t.join(format!("{name}.S")));
-    } else if spaced.contains(" -D ") {
-        return 1; // nothing to delete (callers loop "while -D")
-    }
-    0
-}
-
-fn ip(t: &Path, args: &[String], line: &str) -> i32 {
-    noise_and_fail("ip", line);
-    // canned output for a command line: ip.out.<arguments, spaces and slashes as _>
-    if cat(&t.join(canned("ip.out", line))) {
-        return 0;
-    }
-    match line {
-        "-4 rule show" => {
-            cat(&t.join("ip4.rules"));
-        }
-        "-6 rule show" => {
-            cat(&t.join("ip6.rules"));
-        }
-        // nothing to delete (callers loop "while ip rule del")
-        l if l.contains("rule del") || l.contains("route del") => return 1,
-        l if l.contains("route show table") => {
-            cat(&t.join(format!("route.{}", args.last().map(String::as_str).unwrap_or(""))));
-        }
-        _ => {}
-    }
-    0
-}
-
-fn pidof(args: &[String]) -> i32 {
-    let first = args.first().map(String::as_str).unwrap_or("");
-    if env("PIDOF_RUNNING").split_whitespace().any(|n| n == first) {
-        out("4242\n");
-        return 0;
-    }
-    1
 }
 
 /// The core run by the generator's sanitize (`... -d DIR`): reports the first proxy of type
@@ -321,30 +193,17 @@ fn after(args: &[String], opt: &str) -> String {
     v
 }
 
-fn sha256sum_stdin(data: &[u8]) -> String {
-    let mut h = sha256::Sha256::default();
-    h.update(data);
-    format!("{}  -\n", h.hex())
-}
-
 // ------------------------------------------------------------------ geo, lock, api
 
-/// `echo "<label> $*" >> $STUB_DIR/calls` (tests/geo.rs: the core reload after an update)
+/// `echo "<label> $*" >> $STUB_DIR/calls` (tests/kitecn.rs: the core reload after an update)
 fn record(args: &[String]) -> i32 {
     append(&rec_file("calls"), &format!("{} {}", cfg("STUB_LABEL"), star(args)));
     0
 }
 
-/// tests/lock.rs: what the data plane child of `service stop` sees
-fn lock_child() -> i32 {
-    let holder = cat_s(&Path::new(&env("CONCORD_DIR")).join("run/api.lock/pid"));
-    put(&rec_file("child"), &format!("locked={} holder={holder}", env("CONCORD_LOCKED")));
-    0
-}
-
 /// tests/api.rs: `concordd service` with the heavy commands stubbed, revisions the real one
 fn api_service(args: &[String]) -> i32 {
-    append(&rec_file("calls"), &format!("service {}", star(args)));
+    append(&rec_file("calls"), &format!("service {} caller={}", star(args), env("CONCORD_CALLER")));
     let running = rec_file("core.running");
     match arg(args, 0) {
         "revisions" => {
@@ -367,41 +226,31 @@ fn api_service(args: &[String]) -> i32 {
         }
         "rollback" => out(&format!("OK 已回滚到 {}\n", arg(args, 1))),
         "diag" => put(&rec_file("diag.txt"), "diag report"),
+        // d6: the panel API checks the candidate settings before a regen write (api.rs
+        // check_before_save); `$STUB_DIR/check.fail` makes the check fail, otherwise the
+        // candidate is kept as `$STUB_DIR/check.ini` for the test to read
+        "check-settings" => {
+            if flag("check.fail") {
+                out("ERROR 核心配置检查失败：stub\n")
+            } else {
+                let _ = fs::copy(arg(args, 1), rec_file("check.ini"));
+                out("OK 配置检查通过\n")
+            }
+        }
         _ => {}
     }
     0
 }
 
-/// tests/api.rs: `concordd ebpf`
-fn api_ebpf(args: &[String]) -> i32 {
-    append(&rec_file("calls"), &format!("ebpf {} caller={}", star(args), env("CONCORD_CALLER")));
-    // `concordd ebpf probe --json` (a=ebpf_probe): a capable kernel, or a failing probe
-    if arg(args, 0) == "probe" {
-        if rec_file("probe.fail").exists() {
-            eprintln!("probe crashed");
-            return 1;
-        }
-        println!(
-            "{{\"tc\":true,\"lpm_v4\":true,\"lpm_v6\":true,\"cgroup_sock\":false,\"btf\":true,\"kernel\":\"5.15.148 aarch64\",\"ok\":true,\"reasons\":[],\"conclusion\":\"eBPF 能力预检通过，但有注意事项\",\"checks\":[]}}"
-        );
-    }
-    0
-}
-
-/// tests/api.rs: bin/curl, a fake GitHub for the update module and concordd geo
+/// tests/api.rs: bin/curl, a fake GitHub for the update module, and kite-cn's cn.list (1000
+/// networks, KITE_CN_URL)
 fn api_curl(args: &[String]) -> i32 {
     let u = args.iter().rev().find(|a| a.starts_with("http")).cloned().unwrap_or_default();
     let o = after(args, "-o");
     append(&rec_file("calls"), &format!("curl {u}"));
-    let zeros = |n: usize| vec![0u8; n];
-    let ok = if u.ends_with("/country-lite.mmdb") {
-        write_out(&o, &zeros(1000))
-    } else if u.ends_with("/geosite.dat") {
-        write_out(&o, &zeros(2500))
-    } else if u.ends_with("/country-lite.mmdb.sha256sum") {
-        write_out(&o, sha256sum_stdin(&zeros(1000)).as_bytes())
-    } else if u.ends_with("/geosite.dat.sha256sum") {
-        write_out(&o, sha256sum_stdin(&zeros(2500)).as_bytes())
+    let ok = if u.ends_with("/cn.list") {
+        let l: String = (0..1000).map(|i| format!("10.{}.{}.0/24\n", i / 256, i % 256)).collect();
+        write_out(&o, l.as_bytes())
     } else if u.ends_with("update.json") {
         write_out(
             &o,
@@ -433,7 +282,7 @@ fn api_pm(args: &[String]) -> i32 {
 
 // ------------------------------------------------------------------ daemon
 
-/// tests/daemon.rs: `concordd service` / `concordd ebpf` (STUB_LABEL), the lock they inherit
+/// tests/daemon.rs: `concordd service` (STUB_LABEL), the lock they inherit
 fn daemon_cmd(args: &[String]) -> i32 {
     append(&rec_file("calls"), &format!("{} {} locked={}", cfg("STUB_LABEL"), star(args), env("CONCORD_LOCKED")));
     if format!("{} {}", arg(args, 0), arg(args, 1)) == "update pb" {
@@ -486,7 +335,7 @@ fn daemon_curl(args: &[String]) -> i32 {
         .cloned()
         .unwrap_or_default();
     let (o, k) = (after(args, "-o"), after(args, "-K"));
-    if star(args).contains("country-lite.mmdb") {
+    if star(args).contains("/cn.list") {
         hang("1001");
     }
     if u.is_empty() {
@@ -582,10 +431,26 @@ fn gidrun(args: &[String]) -> i32 {
 /// (`core PATH ARGS`), then becomes
 /// the fake core (STUB_CORE=listen: a TProxy listener; =controller: the
 /// listener and a controller). tests/service.rs's flags: $STUB_DIR/core.exit dies at once,
-/// core.reject rejects the profile once.
+/// core.reject rejects the profile once, core.listenfault logs a listener not started (Q-G ④).
+/// a passing `concord tools ebpf status --json` (the shape ebpfdiag.rs parses)
+const EBPF_STATUS_OK: &str = concat!(
+    r#"{"platform":"android","kernel_release":"5.10","architecture":"arm64","mode":"local","#,
+    r#""local_data_plane":"socket_assign","network":["tcp","udp"],"ipv6":true,"preflight":true,"#,
+    r#""findings":[{"status":"PASS","scope":"common","importance":"required","feature":"bpf"}],"#,
+    r#""summary":{"pass":1},"result":"preflight_passed"}"#
+);
+
 fn core_loader(args: &[String]) -> i32 {
     let me = std::env::args().next().unwrap_or_default();
     append(&rec_file("calls"), &format!("core {me} {}", star(args)));
+    // `concord tools ebpf status ... --json` (ebpfdiag.rs: `concordd service diag`, a=ebpf_diag):
+    // the core's preflight report, $STUB_DIR/ebpf.status.json or a passing one; never a core
+    if arg(args, 0) == "tools" {
+        let r = cat_s(&rec_file("ebpf.status.json"));
+        out(&if r.is_empty() { EBPF_STATUS_OK.to_string() } else { r });
+        out("\n");
+        return 0;
+    }
     if cfg("STUB_CORE") == "controller" {
         if flag("core.exit") {
             out("fatal: boom\n");
@@ -610,7 +475,8 @@ extern "C" fn ignore(_: libc::c_int) {}
 
 /// The fake core itself: listens on STUB_TP until killed; STUB_IGNORE_TERM=1 ignores SIGTERM
 /// (only SIGKILL ends it); STUB_CORE=controller also answers PUT /configs on STUB_CP with the
-/// codes queued in $STUB_DIR/ctl.queue (204 | 400 | 400dns | 500 | drop; 204 when empty),
+/// codes queued in $STUB_DIR/ctl.queue (204 | 204listen | 204ebpf | 204late | 400 | 400dns | 500 |
+/// drop; 204 when empty),
 /// logging each request to $STUB_DIR/ctl.log.
 fn fake_core() -> i32 {
     if cfg("STUB_IGNORE_TERM") == "1" {
@@ -629,30 +495,35 @@ fn fake_core() -> i32 {
     if cfg("STUB_CORE") == "controller" {
         let cp: u16 = cfg("STUB_CP").parse().unwrap_or(0);
         http::serve(cp, controller);
+        // the real core's controller answers before its engine has started, which ends with
+        // `[INFO] started` (bins/desktop standalone.rs run); Q-G ④: with $STUB_DIR/core.listenfault
+        // a listener it could not start is logged just after (its log task prints it), and the
+        // core keeps running (tests/core_listener.rs)
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        out("[INFO] started\n");
+        if flag("core.listenfault") {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            out("[ERROR] listener kite-ebpf is not started: attach tc ingress: Operation not permitted (os error 1)\n");
+        }
     }
     std::thread::sleep(std::time::Duration::from_secs(3600));
     0
 }
 
 /// The fake core's controller (BaseHTTPRequestHandler of the old python core: HTTP/1.0, 501
-/// for anything but PUT). GET /ebpf answers $STUB_DIR/ebpf.json when it exists (not logged;
-/// 501 without it, as before); a PUT puts $STUB_DIR/ebpf.after.json in its place (the data
-/// plane's state after the reload).
+/// for anything but PUT and GET /configs; the kited-era GET /ebpf is gone with ebpf.rs).
 fn controller(mut s: std::net::TcpStream) {
     let Some(r) = http::read_request(&mut s) else { return };
-    if r.method == "GET" && r.target == "/ebpf" {
-        if let Ok(b) = fs::read(rec_file("ebpf.json")) {
-            return http::respond(&mut s, "HTTP/1.0", 200, &[("Content-Type", "application/json")], &b);
-        }
+    // GET /configs: the mode the profile asked for (mode.rs::calibrate reads it after a start /
+    // apply / reload; the stub runs every profile in rule mode)
+    if r.method == "GET" && r.target == "/configs" {
+        return http::respond(&mut s, "HTTP/1.0", 200, &[("Content-Type", "application/json")], br#"{"mode":"rule"}"#);
     }
     if r.method != "PUT" {
         return http::respond(&mut s, "HTTP/1.0", 501, &[("Content-Type", "text/html;charset=utf-8")], b"");
     }
     let auth = r.header("Authorization").unwrap_or("None").to_string();
     append(&rec_file("ctl.log"), &format!("PUT {} auth={auth} {}", r.target, String::from_utf8_lossy(&r.body)));
-    if rec_file("ebpf.after.json").is_file() {
-        let _ = fs::rename(rec_file("ebpf.after.json"), rec_file("ebpf.json"));
-    }
     // pop the next queued answer
     let q = rec_file("ctl.queue");
     let words: Vec<String> = fs::read_to_string(&q).unwrap_or_default().split_whitespace().map(String::from).collect();
@@ -660,6 +531,28 @@ fn controller(mut s: std::net::TcpStream) {
     let m = words.first().cloned().unwrap_or_else(|| "204".into());
     if m == "drop" {
         let _ = s.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+    // Q-G: the real core takes the profile (204) and logs a listener it could not start (the line
+    // tests/core_listener.rs gets from the packed core); 204listen: a built-in listener, before the
+    // answer; 204ebpf: the kite-ebpf extension listener; 204late: the line just after the answer
+    // (the core prints its log on a task of its own)
+    let fault = match m.as_str() {
+        "204listen" | "204late" => {
+            "[ERROR] Start Mixed(http+socks) server error: listen 127.0.0.1:7891: Address already in use (os error 98)\n"
+        }
+        "204ebpf" => "[ERROR] listener kite-ebpf is not started: attach tc ingress: Operation not permitted (os error 1)\n",
+        _ => "",
+    };
+    if !fault.is_empty() {
+        if m != "204late" {
+            out(fault);
+        }
+        http::respond(&mut s, "HTTP/1.0", 204, &[], b"");
+        if m == "204late" {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            out(fault);
+        }
         return;
     }
     if m.starts_with("400") {
@@ -674,23 +567,6 @@ fn controller(mut s: std::net::TcpStream) {
 }
 
 // ------------------------------------------------------------------ service
-
-/// tests/service.rs: the data plane (`concordd ebpf`, run from scripts/ebpf.sh so the golden
-/// recorded from the old scripts keeps its "ebpf.sh" label); $STUB_DIR/ebpf.fail: "up" fails
-fn service_ebpf(args: &[String]) -> i32 {
-    let locked = if env("CONCORD_LOCKED").is_empty() { "" } else { "yes" };
-    append(&rec_file("calls"), &format!("ebpf.sh {} caller={} locked={locked}", arg(args, 0), env("CONCORD_CALLER")));
-    match arg(args, 0) {
-        "up" if flag("ebpf.fail") => {
-            out("eBPF refused\n");
-            return 1;
-        }
-        "status" => out("eBPF data plane: active (stub)\n"),
-        "diag" => out("noise\n== ip -4 rule\nrule line\n"),
-        _ => {}
-    }
-    0
-}
 
 /// tests/service.rs: am (the panel command opens a browser when $STUB_DIR/am.ok exists)
 fn am(args: &[String]) -> i32 {
@@ -744,7 +620,14 @@ fn panel_service(args: &[String]) -> i32 {
                 out("stopped\n");
             }
         }
-        "apply" => out("OK 已热重载\n"),
+        // `$STUB_DIR/apply.fail`: the generation fails (the panel shows the apply error)
+        "apply" => {
+            if flag("apply.fail") {
+                out("ERROR 生成配置失败：stub\n")
+            } else {
+                out("OK 已热重载\n")
+            }
+        }
         "start" => start(),
         "stop" => {
             if flag("stop.hang") {
@@ -763,13 +646,24 @@ fn panel_service(args: &[String]) -> i32 {
             }
             exec(&b, &["service".into(), "diag".into()]);
         }
+        // d6: the panel API checks the candidate settings before a regen write (api.rs
+        // check_before_save), as api_service does; the core here is a copy of sleep, so the
+        // check is stubbed: `$STUB_DIR/settings-check.fail` fails it (not check.fail, which
+        // the update-check curl stub uses), otherwise it passes
+        "check-settings" => {
+            if flag("settings-check.fail") {
+                out("ERROR 核心配置检查失败：stub\n")
+            } else {
+                out("OK 配置检查通过\n")
+            }
+        }
         _ => {}
     }
     0
 }
 
 /// tests/panel_e2e.rs: bin/curl, a fake GitHub (update.json / releases / the module zip and its
-/// .sha256) and Geo release; $STUB_DIR/check.hang hangs, check.fail fails both parts,
+/// .sha256) and kite-cn's cn.list (1000 networks); $STUB_DIR/check.hang hangs, check.fail fails both parts,
 /// check.partial the core only; anything else (subscriptions, in the profile worker that clears
 /// the environment) is the host's curl
 fn panel_curl(args: &[String]) -> i32 {
@@ -778,8 +672,7 @@ fn panel_curl(args: &[String]) -> i32 {
             || a.contains("/releases")
             || a.ends_with("/m.zip")
             || a.ends_with("/m.zip.sha256")
-            || a.contains("/country-lite.mmdb")
-            || a.contains("/geosite.dat")
+            || a.ends_with("/cn.list")
     };
     let u = args.iter().rev().find(|a| pick(a)).cloned().unwrap_or_default();
     let o = after(args, "-o");
@@ -788,14 +681,9 @@ fn panel_curl(args: &[String]) -> i32 {
     }
     append(&rec_file("calls"), &format!("curl {u}"));
     let w = |data: &[u8]| if write_out(&o, data) { 0 } else { 2 };
-    if u.ends_with("/country-lite.mmdb") {
-        return w(b"country v2");
-    } else if u.ends_with("/geosite.dat") {
-        return w(b"geosite v2");
-    } else if u.ends_with("/country-lite.mmdb.sha256sum") {
-        return w(sha256sum_stdin(b"country v2").as_bytes());
-    } else if u.ends_with("/geosite.dat.sha256sum") {
-        return w(sha256sum_stdin(b"geosite v2").as_bytes());
+    if u.ends_with("/cn.list") {
+        let l: String = (0..1000).map(|i| format!("10.{}.{}.0/24\n", i / 256, i % 256)).collect();
+        return w(l.as_bytes());
     }
     if flag("check.hang") {
         hang("1002");
@@ -873,23 +761,6 @@ fn ping(args: &[String]) -> i32 {
     2
 }
 
-/// tests/wifi_direct.rs: `cmd wifi status` / `dumpsys wifi` answer $STUB_DIR/wifi.<name> (nothing
-/// when it is missing: an Android without that command), each call recorded in $STUB_DIR/calls;
-/// $STUB_DIR/wifi.<name>.slow (milliseconds) makes it answer that late (a busy system_server),
-/// with `<name> done` recorded after the wait
-fn wifi_fw(argv0: &str, name: &str, args: &[String]) -> i32 {
-    let t = stub_dir(argv0);
-    append(&t.join("calls"), &format!("{name} {}", args.join(" ")));
-    let slow =
-        std::fs::read_to_string(t.join(format!("wifi.{name}.slow"))).ok().and_then(|v| v.trim().parse::<u64>().ok());
-    if let Some(ms) = slow {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
-        append(&t.join("calls"), &format!("{name} done"));
-    }
-    cat(&t.join(format!("wifi.{name}")));
-    0
-}
-
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
     let argv0 = argv.first().cloned().unwrap_or_default();
@@ -902,13 +773,10 @@ fn main() {
         _ => baked().get("STUB_ROLE").cloned().unwrap_or_else(|| name.clone()),
     };
     let rc = match role.as_str() {
-        // tests/geo.rs
+        // tests/kitecn.rs
         "record" => record(args),
-        // tests/lock.rs
-        "lock-child" => lock_child(),
         // tests/api.rs
         "api-service" => api_service(args),
-        "api-ebpf" => api_ebpf(args),
         "api-curl" => api_curl(args),
         "api-pm" => api_pm(args),
         // tests/daemon.rs
@@ -928,7 +796,6 @@ fn main() {
             0
         }
         // tests/service.rs
-        "service-ebpf" => service_ebpf(args),
         "am" => am(args),
         // tests/panel_e2e.rs
         "panel-service" => panel_service(args),
@@ -944,22 +811,6 @@ fn main() {
         // tests/gen.rs: the one-shot core (bin/concord) the generator's sanitize runs, rejects
         // proxies of type bogus
         "sanitize-core" => sanitize_core(args),
-        // tests/wifi_direct.rs (by name): Android's `cmd wifi status` / `dumpsys wifi`
-        "cmd" | "dumpsys" => wifi_fw(&argv0, &name, args),
-        // tests/dataplane.rs (by name)
-        "ip" | "iptables" | "ip6tables" | "tc" | "pidof" => {
-            let t = stub_dir(&argv0);
-            append(&t.join("calls"), &format!("{name} {line}"));
-            match name.as_str() {
-                "ip" => ip(&t, args, &line),
-                "tc" => {
-                    cat(&t.join(canned("tc.out", &line)));
-                    0
-                }
-                "pidof" => pidof(args),
-                n => iptables(&t, n, args, &line),
-            }
-        }
         _ => {
             err(&format!("concord-stub: no role for {name:?}\n"));
             127

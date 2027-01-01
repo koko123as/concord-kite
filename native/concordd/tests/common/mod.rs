@@ -205,6 +205,9 @@ pub fn bre(pat: &str) -> Regex {
                 Some(')') => out.push(')'),
                 Some('{') => out.push('{'),
                 Some('}') => out.push('}'),
+                // GNU grep BRE extensions: \? and \+ are the ERE operators
+                Some('?') => out.push('?'),
+                Some('+') => out.push('+'),
                 Some('b') => out.push_str("\\b"),
                 Some(n) => {
                     out.push('\\');
@@ -378,10 +381,6 @@ pub fn mtime(p: impl AsRef<Path>) -> i64 {
 
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
-}
-
-pub fn msecs() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
 }
 
 /// The old drivers' set_ini: replace KEY=... (the value as written) or append the line.
@@ -583,24 +582,4 @@ pub fn golden(c: &mut Checks, gold: &Path, got: &str, okmsg: &str, badmsg: &str)
         let d: String = d.out.lines().take(80).map(|l| format!("     | {l}\n")).collect();
         c.bad(format!("{badmsg}\n{d}"));
     }
-}
-
-/// A minimal aarch64 ELF64 file standing in for a core: `dynamic` adds a PT_INTERP program header
-/// (upstream's release assets), `ebpf` the name only the eBPF data plane carries (the module's
-/// static core); concordd's corebin reads just these.
-pub fn fake_core_elf(dynamic: bool, ebpf: bool) -> Vec<u8> {
-    let mut b = vec![0u8; 64 + 56];
-    b[..8].copy_from_slice(b"\x7fELF\x02\x01\x01\x00");
-    b[16..18].copy_from_slice(&3u16.to_le_bytes());
-    b[18..20].copy_from_slice(&183u16.to_le_bytes());
-    b[20..24].copy_from_slice(&1u32.to_le_bytes());
-    b[32..40].copy_from_slice(&64u64.to_le_bytes());
-    b[52..54].copy_from_slice(&64u16.to_le_bytes());
-    b[54..56].copy_from_slice(&56u16.to_le_bytes());
-    b[56..58].copy_from_slice(&1u16.to_le_bytes());
-    b[64..68].copy_from_slice(&(if dynamic { 3u32 } else { 1u32 }).to_le_bytes());
-    if ebpf {
-        b.extend_from_slice(b"kited_lo_ingress");
-    }
-    b
 }

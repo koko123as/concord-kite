@@ -4,20 +4,15 @@
 //!   APP_MODE=proxy: only PROXY_PACKAGES go through the proxy.
 //!
 //! The uids of the selected packages (every Android user: main user 0, app clones, work
-//! profiles; uid = user * 100000 + appId) go to kited's --uid-file. The two iptables helpers are
-//! the per-app parts of the eBPF helper chains `rules.rs` builds (DNS hijack, IPv6 fail-fast,
-//! fake IPv6, FAIL_MODE=closed guard, the per-app fallback): they issue exactly the ip(6)tables
-//! commands apps.sh's app_filter / app_apply_unproxied did, in the same order
-//! (`tests/dataplane.rs` compares the call sequence with a golden recorded from apps.sh).
+//! profiles; uid = user * 100000 + appId) go to the kite-ebpf listener's local include-uid /
+//! exclude-uid (gen.rs, docs/ebpf-config.md §12.2). The iptables helpers of the old helper chains
+//! (app_filter / app_apply_unproxied) went with rules.rs in b3 (concordd runs no iptables).
 //!
 //!   concordd apps uids            uids of the selected apps, one per line (sorted, unique)
 use std::fs;
 
 use crate::settings::Ini;
-use crate::util::{local_time, read_text, Paths};
-
-/// bit that tags the selected apps for one rule in proxy mode (apps.sh SELV)
-pub const SELV: &str = "0x8000000";
+use crate::util::{local_time, Paths};
 
 /// The per-app settings, as the shell read them from settings.ini (`${APP_MODE:-bypass}`).
 pub struct Sel {
@@ -127,9 +122,23 @@ fn pkg_lines<'a>(pl: &'a str, pkg: &str) -> Vec<&'a str> {
 /// `user:pkg` only that user (user 0 likewise checked in /data/user/0 when that directory
 /// exists). Read from packages.list and /data/user every time: nothing is cached, so a
 /// reinstall (new appId) or a new clone / work profile is seen at the next start / apply / reload.
-pub fn pkg_uids(p: &Paths, list: &str) -> (Vec<String>, Vec<String>) {
+///
+/// An empty list reads nothing and gives nothing (NetProxy inbound/applications.go:113-115
+/// resolvePackageUIDs: no refs, no package service call). A non-empty list whose packages.list
+/// cannot be read (missing, a directory: EISDIR, EIO while reading) is an error, not an empty
+/// table, and no entry is reported missing (applications.go:122-125 return the list error before
+/// the missing pass; :152-164 parsePackageUIDCommandResult; :189-191 scanner.Err). The text is
+/// "读取 Android 应用 UID 失败: <packages.list>: <io error>" (concordd reads packages.list instead
+/// of `cmd package list packages --user N -U`, so no user number: a source adaptation).
+pub fn pkg_uids(p: &Paths, list: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    if list.split_whitespace().next().is_none() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let pl = match std::fs::read(&p.pkg_list) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) => return Err(format!("读取 Android 应用 UID 失败: {}: {e}", p.pkg_list.display())),
+    };
     let users = users(p);
-    let pl = read_text(&p.pkg_list).unwrap_or_default();
     let (mut out, mut missing) = (Vec::new(), Vec::new());
     for w in list.split_whitespace() {
         let Some(e) = Entry::parse(w) else {
@@ -168,14 +177,17 @@ pub fn pkg_uids(p: &Paths, list: &str) -> (Vec<String>, Vec<String>) {
             }
         }
     }
-    (out, missing)
+    Ok((out, missing))
 }
 
 /// The contract's resolver: the uids of BYPASS_PACKAGES / PROXY_PACKAGES style entries
 /// (`package` or `user:package`, space separated), sorted and unique; entries not installed give
 /// nothing (NetProxy inbound/applications.go resolvePackageUIDs: exact uids, missing apart).
 pub fn resolve_uids(p: &Paths, entries: &str) -> Vec<u32> {
-    let mut v: Vec<u32> = pkg_uids(p, entries).0.iter().filter_map(|u| u.parse().ok()).collect();
+    // the contract keeps its lenient answer: an unreadable packages.list gives no uids (the
+    // generation path, gen.rs eb_spec, is the one that fails on it)
+    let got = pkg_uids(p, entries).map(|r| r.0).unwrap_or_default();
+    let mut v: Vec<u32> = got.iter().filter_map(|u| u.parse().ok()).collect();
     v.sort_unstable();
     v.dedup();
     v
@@ -206,7 +218,15 @@ pub fn sort_n_u(v: Vec<String>) -> Vec<String> {
 /// The uid list for kited (sorted, unique); `report` logs the packages that are not installed
 /// (the call that writes kited's list once per start; the others look it up quietly).
 pub fn selected_uids(p: &Paths, sel: &Sel, report: bool) -> Vec<String> {
-    let (u, missing) = pkg_uids(p, sel.packages());
+    let (u, missing) = match pkg_uids(p, sel.packages()) {
+        Ok(r) => r,
+        Err(e) => {
+            if report {
+                log_line(p, &e);
+            }
+            (Vec::new(), Vec::new())
+        }
+    };
     if report {
         for m in missing {
             log_line(p, &format!("package not found: {m}"));
@@ -220,56 +240,6 @@ fn log_line(p: &Paths, msg: &str) {
     use std::io::Write;
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p.svc) {
         let _ = f.write_all(format!("[{}] {msg}\n", local_time()).as_bytes());
-    }
-}
-
-/// The iptables command of a helper chain: its arguments after the command's own words ("-t",
-/// TABLE, ...); true when it exits 0. `rules.rs` passes one that runs it with the output the
-/// chain's other commands get.
-pub type Ipt<'a> = &'a dyn Fn(&[&str]) -> bool;
-
-/// app_filter: apps kept out of the proxy RETURN, the rest falls through to the chain's next
-/// rules (bit SELV tags the selected apps for one rule in proxy mode).
-pub fn filter(p: &Paths, sel: &Sel, ipt: Ipt, table: &str, chain: &str) {
-    if sel.proxy_mode {
-        for uid in pkg_uids(p, &sel.proxy).0 {
-            ipt(&["-t", table, "-A", chain, "-m", "owner", "--uid-owner", &uid, "-j", "MARK", "--set-xmark", &sv()]);
-        }
-        ipt(&["-t", table, "-A", chain, "-m", "mark", "!", "--mark", &sv(), "-j", "RETURN"]);
-        ipt(&["-t", table, "-A", chain, "-j", "MARK", "--set-xmark", &format!("0/{SELV}")]);
-    } else {
-        for uid in pkg_uids(p, &sel.bypass).0 {
-            ipt(&["-t", table, "-A", chain, "-m", "owner", "--uid-owner", &uid, "-j", "RETURN"]);
-        }
-    }
-}
-
-fn sv() -> String {
-    format!("{SELV}/{SELV}")
-}
-
-/// app_apply_unproxied: TARGET (e.g. REJECT, or MARK --set-xmark M/M) for the packets of the
-/// apps kept out of the proxy, with the extra match arguments `extra`.
-pub fn apply_unproxied(p: &Paths, sel: &Sel, ipt: Ipt, table: &str, chain: &str, extra: &[&str], target: &[&str]) {
-    if sel.proxy_mode {
-        for uid in pkg_uids(p, &sel.proxy).0 {
-            ipt(&["-t", table, "-A", chain, "-m", "owner", "--uid-owner", &uid, "-j", "MARK", "--set-xmark", &sv()]);
-        }
-        let mut a: Vec<&str> = vec!["-t", table, "-A", chain];
-        a.extend(extra);
-        let s = sv();
-        a.extend(["-m", "mark", "!", "--mark", &s, "-j"]);
-        a.extend(target);
-        ipt(&a);
-        ipt(&["-t", table, "-A", chain, "-j", "MARK", "--set-xmark", &format!("0/{SELV}")]);
-    } else {
-        for uid in pkg_uids(p, &sel.bypass).0 {
-            let mut a: Vec<&str> = vec!["-t", table, "-A", chain];
-            a.extend(extra);
-            a.extend(["-m", "owner", "--uid-owner", &uid, "-j"]);
-            a.extend(target);
-            ipt(&a);
-        }
     }
 }
 
@@ -316,7 +286,7 @@ mod tests {
         let mut p = Paths::from_env();
         p.user_dir = d.join("user");
         p.pkg_list = d.join("pl");
-        let (u, m) = pkg_uids(&p, "com.b com.gone com.a");
+        let (u, m) = pkg_uids(&p, "com.b com.gone com.a").unwrap();
         assert_eq!(u, vec!["10200", "1010200", "10123"]);
         assert_eq!(m, vec!["com.gone"]);
         let ini = Ini::parse("APP_MODE=\"bypass\"\nBYPASS_PACKAGES=\"  \"\n");
@@ -358,17 +328,17 @@ mod tests {
         // a locked user (CE names scrambled): found in /data/user_de (findings-core F4-1)
         fs::create_dir_all(d.join("user/11")).unwrap();
         fs::create_dir_all(d.join("user_de/11/com.a")).unwrap();
-        assert_eq!(pkg_uids(&p, "11:com.a").0, vec!["1110123"]);
+        assert_eq!(pkg_uids(&p, "11:com.a").unwrap().0, vec!["1110123"]);
         assert!(installed(&p, "11", "com.a") && !installed(&p, "11", "com.b"));
         fs::remove_dir_all(d.join("user/11")).unwrap();
         fs::remove_dir_all(d.join("user_de")).unwrap();
         // bare = every user (old behaviour, unchanged order)
-        assert_eq!(pkg_uids(&p, "com.a").0, vec!["10123", "1010123", "99910123"]);
+        assert_eq!(pkg_uids(&p, "com.a").unwrap().0, vec!["10123", "1010123", "99910123"]);
         // user:pkg = that user only; com.b is not installed for user 0 or 999
-        let (u, m) = pkg_uids(&p, "10:com.a 999:com.a 10:com.b 0:com.b 999:com.b 0:com.gone x:y");
+        let (u, m) = pkg_uids(&p, "10:com.a 999:com.a 10:com.b 0:com.b 999:com.b 0:com.gone x:y").unwrap();
         assert_eq!(u, vec!["1010123", "99910123", "1010200"]);
         assert_eq!(m, vec!["0:com.b", "999:com.b", "0:com.gone", "x:y"]);
-        assert_eq!(pkg_uids(&p, "0:com.a").0, vec!["10123"]);
+        assert_eq!(pkg_uids(&p, "0:com.a").unwrap().0, vec!["10123"]);
         // sorted, unique u32s; bare and per-user forms of the same app merge
         assert_eq!(resolve_uids(&p, "10:com.a com.a 0:com.a"), vec![10123, 1010123, 99910123]);
         assert!(resolve_uids(&p, "").is_empty());
@@ -378,6 +348,33 @@ mod tests {
         // no /data/user at all: user 0 from packages.list
         p.user_dir = d.join("nouser");
         assert_eq!(resolve_uids(&p, "0:com.a"), vec![10456]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// N1-d2: a non-empty list whose packages.list cannot be read is an error with no missing
+    /// entries (NetProxy inbound/applications.go:122-125 list error returned before the missing
+    /// pass; :152-164 parsePackageUIDCommandResult; :189-191 scanner.Err); an empty list reads
+    /// nothing (:113-115)
+    #[test]
+    fn unreadable_package_list_is_an_error() {
+        let d = std::env::temp_dir().join(format!("apps-pkgerr-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        // packages.list is a directory: open succeeds, read fails (EISDIR)
+        fs::create_dir_all(d.join("pl")).unwrap();
+        let mut p = Paths::from_env();
+        p.user_dir = d.join("user");
+        p.pkg_list = d.join("pl");
+        let e = pkg_uids(&p, "com.a 10:com.b").unwrap_err();
+        assert!(e.starts_with("读取 Android 应用 UID 失败: ") && e.contains("pl"), "{e}");
+        // missing file too
+        p.pkg_list = d.join("gone");
+        assert!(pkg_uids(&p, "com.a").unwrap_err().starts_with("读取 Android 应用 UID 失败: "));
+        // empty / blank list: no read, no error
+        assert_eq!(pkg_uids(&p, "").unwrap(), (Vec::new(), Vec::new()));
+        assert_eq!(pkg_uids(&p, " \t ").unwrap(), (Vec::new(), Vec::new()));
+        // the contract resolver stays lenient
+        p.pkg_list = d.join("pl");
+        assert!(resolve_uids(&p, "com.a").is_empty());
         let _ = fs::remove_dir_all(&d);
     }
 }

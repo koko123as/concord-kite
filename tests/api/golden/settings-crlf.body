@@ -1,1 +1,1 @@
-{"ok":true,"changed":"KEEPALIVE_TUNE","message":"","apply":{"state":"SAVED","message":"核心未运行，启动时生效"}}
+{"ok":true,"changed":"AUTO_START","message":""}

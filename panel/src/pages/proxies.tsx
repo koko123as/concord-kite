@@ -76,7 +76,11 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
       const r = await groupDelay(g.name, g.testUrl || undefined);
       for (const n of g.all || []) delays.set(n, r && typeof r[n] === 'number' ? r[n] : 0);
     } catch (e) {
-      toast(e instanceof Error ? e.message : String(e), 'error');
+      // no member answered in time: the core says 504 "get delay: all proxies timeout"
+      // (controller routes.rs group_delay, mihomo groupbase.go:259). That is the result, as for
+      // one node below; anything else is an error.
+      if (e instanceof CoreError && (e.status === 504 || e.status === 408)) for (const n of g.all || []) delays.set(n, 0);
+      else toast(e instanceof Error ? e.message : String(e), 'error');
     } finally {
       testing.delete(g.name);
       rerender();

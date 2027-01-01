@@ -9,9 +9,13 @@
 //! supervisor's callers and the auto updater run these as a child process (`util::run_service`),
 //! which keeps their time limits (the whole process group is killed at the limit).
 //!
-//! The eBPF data plane runs inside the core; its helper netfilter rules are `concordd service rules
-//! up|down` (ebpf.rs / rules.rs), run as a child with the state lock passed on through
-//! CONCORD_LOCKED, its state `concordd ebpf status` (tests stub both with CONCORDD_EBPF_CMD).
+//! The eBPF data plane is the core's eBPF inbound (listener kite-ebpf from gen.rs): it comes up and
+//! goes down with the core (NetProxy: no helper rules, no data plane state of its own). A listener
+//! the core cannot start does not fail its `PUT /configs` (it answers 204 and keeps the fault in
+//! its service state, which only its log shows: docs/open-questions.md Q-G), so apply / reload /
+//! rollback read the core's log after the reload as NetProxy reads sing-box's (listener_faults),
+//! and `service start` reads it once the core has started: a fault there fails the start and the
+//! core is stopped, as sing-box exits and NetProxy fails the start (Q-G ④).
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -48,14 +52,6 @@ fn chmod(p: &Path, mode: u32) {
 fn copy600(from: &Path, to: &Path) {
     let _ = fs::copy(from, to);
     chmod(to, 0o600);
-}
-
-/// `$(cat file)` for a file that may hold several lines
-fn cat_or(p: &Path, d: &str) -> String {
-    match read_text(p) {
-        Some(_) => cat(p),
-        None => d.to_string(),
-    }
 }
 
 impl<'a> Svc<'a> {
@@ -180,13 +176,6 @@ impl<'a> Svc<'a> {
     }
 
     // ------------------------------------------------------------------ helpers
-    /// the data plane's ARG (up / down: `concordd service rules ARG`, status: `concordd ebpf
-    /// status`) with the terminal's stdout / stderr
-    fn ebpf(&self, arg: &str) -> i32 {
-        let _ = std::io::stdout().flush();
-        crate::util::ebpf_cmd(self.p, arg).status().map(|s| s.code().unwrap_or(1)).unwrap_or(127)
-    }
-
     /// this binary with `args`, the terminal's stdio unless `quiet`
     fn me(&self, args: &[&str], quiet: bool) -> i32 {
         let mut c = Command::new(crate::util::self_exe(self.p));
@@ -217,6 +206,45 @@ impl<'a> Svc<'a> {
     }
     fn gen_first(&self, what: &str) -> String {
         self.gen_err().lines().find(|l| l.contains(what)).unwrap_or("").to_string()
+    }
+
+    /// d6 `service check-settings CANDIDATE`: the whole profile generated from the candidate
+    /// settings file (gen with CHECK_SETTINGS_ENV, to run/profile.check.yaml), then the core's own
+    /// check of it (`concord -t -c FILE --android`, bins/desktop check.rs), like NetProxy's
+    /// validateInboundTree (host/config_validation.go:20-41: Prepare into a temporary runtime dir,
+    /// then checkPreparedConfiguration, lifecycle_process.go:32-40 `sing-box check`). Last line:
+    /// `OK ...` or `ERROR <reason>`; nothing of the live profile is touched.
+    fn check_settings(&mut self, candidate: &str) -> i32 {
+        let out = self.run().join("profile.check.yaml");
+        let errp = self.run().join("gen.check.err");
+        let err = fs::File::create(&errp).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
+        let mut c = Command::new(crate::util::self_exe(self.p));
+        c.arg("gen").arg(&out).env("CONCORD_DIR", &self.p.dir).env(crate::gen::CHECK_SETTINGS_ENV, candidate);
+        c.env("NO_SUB_DNS", if self.no_sub_dns { "1" } else { "" }).stderr(err);
+        let gen_ok = c.status().map(|s| s.success()).unwrap_or(false);
+        let gen_err = redact(&read_text(&errp).unwrap_or_default(), &self.tok);
+        let _ = fs::remove_file(&errp);
+        if !gen_ok {
+            let _ = fs::remove_file(&out);
+            let m = gen_err.lines().find(|l| l.contains("ERROR")).unwrap_or("ERROR: 生成配置失败").to_string();
+            self.say(&format!("ERROR {}", m.strip_prefix("ERROR: ").unwrap_or(&m)));
+            return 1;
+        }
+        let mut c = self.p.core_cmd("");
+        c.args(["-t", "-c"]).arg(&out).arg("--android").current_dir(self.run());
+        let o = run_limited(c, None, Duration::from_secs(60));
+        let _ = fs::remove_file(&out);
+        if o.code == 0 && !o.timed_out {
+            self.say("OK 配置检查通过");
+            return 0;
+        }
+        let why = if o.timed_out {
+            "超时（60 秒）".to_string()
+        } else {
+            core_check_reason(&o.stdout, &o.stderr, o.code)
+        };
+        self.say(&format!("ERROR 核心配置检查失败：{}", redact(&why, &self.tok)));
+        1
     }
 
     /// one request to the core's controller (lib.sh api): (status, body) when it answered
@@ -315,9 +343,10 @@ impl<'a> Svc<'a> {
             }
         }
         std::thread::sleep(Duration::from_millis(500));
-        let (dns, tp, ctl) =
-            (self.port("DNS_PORT", 1153), self.port("TPROXY_PORT", 7893), self.ini.controller_port() as u64);
-        for prt in [dns, tp, ctl] {
+        // schema 6: the core has no tproxy-port (the eBPF inbound makes its own listeners, TPROXY_PORT
+        // is retired); it is ready when its controller answers (NetProxy waitForServiceReady)
+        let (dns, ctl) = (self.port("DNS_PORT", 1153), self.ini.controller_port() as u64);
+        for prt in [dns, ctl] {
             if port_listening(prt) || udp_bound(prt) {
                 self.log(&format!("ERROR: port {prt} already in use by another app (FlClash/other VPN?). Close it or change the port in settings.ini and profile.yaml"));
                 return false;
@@ -347,9 +376,12 @@ impl<'a> Svc<'a> {
         };
         let _ = fs::write(self.run().join("gid_ok"), if gid_ok { "1\n" } else { "0\n" });
         let _ = fs::remove_file(self.pidf());
-        let watchdog = self.svd("WATCHDOG", "1") == "1";
+        // concordd always owns the core (WATCHDOG retired in schema 6: there is no restart to switch
+        // off; NetProxy's netproxyd owns sing-box the same way). CONCORD_NO_SUPERVISE (tests only, as
+        // for `concordd serve`): the core runs directly
         let p = self.p;
-        if watchdog
+        let supervise = std::env::var_os("CONCORD_NO_SUPERVISE").is_none();
+        if supervise
             && web::ensure(p, &|m| {
                 // (the daemon's start error, logged like concord.sh did)
                 let l = format!("[{}] {m}", local_time());
@@ -373,7 +405,7 @@ impl<'a> Svc<'a> {
                 return false;
             }
         } else {
-            if watchdog {
+            if supervise {
                 self.log("WARNING: the core runs without supervision (concordd not available)");
             }
             // the static core, directly (no musl loader)
@@ -422,7 +454,7 @@ impl<'a> Svc<'a> {
                 }
                 return false;
             }
-            if port_listening(tp) && port_listening(ctl) {
+            if port_listening(ctl) {
                 break;
             }
             if let Some(l) = lt.lines().find(|l| rejected(l)) {
@@ -446,8 +478,17 @@ impl<'a> Svc<'a> {
             std::thread::sleep(Duration::from_millis(if i < 10 { 100 } else { 500 }));
             i += 1;
         }
-        if !port_listening(tp) {
-            self.log(&format!("ERROR: tproxy port {tp} not listening"));
+        if !port_listening(ctl) {
+            self.log(&format!("ERROR: controller port {ctl} not listening"));
+            return false;
+        }
+        // Q-G ④: a listener the core could not start fails the start, as it fails sing-box's
+        // (NetProxy dfa0788 lifecycle.go:247-251: the core exits before it is ready, startCore
+        // fails with the log evidence and failServiceStart stops it). concord keeps running and
+        // only logs the fault, so read the log (cleared above) once the core has started
+        if let Some(why) = self.start_listener_faults() {
+            self.log(&format!("ERROR: the core started but its listeners did not: {why}"));
+            let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
             return false;
         }
         let m = format!("core started (pid {})", cat(&self.pidf()));
@@ -485,9 +526,9 @@ impl<'a> Svc<'a> {
     }
 
     fn start(&mut self) -> i32 {
-        let watchdog = self.svd("WATCHDOG", "1") == "1";
-        // the panel and the supervisor are one daemon (concordd); start_core needs it for WATCHDOG=1
-        if self.svd("WEB_AUTO_START", "1") == "1" || watchdog {
+        // the panel and the supervisor are one daemon (concordd); start_core needs it unless the
+        // core runs unsupervised (CONCORD_NO_SUPERVISE, tests only)
+        if self.svd("WEB_AUTO_START", "1") == "1" || std::env::var_os("CONCORD_NO_SUPERVISE").is_none() {
             let p = self.p;
             web::ensure(p, &|m| {
                 let l = format!("[{}] {m}", local_time());
@@ -498,33 +539,16 @@ impl<'a> Svc<'a> {
             });
         }
         trim_log(&self.p.svc, 524288);
-        // eBPF capability preflight before the core starts (ebpfprobe.rs): missing required
-        // capabilities stop here with the reason in service.log and run/last_error; nothing
-        // switches to another plane on its own (NetProxy: "能力不足不会自动切换")
-        if !self.is_running() {
-            if let Some(r) = crate::ebpfprobe::preflight(self.p) {
-                if !r.ok {
-                    let m = crate::ebpfprobe::refusal(&r);
-                    self.log(&format!("ERROR: {m}"));
-                    let _ = fs::write(self.errf(), format!("{m}\n"));
-                    return 1;
-                }
-                if !r.warnings.is_empty() {
-                    self.log(&format!("eBPF 能力预检通过，注意：{}", r.warnings.join("；")));
-                }
-            }
-        }
+        // no capability preflight before the start (NetProxy probes only on request, host/ebpf.go
+        // ProbeEBPF = ?a=ebpf_diag): a kernel that cannot run the data plane makes the core's
+        // listener fail, and that error is what service.log and run/last_error show
         if !self.start_core() {
             self.stop_core();
             return 1;
         }
-        // the eBPF data plane (the only one since r8-fix29): when it is refused the module does not
-        // start; the reason is in run/last_error (there is nothing to fall back to)
-        if self.ebpf("up") != 0 {
-            self.ebpf("down");
-            self.stop_core();
-            return 1;
-        }
+        // the profile was generated for the actual mode (dns-mode off in direct): only the core's
+        // mode is brought to it, no second reload (docs/ebpf-config.md §12.3)
+        crate::mode::calibrate(self.p);
         // auto update timers: re-planned by concordd
         if web::running(self.p).is_some() {
             let _ = web::ctl(self.p, "replan");
@@ -538,7 +562,6 @@ impl<'a> Svc<'a> {
         if web::running(self.p).is_some() {
             let _ = web::ctl(self.p, "core-stop");
         }
-        self.ebpf("down");
         self.stop_core();
         0
     }
@@ -568,19 +591,27 @@ impl<'a> Svc<'a> {
             self.say(&format!("SAVED 核心未运行，启动时生效{w}"));
             return 0;
         }
-        let eb = crate::ebpf::Eb::new(self.p);
-        let before = eb.core();
+        let mark = log_mark(&self.logf());
         let res = self.api("PUT", "/configs?force=true", &reload_body(&next));
         match res {
             Some((200 | 204, _)) => {
-                crate::wifidirect::mark_reload(self.p);
+                if let Some(why) = self.listener_faults_since(&mark) {
+                    // the core took the profile but not its listeners (Q-G): the apply failed and
+                    // the running profile goes back (NetProxy config.go:323-325 rollbackConfigApply,
+                    // config_transaction.go:337-359)
+                    let _ = fs::remove_file(&next);
+                    let back = self.put_back();
+                    let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
+                    self.log(&format!("core took the profile but did not start its listeners ({why}), {back}"));
+                    self.say(&format!("REJECTED 核心已接受配置，但监听器没有启动：{why}（{}）", back_zh(&back)));
+                    return 2;
+                }
+                // the core runs the profile's own mode again: bring it to the actual mode (mode.rs)
+                crate::mode::calibrate(self.p);
                 let _ = fs::rename(&next, self.genf());
                 copy600(&self.genf(), &self.good());
                 let _ = fs::remove_file(self.errf());
                 self.save_rev(&self.genf(), "apply");
-                if let Some(e) = eb.after_reload(&before) {
-                    return self.data_plane_refused("profile applied (hot reload)", &e);
-                }
                 self.log("profile applied (hot reload)");
                 self.say(&format!("OK 已热重载{w}"));
                 0
@@ -650,17 +681,6 @@ impl<'a> Svc<'a> {
         }
     }
 
-    /// The core took the profile (its routing is in effect, so nothing is rolled back) but its
-    /// eBPF data plane reported an error for the new `ebpf:` section: no "已热重载", the error in
-    /// run/last_error and the log, exit 1.
-    fn data_plane_refused(&mut self, what: &str, e: &str) -> i32 {
-        let e = redact(e, &self.tok);
-        let _ = fs::write(self.errf(), format!("eBPF 数据面：{e}\n"));
-        self.log(&format!("{what}, but the eBPF data plane reported: {e}"));
-        self.say(&format!("ERROR 核心已接受配置，但 eBPF 数据面没有接受：{e}"));
-        1
-    }
-
     fn rollback(&mut self, ts: &str) -> i32 {
         if ts.is_empty() || !ts.bytes().all(|b| b.is_ascii_digit()) {
             self.say("ERROR bad revision");
@@ -677,18 +697,24 @@ impl<'a> Svc<'a> {
         }
         let next = self.run().join("profile.next.yaml");
         copy600(&rev, &next);
-        let eb = crate::ebpf::Eb::new(self.p);
-        let before = eb.core();
+        let mark = log_mark(&self.logf());
         match self.api("PUT", "/configs?force=true", &reload_body(&next)) {
             Some((200 | 204, _)) => {
-                crate::wifidirect::mark_reload(self.p);
+                if let Some(why) = self.listener_faults_since(&mark) {
+                    // as apply: the revision's listeners did not start, the running profile goes back
+                    let _ = fs::remove_file(&next);
+                    let back = self.put_back();
+                    let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
+                    self.log(&format!("revision {ts} taken but its listeners did not start ({why}), {back}"));
+                    self.say(&format!("REJECTED 核心没有接受这份修订：监听器没有启动：{why}（{}）", back_zh(&back)));
+                    return 2;
+                }
+                // the core runs the profile's own mode again: bring it to the actual mode (mode.rs)
+                crate::mode::calibrate(self.p);
                 let _ = fs::rename(&next, self.genf());
                 copy600(&self.genf(), &self.good());
                 let _ = fs::remove_file(self.errf());
                 let _ = fs::write(self.run().join("rev.cur"), format!("{ts}\n"));
-                if let Some(e) = eb.after_reload(&before) {
-                    return self.data_plane_refused(&format!("rolled back to revision {ts}"), &e);
-                }
                 self.log(&format!("rolled back to revision {ts}"));
                 let when = ts.parse::<i64>().ok().map(|t| strftime(t, "%m-%d %H:%M")).unwrap_or_else(|| ts.to_string());
                 self.say(&format!("OK 已回滚到 {when}（下次应用或重启核心时会重新生成）"));
@@ -708,13 +734,19 @@ impl<'a> Svc<'a> {
             return 0;
         }
         let gen = self.genf();
-        let eb = crate::ebpf::Eb::new(self.p);
-        let before = eb.core();
+        let mark = log_mark(&self.logf());
         match self.api("PUT", "/configs?force=true", &reload_body(&gen)) {
             Some((200 | 204, _)) => {
-                crate::wifidirect::mark_reload(self.p);
-                if let Some(e) = eb.after_reload(&before) {
-                    return self.data_plane_refused("profile reloaded", &e);
+                let faults = self.listener_faults_since(&mark);
+                // the core runs the profile's own mode again: bring it to the actual mode (mode.rs)
+                crate::mode::calibrate(self.p);
+                if let Some(why) = faults {
+                    // the same profile again: nothing to put back (NetProxy lifecycle.go:360-390
+                    // reloadTransaction restores the same snapshot); the reload failed
+                    let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
+                    self.log(&format!("profile reloaded but its listeners did not start ({why})"));
+                    self.say(&format!("ERROR reload：监听器没有启动：{why}"));
+                    return 1;
                 }
                 self.say("OK");
                 0
@@ -723,6 +755,53 @@ impl<'a> Svc<'a> {
                 self.say("ERROR reload");
                 1
             }
+        }
+    }
+
+    /// The services faults the core logged since `mark` (Q-G), joined and redacted; None when
+    /// there are none. The core logs them before it answers the reload, but prints its log on a
+    /// task of its own, so a line may land just after the answer: read again for
+    /// FAULT_SETTLE (NetProxy waits for the reloaded core the same way, lifecycle_process.go:80-130
+    /// waitForServiceReady polling every 200 ms, then reads the log, lifecycle.go:455-457).
+    fn listener_faults_since(&self, mark: &LogMark) -> Option<String> {
+        let until = Instant::now() + FAULT_SETTLE;
+        loop {
+            let faults = listener_faults(&log_since(&self.logf(), mark));
+            if !faults.is_empty() {
+                return Some(redact(&faults.join("；"), &self.tok));
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Q-G ④: the services faults of a core just started (its log was cleared before the start).
+    /// Its controller answers before the engine has started (bins/desktop standalone.rs run: the
+    /// controller first, then start, which ends with `[INFO] started`), so wait for that line
+    /// (at most START_FAULT_WAIT; a core that exits meanwhile has nothing more to say), then read
+    /// as after a reload (FAULT_SETTLE: the fault lines are printed on a task of their own).
+    fn start_listener_faults(&self) -> Option<String> {
+        let until = Instant::now() + START_FAULT_WAIT;
+        while Instant::now() < until
+            && self.is_running()
+            && !read_text(&self.logf()).unwrap_or_default().lines().any(|l| l.trim() == "[INFO] started")
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.listener_faults_since(&LogMark::default())
+    }
+
+    /// Put the running profile (run/profile.gen.yaml, not replaced yet) back into the core after a
+    /// profile whose listeners did not start; what happened, for service.log.
+    fn put_back(&mut self) -> String {
+        let back = self.api("PUT", "/configs?force=true", &reload_body(&self.genf()));
+        crate::mode::calibrate(self.p);
+        match back {
+            Some((200 | 204, _)) => "put the running one back".into(),
+            Some((code, _)) => format!("could not put the running one back (HTTP {code})"),
+            None => "could not put the running one back (no answer)".into(),
         }
     }
 
@@ -800,57 +879,23 @@ impl<'a> Svc<'a> {
         push(&udp("127.0.0.1", &dns_port));
         push("-- 7 raw query to 192.168.1.1:53 as root (goes through the DNS redirect)");
         push(&udp("192.168.1.1", "53"));
-        let both = |secs: u64, prog: &str, a: &[&str], n: usize| -> String {
-            let o = cap(secs, prog, a, None);
-            tail_lines(&format!("{}{}", o.stdout, o.stderr), n)
-        };
-        let head = |secs: u64, prog: &str, a: &[&str], n: usize| -> String {
-            let o = cap(secs, prog, a, None);
-            let h: Vec<&str> = o.stdout.lines().take(n).collect();
-            format!("{}{}", o.stderr, h.join("\n"))
-        };
-        push("-- 8 dns rule counters");
-        push(&both(10, "iptables", &["-t", "nat", "-L", "CONCORD_EB_DNS", "-nv"], 3));
-        push("-- ip rule");
-        push(&head(10, "ip", &["rule"], 30));
-        let v6act = cat_or(&p.run.join("v6tproxy"), "0");
-        push(&format!("-- ipv6 (IPV6_TPROXY={}, active={v6act})", self.svd("IPV6_TPROXY", "0")));
-        push(&head(10, "ip", &["-6", "rule"], 12));
-        push(&both(10, "ip6tables", &["-L", "CONCORD_EB_V6", "-nv"], 4));
-        let f6: Vec<String> = read_text(&p.run.join("ebpf.features"))
-            .unwrap_or_default()
-            .lines()
-            .filter(|l| l.starts_with("fake6="))
-            .map(str::to_string)
-            .collect();
-        let f6 = if f6.is_empty() { "no kited event".to_string() } else { f6.join("\n") };
-        push(&format!("fake v6 (IPV6_FAKE={}): {f6}", self.svd("IPV6_FAKE", "0")));
-        push(&both(10, "ip6tables", &["-L", "CONCORD_EB_V6FAKE", "-nv"], 4));
-        let tp = self.port("TPROXY_PORT", 7893);
-        let hex = format!(":{tp:04X}");
-        let n6 = read_text(Path::new("/proc/net/tcp6"))
-            .unwrap_or_default()
-            .lines()
-            .filter(|l| {
-                let c: Vec<&str> = l.split_whitespace().collect();
-                c.len() > 3 && c[1].ends_with(&hex) && c[3] == "0A"
-            })
-            .count();
-        push(&format!("core tcp6 listen on {tp}: {n6}"));
-        let eb = |arg: &str| {
-            let c = crate::util::ebpf_cmd(p, arg);
-            run_limited(c, None, Duration::from_secs(15))
-        };
-        push("-- data plane");
-        {
-            let o = eb("status");
-            push(&tail_lines(&format!("{}{}", o.stdout, o.stderr), usize::MAX));
-        }
-        push("-- eBPF network view");
-        {
-            let o = eb("diag");
-            let v: Vec<&str> = o.stdout.lines().skip_while(|l| !l.starts_with("== ip -4 rule")).collect();
-            push(&format!("{}{}", o.stderr, v.join("\n")));
+        // concordd runs no ip / iptables / tc (brief 三): the data plane is what the core's eBPF
+        // preflight reports (ebpfdiag.rs, `concord tools ebpf status --json`)
+        push(&format!(
+            "-- ipv6 (EBPF_LOCAL_IPV6={}, EBPF_SHARED_IPV6={}, IPV6_FAKE={})",
+            self.ini.get("EBPF_LOCAL_IPV6"),
+            self.ini.get("EBPF_SHARED_IPV6"),
+            self.ini.get("IPV6_FAKE")
+        ));
+        push("-- eBPF preflight (concord tools ebpf status)");
+        match crate::ebpfdiag::run(p, &self.ini, "", false) {
+            Ok(d) => push(&d.content),
+            Err(e) => {
+                push(&format!("ERROR: {}", e.message()));
+                if let Some(c) = e.content() {
+                    push(c);
+                }
+            }
         }
         push("-- panel");
         push(&web::status_line(p));
@@ -918,7 +963,6 @@ impl<'a> Svc<'a> {
         }
         let s = self.status_line();
         self.say(&s);
-        self.ebpf("status");
         let w = web::status_line(self.p);
         self.say(&w);
         let port = self.port("WEB_PORT", 9091);
@@ -1036,6 +1080,99 @@ fn cap(secs: u64, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> crate::uti
     run_limited(c, stdin, Duration::from_secs(secs))
 }
 
+// ------------------------------------------------------------------ listener faults (Q-G)
+/// How long after the core's answer a fault line may still arrive (listener_faults_since).
+const FAULT_SETTLE: Duration = Duration::from_millis(300);
+/// How long `service start` waits for the core's `[INFO] started` before it reads the faults
+/// (start_listener_faults); the core's readiness itself is its controller port, as before.
+const START_FAULT_WAIT: Duration = Duration::from_secs(10);
+/// At most this much of the log is read after the mark (NetProxy dfa0788
+/// internal/host/lifecycle_diagnostics.go:19 lifecycleEvidenceLimit = 16 << 10).
+const FAULT_EVIDENCE: u64 = 16 << 10;
+
+/// Where run/concord.log stood before a `PUT /configs`: its size and last bytes, so that a log
+/// trimmed (util::trim_log) or cleared meanwhile is not read from the wrong place (NetProxy
+/// lifecycle_diagnostics.go:105-125 coreLogCheckpoint). A log that does not exist yet marks 0.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct LogMark {
+    len: u64,
+    anchor: Vec<u8>,
+}
+
+fn log_mark(p: &Path) -> LogMark {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(p) else { return LogMark::default() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let n = len.min(64);
+    let mut anchor = vec![0u8; n as usize];
+    if f.seek(SeekFrom::Start(len - n)).is_err() || f.read_exact(&mut anchor).is_err() {
+        return LogMark { len, anchor: Vec::new() };
+    }
+    LogMark { len, anchor }
+}
+
+/// The whole lines the log gained after `mark`; nothing when it shrank or its bytes before the
+/// mark changed (NetProxy lifecycle_diagnostics.go:127-165 failure: same file, grown, anchor equal;
+/// at most FAULT_EVIDENCE, a cut first line dropped, the unfinished last line left for later).
+fn log_since(p: &Path, mark: &LogMark) -> String {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(p) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len <= mark.len {
+        return String::new();
+    }
+    let a = mark.anchor.len() as u64;
+    let mut anchor = vec![0u8; a as usize];
+    if f.seek(SeekFrom::Start(mark.len - a)).is_err() || f.read_exact(&mut anchor).is_err() || anchor != mark.anchor {
+        return String::new();
+    }
+    let from = mark.len.max(len - FAULT_EVIDENCE.min(len));
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(from)).is_err() || f.take(len - from).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    if from > mark.len || mark.anchor.last().is_some_and(|&c| c != b'\n') {
+        match buf.iter().position(|&c| c == b'\n') {
+            Some(i) => buf.drain(..=i),
+            None => return String::new(),
+        };
+    }
+    match buf.iter().rposition(|&c| c == b'\n') {
+        Some(i) => buf.truncate(i + 1),
+        None => return String::new(),
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// The core's services faults in its log lines (`concord run` prints `[LEVEL] text`,
+/// bins/desktop/src/standalone.rs print_logs), in order, each once: a built-in listener or the DNS
+/// server that did not bind (`Start <label> server error: ...`, concord-inbound lib.rs ListenError,
+/// engine/listeners.rs DnsListen::sync) and a listener not started (`listener <name> is not
+/// started: ...`: an extension listener such as kite-ebpf whose factory failed, core-patches 0002
+/// engine/ext.rs ExtensionListeners::reconcile, or one the profile could not build, inbounds.rs).
+/// These are what the engine keeps as its service faults (engine/listeners.rs hand_over).
+fn listener_faults(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in text.lines() {
+        let l = l.trim();
+        let Some(m) = l.strip_prefix("[ERROR] ").or_else(|| l.strip_prefix("[WARNING] ")) else { continue };
+        let fault = (m.starts_with("Start ") && m.contains(" server error: "))
+            || (m.starts_with("listener ") && m.contains(" is not started: "));
+        if fault && !out.iter().any(|o| o == m) {
+            out.push(m.to_string());
+        }
+    }
+    out
+}
+
+/// put_back's outcome in the REJECTED line
+fn back_zh(back: &str) -> String {
+    match back.strip_prefix("could not put the running one back ") {
+        None => "已回退到上一份配置".into(),
+        Some(why) => format!("回退失败 {why}"),
+    }
+}
+
 /// The body of `PUT /configs` for a profile file: `{"path":"..."}` with the path JSON-escaped
 /// (a CONCORD_DIR with a quote or backslash broke the request before)
 fn reload_body(p: &Path) -> String {
@@ -1080,9 +1217,43 @@ pub fn clash(port: u16, tok: &str, method: &str, path: &str, body: &str, max: Du
         let l = l.to_ascii_lowercase();
         l.starts_with("transfer-encoding:") && l.contains("chunked")
     }) {
-        bd = crate::exitip::dechunk(&bd);
+        bd = dechunk(&bd);
     }
     Some((code, String::from_utf8_lossy(&bd).into_owned()))
+}
+
+/// A chunked HTTP body joined (Transfer-Encoding: chunked; was exitip.rs); a cut body keeps what
+/// arrived.
+fn dechunk(b: &[u8]) -> Vec<u8> {
+    let mut o = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let Some(e) = b[i..].windows(2).position(|w| w == b"\r\n") else { break };
+        let line = String::from_utf8_lossy(&b[i..i + e]).to_string();
+        let n = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        i += e + 2;
+        if n == 0 || i + n > b.len() {
+            if i + n > b.len() {
+                o.extend_from_slice(&b[i.min(b.len())..]);
+            }
+            break;
+        }
+        o.extend_from_slice(&b[i..i + n]);
+        i += n + 2;
+    }
+    o
+}
+
+/// d6: why `concord -t` refused a profile: its `{"error": ...}` line (check.rs prints it on
+/// stdout), else the last line of stderr (argument errors), else the exit status
+fn core_check_reason(stdout: &str, stderr: &str, code: i32) -> String {
+    let from_json = stdout.lines().rev().find_map(|l| {
+        let v = crate::json::parse(l.trim()).ok()?;
+        v.get("error").and_then(crate::json::Value::as_str).map(str::to_string)
+    });
+    from_json
+        .or_else(|| stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| format!("exit status {code}"))
 }
 
 pub fn main(p: &Paths, args: &[String]) -> i32 {
@@ -1124,6 +1295,7 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
             s.me(&["service", "start"], false)
         }
         "apply" => s.apply(),
+        "check-settings" => s.check_settings(arg),
         "reload" => s.reload(),
         "rollback" => s.rollback(arg),
         "revisions" => {
@@ -1150,7 +1322,6 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
         }
         "action" => s.action(),
         // internal: the helper netfilter rules around the core's eBPF data plane
-        "rules" => crate::ebpf::rules_main(p, &args[1..]),
         _ => {
             println!("{USAGE}");
             1
@@ -1162,6 +1333,70 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    /// Q-G: the fault lines the real core prints (tests/core_listener.rs checks the first against
+    /// the packed core); other errors, info lines and repeats are not faults
+    #[test]
+    fn listener_faults_are_the_cores_service_faults() {
+        let log = concat!(
+            "[INFO] Mixed(http+socks) proxy listening at: 127.0.0.1:7890\n",
+            "[ERROR] Start Mixed(http+socks) server error: listen 127.0.0.1:7891: Address in use (os error 98)\n",
+            "[ERROR] dial tcp 1.2.3.4:443: timeout\n",
+            "[ERROR] listener kite-ebpf is not started: load tc program: Operation not permitted\n",
+            "[WARNING] listener bad is not started: unsupport proxy type: x\n",
+            "[ERROR] Start DNS server error: listen udp 127.0.0.1:1053: Address in use (os error 98)\n",
+            "[ERROR] Start Mixed(http+socks) server error: listen 127.0.0.1:7891: Address in use (os error 98)\n",
+            "[INFO] listener kite-ebpf is not started: quoted in an info line\n",
+        );
+        assert_eq!(
+            super::listener_faults(log),
+            vec![
+                "Start Mixed(http+socks) server error: listen 127.0.0.1:7891: Address in use (os error 98)",
+                "listener kite-ebpf is not started: load tc program: Operation not permitted",
+                "listener bad is not started: unsupport proxy type: x",
+                "Start DNS server error: listen udp 127.0.0.1:1053: Address in use (os error 98)",
+            ]
+        );
+        assert!(super::listener_faults("[ERROR] config apply failed: x\n[INFO] started\n").is_empty());
+    }
+
+    /// Q-G: only the whole lines written after the mark, and nothing from a log that was trimmed,
+    /// cleared or rewritten meanwhile (NetProxy lifecycle_diagnostics.go:127-165)
+    #[test]
+    fn log_since_reads_what_came_after_the_mark() {
+        use super::{log_mark, log_since, LogMark};
+        let d = std::env::temp_dir().join(format!("concordd-logmark-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        let f = d.join("concord.log");
+        let _ = std::fs::remove_file(&f);
+        // no log yet: everything it will hold counts
+        let m0 = log_mark(&f);
+        assert_eq!(m0, LogMark::default());
+        std::fs::write(&f, "[INFO] started\n").unwrap();
+        assert_eq!(log_since(&f, &m0), "[INFO] started\n");
+        let m1 = log_mark(&f);
+        assert_eq!(log_since(&f, &m1), "");
+        // a new line and an unfinished one: the unfinished one waits
+        std::fs::write(&f, "[INFO] started\n[ERROR] a\n[ERROR] b").unwrap();
+        assert_eq!(log_since(&f, &m1), "[ERROR] a\n");
+        // the mark fell inside a line: its rest is not a line of its own
+        let m2 = log_mark(&f);
+        std::fs::write(&f, "[INFO] started\n[ERROR] a\n[ERROR] b tail\n[ERROR] c\n").unwrap();
+        assert_eq!(log_since(&f, &m2), "[ERROR] c\n");
+        // trimmed / cleared and written again (shorter, or as long with other bytes): nothing
+        std::fs::write(&f, "x\n").unwrap();
+        assert_eq!(log_since(&f, &m1), "");
+        std::fs::write(&f, "[INFO] other!!\n[ERROR] a\n").unwrap();
+        assert_eq!(log_since(&f, &m1), "");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dechunk_joins_chunks() {
+        // (was exitip.rs `fields`) the core's controller answers chunked
+        assert_eq!(super::dechunk(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), b"abcde");
+        assert_eq!(super::dechunk(b"5\r\nab"), b"ab");
+    }
+
     #[test]
     fn reload_body_is_json() {
         assert_eq!(super::reload_body(std::path::Path::new("/data/run/p.yaml")), r#"{"path":"/data/run/p.yaml"}"#);
@@ -1176,6 +1411,15 @@ mod tests {
     }
 
     use super::*;
+
+    /// d6: the reason NetProxy runCoreCheck reports (lifecycle_process.go:42-55: the core's failure
+    /// line, else the exit error); for concord -t that is check.rs's {"error": ...} line
+    #[test]
+    fn d6_core_check_reason_takes_the_error_line() {
+        assert_eq!(core_check_reason("{\"error\":\"bad listener\"}\n", "", 1), "bad listener");
+        assert_eq!(core_check_reason("", "[ERROR] -t needs -c <file>\n\nUsage\n", 1), "Usage");
+        assert_eq!(core_check_reason("not json\n", "", 2), "exit status 2");
+    }
 
     #[test]
     fn message_like_sed() {

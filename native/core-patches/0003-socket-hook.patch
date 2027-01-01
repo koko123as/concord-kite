@@ -1,0 +1,971 @@
+concord-kite: the installed socket hook is called for every socket the core creates (Sockets::route, listener binds, transparent reply sockets, dns.listen, the controller, the TUN redirect listener); listening sockets keep their registration and report it released when they close
+
+diff --git a/crates/common/src/outbound.rs b/crates/common/src/outbound.rs
+index 7ef0f1d..680005f 100644
+--- a/crates/common/src/outbound.rs
++++ b/crates/common/src/outbound.rs
+@@ -152,12 +152,14 @@ pub trait SocketFactory: Send + Sync {
+     }
+ 
+     /// A TCP listener for a node's own peers. With `shared`, other sockets may bind its port.
++    /// The registration of its socket ([`crate::ext::Registered`]) is kept beside the listener
++    /// and dropped when it closes.
+     fn listen_tcp(
+         &self,
+         local: SocketAddr,
+         shared: bool,
+         opts: &SockOpts,
+-    ) -> io::Result<TcpListener> {
++    ) -> io::Result<(TcpListener, crate::ext::Registered)> {
+         let _ = (local, shared, opts);
+         Err(io::Error::from(io::ErrorKind::Unsupported))
+     }
+diff --git a/crates/controller/src/lib.rs b/crates/controller/src/lib.rs
+index 4e98217..4165992 100644
+--- a/crates/controller/src/lib.rs
++++ b/crates/controller/src/lib.rs
+@@ -45,7 +45,8 @@ pub async fn serve(control: Arc<Control>, stop: CancellationToken) {
+         let current = settings.borrow_and_update().clone();
+         if !current.address.is_empty() {
+             match listen(&current.address).await {
+-                Ok(listener) => {
++                // The registration lasts as long as this arm, past the listener's last use.
++                Ok((listener, _registered)) => {
+                     let tracker = TaskTracker::new();
+                     let ended = stop.child_token();
+                     let _ended_on_drop = ended.clone().drop_guard();
+@@ -77,7 +78,7 @@ pub async fn serve(control: Arc<Control>, stop: CancellationToken) {
+ }
+ 
+ /// `:9090` and `[::]:9090` are every interface of both families, as Go listens on them.
+-async fn listen(address: &str) -> io::Result<TcpListener> {
++async fn listen(address: &str) -> io::Result<(TcpListener, concord_common::ext::Registered)> {
+     let address = match address.strip_prefix(':') {
+         Some(port) => format!("[::]:{port}"),
+         None => address.to_owned(),
+@@ -86,7 +87,15 @@ async fn listen(address: &str) -> io::Result<TcpListener> {
+         Ok(addr) if addr.ip() == Ipv6Addr::UNSPECIFIED => {
+             concord_platform::listen_wildcard(addr.port())
+         }
+-        _ => TcpListener::bind(address).await,
++        _ => {
++            let listener = TcpListener::bind(address).await?;
++            // Bound already: tokio binds as it creates.
++            let registered = concord_common::ext::register_socket(
++                &listener,
++                concord_common::ext::SocketRole::Listener,
++            )?;
++            Ok((listener, registered))
++        }
+     }
+ }
+ 
+diff --git a/crates/engine/src/dns_server.rs b/crates/engine/src/dns_server.rs
+index d786dfe..27ad95d 100644
+--- a/crates/engine/src/dns_server.rs
++++ b/crates/engine/src/dns_server.rs
+@@ -51,6 +51,8 @@ pub(crate) struct DnsServer {
+     config: Arc<ArcSwap<Runtime>>,
+     stop: CancellationToken,
+     serving: TaskTracker,
++    // The listening sockets' registrations with the installed socket hook.
++    _registered: [concord_common::ext::Registered; 2],
+ }
+ 
+ impl Drop for DnsServer {
+@@ -60,8 +62,15 @@ impl Drop for DnsServer {
+     }
+ }
+ 
+-fn bound_socket(addr: SocketAddr, ty: Type, protocol: Protocol, mark: u32) -> io::Result<Socket> {
++fn bound_socket(
++    addr: SocketAddr,
++    ty: Type,
++    protocol: Protocol,
++    mark: u32,
++) -> io::Result<(Socket, concord_common::ext::Registered)> {
+     let socket = Socket::new(Domain::for_address(addr), ty, Some(protocol))?;
++    let registered =
++        concord_common::ext::register_socket(&socket, concord_common::ext::SocketRole::Listener)?;
+     if mark != 0 {
+         concord_platform::set_routing_mark(&socket, mark)?;
+     }
+@@ -69,7 +78,7 @@ fn bound_socket(addr: SocketAddr, ty: Type, protocol: Protocol, mark: u32) -> io
+     concord_platform::prepare_listener(&socket, wildcard)?;
+     socket.set_nonblocking(true)?;
+     socket.bind(&addr.into())?;
+-    Ok(socket)
++    Ok((socket, registered))
+ }
+ 
+ fn first_bound<T>(
+@@ -93,14 +102,15 @@ impl DnsServer {
+     ) -> io::Result<Self> {
+         let addr = listen_address(address).ok_or(io::ErrorKind::InvalidInput)?;
+         let _runtime = tasks.enter();
+-        let (addr, udp, tcp) = first_bound(addr, |addr| {
+-            let udp = bound_socket(addr, Type::DGRAM, Protocol::UDP, mark)?;
+-            let tcp = bound_socket(addr, Type::STREAM, Protocol::TCP, mark)?;
++        let (addr, udp, tcp, registered) = first_bound(addr, |addr| {
++            let (udp, udp_registered) = bound_socket(addr, Type::DGRAM, Protocol::UDP, mark)?;
++            let (tcp, tcp_registered) = bound_socket(addr, Type::STREAM, Protocol::TCP, mark)?;
+             tcp.listen(concord_platform::LISTEN_BACKLOG)?;
+             Ok((
+                 addr,
+                 UdpSocket::from_std(udp.into())?,
+                 TcpListener::from_std(tcp.into())?,
++                [udp_registered, tcp_registered],
+             ))
+         })?;
+ 
+@@ -118,6 +128,7 @@ impl DnsServer {
+             config,
+             stop,
+             serving,
++            _registered: registered,
+         })
+     }
+ 
+@@ -301,7 +312,7 @@ mod tests {
+     fn the_listen_routing_mark_is_set_on_the_socket() {
+         let addr = "127.0.0.1:0".parse().unwrap();
+         match bound_socket(addr, Type::DGRAM, Protocol::UDP, 0x1234) {
+-            Ok(socket) => assert_eq!(socket.mark().unwrap(), 0x1234),
++            Ok((socket, _registered)) => assert_eq!(socket.mark().unwrap(), 0x1234),
+             Err(err) => assert_eq!(err.kind(), io::ErrorKind::PermissionDenied),
+         }
+     }
+diff --git a/crates/inbound/src/bind.rs b/crates/inbound/src/bind.rs
+index 6e4dbc3..34da025 100644
+--- a/crates/inbound/src/bind.rs
++++ b/crates/inbound/src/bind.rs
+@@ -70,22 +70,24 @@ fn new_socket(
+     protocol: Option<Protocol>,
+     wildcard: bool,
+     mark: u32,
+-) -> io::Result<Socket> {
++) -> io::Result<(Socket, concord_common::ext::Registered)> {
+     let domain = Domain::for_address(addr);
+     let socket = match Socket::new(domain, ty, protocol) {
+         Ok(socket) => socket,
+         Err(_) if protocol.is_some() => Socket::new(domain, ty, None)?,
+         Err(err) => return Err(err),
+     };
++    let registered =
++        concord_common::ext::register_socket(&socket, concord_common::ext::SocketRole::Listener)?;
+     concord_platform::prepare_listener(&socket, addr.is_ipv6() && wildcard)?;
+     apply_mark(&socket, mark)?;
+-    Ok(socket)
++    Ok((socket, registered))
+ }
+ 
+ pub(crate) fn bind_tcp(
+     key: &BindKey,
+     transparent: Option<&dyn Transparent>,
+-) -> io::Result<TcpListener> {
++) -> io::Result<(TcpListener, concord_common::ext::Registered)> {
+     let protocol = key
+         .mptcp
+         .then(concord_platform::mptcp_protocol)
+@@ -93,14 +95,14 @@ pub(crate) fn bind_tcp(
+         .filter(|_| transparent.is_none());
+     first_bound(key.host, key.port, |addr| {
+         let wildcard = key.host == BindHost::Wildcard;
+-        let socket = new_socket(addr, Type::STREAM, protocol, wildcard, key.mark)?;
++        let (socket, registered) = new_socket(addr, Type::STREAM, protocol, wildcard, key.mark)?;
+         if let Some(transparent) = transparent {
+             transparent.make_transparent(&socket, addr.is_ipv6())?;
+         }
+         socket.bind(&SockAddr::from(addr))?;
+         socket.listen(concord_platform::LISTEN_BACKLOG)?;
+         socket.set_nonblocking(true)?;
+-        TcpListener::from_std(socket.into())
++        Ok((TcpListener::from_std(socket.into())?, registered))
+     })
+ }
+ 
+@@ -108,10 +110,10 @@ pub(crate) fn bind_udp(
+     tcp_local: SocketAddr,
+     transparent: Option<&dyn Transparent>,
+     mark: u32,
+-) -> io::Result<UdpSocket> {
++) -> io::Result<(UdpSocket, concord_common::ext::Registered)> {
+     let wildcard = tcp_local.ip().is_unspecified();
+-    let socket = new_socket(tcp_local, Type::DGRAM, None, wildcard, mark)?;
+-    finish_udp(socket, tcp_local, transparent)
++    let (socket, registered) = new_socket(tcp_local, Type::DGRAM, None, wildcard, mark)?;
++    Ok((finish_udp(socket, tcp_local, transparent)?, registered))
+ }
+ 
+ fn finish_udp(
+@@ -142,19 +144,21 @@ pub(crate) fn ephemeral_addr(local: SocketAddr) -> SocketAddr {
+ pub(crate) fn bind_udp_ephemeral(
+     addr: SocketAddr,
+     mark: u32,
+-) -> io::Result<(UdpSocket, SocketAddr)> {
++) -> io::Result<(UdpSocket, SocketAddr, concord_common::ext::Registered)> {
+     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
++    let registered =
++        concord_common::ext::register_socket(&socket, concord_common::ext::SocketRole::Listener)?;
+     apply_mark(&socket, mark)?;
+     let udp = finish_udp(socket, addr, None)?;
+     let bound = udp.local_addr()?;
+-    Ok((udp, bound))
++    Ok((udp, bound, registered))
+ }
+ 
+ /// A UDP port with no TCP port beside it, such as a UDP-only tunnel. No TCP port holds the
+ /// address, so SO_REUSEADDR stays off: on Linux it would let a second process share it.
+-pub(crate) fn bind_udp_alone(key: &BindKey) -> io::Result<UdpSocket> {
++pub(crate) fn bind_udp_alone(key: &BindKey) -> io::Result<(UdpSocket, concord_common::ext::Registered)> {
+     first_bound(key.host, key.port, |addr| {
+-        let socket = new_socket(
++        let (socket, registered) = new_socket(
+             addr,
+             Type::DGRAM,
+             None,
+@@ -162,7 +166,7 @@ pub(crate) fn bind_udp_alone(key: &BindKey) -> io::Result<UdpSocket> {
+             key.mark,
+         )?;
+         socket.set_reuse_address(false)?;
+-        finish_udp(socket, addr, None)
++        Ok((finish_udp(socket, addr, None)?, registered))
+     })
+ }
+ 
+@@ -203,9 +207,9 @@ mod tests {
+             mptcp: false,
+             mark: 0,
+         };
+-        let tcp = bind_tcp(&key, None).unwrap();
++        let (tcp, _tcp_registered) = bind_tcp(&key, None).unwrap();
+         let local = tcp.local_addr().unwrap();
+-        let udp = bind_udp(local, None, 0).unwrap();
++        let (udp, _udp_registered) = bind_udp(local, None, 0).unwrap();
+         assert_eq!(udp.local_addr().unwrap(), local);
+     }
+ 
+@@ -220,14 +224,14 @@ mod tests {
+             mptcp: false,
+             mark: 0,
+         };
+-        let first = bind_udp_alone(&key(0)).unwrap();
++        let (first, _registered) = bind_udp_alone(&key(0)).unwrap();
+         let port = first.local_addr().unwrap().port();
+         assert!(bind_udp_alone(&key(port)).is_err());
+     }
+ 
+     #[tokio::test]
+     async fn a_taken_port_is_reported_not_skipped() {
+-        let first = bind_tcp(
++        let (first, _registered) = bind_tcp(
+             &BindKey {
+                 host: BindHost::Ip(Ipv4Addr::LOCALHOST.into()),
+                 port: 0,
+diff --git a/crates/inbound/src/listeners.rs b/crates/inbound/src/listeners.rs
+index 367f72c..a92782d 100644
+--- a/crates/inbound/src/listeners.rs
++++ b/crates/inbound/src/listeners.rs
+@@ -4,6 +4,7 @@ use std::net::SocketAddr;
+ use std::sync::Arc;
+ 
+ use concord_common::addr::unmap_socket;
++use concord_common::ext::Registered;
+ use concord_common::quota::{OwnedQuotaGuard, Quota};
+ use concord_common::serve::{HeldUdp, InboundCx, ReloadOutcome, RunningUdpEndpoint, UdpServe};
+ use concord_common::{Address, FlowHandler, InboundKind, Special, Tasks};
+@@ -51,6 +52,8 @@ struct Port {
+     endpoint: Option<RunningUdpEndpoint>,
+     handles: Vec<JoinHandle<()>>,
+     released: Option<oneshot::Receiver<()>>,
++    // The listening sockets' registrations with the installed socket hook, dropped last.
++    _registered: Vec<Registered>,
+ }
+ 
+ impl Port {
+@@ -415,17 +418,27 @@ impl ListenerRuntime {
+         snapshot: &Arc<Snapshot>,
+     ) -> io::Result<Port> {
+         let PortKey { bind, sockets, .. } = key;
++        let mut registered = Vec::new();
++        let mut keep = |(socket, registration): (tokio::net::TcpListener, Registered)| {
++            registered.push(registration);
++            socket
++        };
+         let tcp = match sockets.tcp {
+             Tcp::None => None,
+-            Tcp::TProxy => Some(bind_tcp(&bind, Some(self.transparent.as_ref()))?),
+-            Tcp::Plain | Tcp::Redirect => Some(bind_tcp(&bind, None)?),
++            Tcp::TProxy => Some(keep(bind_tcp(&bind, Some(self.transparent.as_ref()))?)),
++            Tcp::Plain | Tcp::Redirect => Some(keep(bind_tcp(&bind, None)?)),
+         };
+         let tcp_local = tcp.as_ref().map(|tcp| tcp.local_addr()).transpose()?;
++        let mut udp_registered = Vec::new();
+         let udp = match (sockets.udp, tcp_local) {
+             (Udp::Plain | Udp::Endpoint, Some(local)) => Some(bind_udp(local, None, bind.mark)?),
+             (Udp::Plain | Udp::Endpoint, None) => Some(bind_udp_alone(&bind)?),
+             _ => None,
+-        };
++        }
++        .map(|(socket, registration): (UdpSocket, Registered)| {
++            udp_registered.push(registration);
++            socket
++        });
+         let local = bound_addr(tcp_local, udp.as_ref())?;
+         let transparent_udp = (sockets.udp == Udp::Transparent)
+             .then(|| bind_udp(local, Some(self.transparent.as_ref()), bind.mark))
+@@ -435,7 +448,12 @@ impl ListenerRuntime {
+                 bound
+                     .inspect_err(|err| tracing::warn!("{} UDP listener failed: {err}", want.label))
+                     .ok()
++            })
++            .map(|(socket, registration): (UdpSocket, Registered)| {
++                udp_registered.push(registration);
++                socket
+             });
++        registered.append(&mut udp_registered);
+ 
+         let live = self.live(want, bind.mark, tasks, snapshot);
+         let cancel = tasks.child_token();
+@@ -516,6 +534,7 @@ impl ListenerRuntime {
+             _cancel: cancel.drop_guard(),
+             handles,
+             released,
++            _registered: registered,
+         })
+     }
+ }
+@@ -973,6 +992,7 @@ mod tests {
+             _cancel: cancel.drop_guard(),
+             handles: vec![task],
+             released: Some(released),
++            _registered: Vec::new(),
+         };
+         let mut running = HashMap::from([(id, vec![port])]);
+         let mut reload = std::pin::pin!(listeners.runtime.reconcile(
+diff --git a/crates/inbound/src/socks_udp.rs b/crates/inbound/src/socks_udp.rs
+index e54cd7d..818289a 100644
+--- a/crates/inbound/src/socks_udp.rs
++++ b/crates/inbound/src/socks_udp.rs
+@@ -378,6 +378,8 @@ pub(crate) struct DedicatedRelay {
+     socket: Arc<UdpSocket>,
+     pub(crate) relay_local: SocketAddr,
+     _permit: OwnedSemaphorePermit,
++    // The relay socket's registration with the installed socket hook.
++    _registered: concord_common::ext::Registered,
+ }
+ 
+ impl DedicatedRelay {
+@@ -409,7 +411,7 @@ impl DedicatedRelay {
+             .assoc_gate
+             .try_acquire()
+             .ok_or(OpenAssocError::CapacityReached)?;
+-        let (socket, relay_local) =
++        let (socket, relay_local, registered) =
+             bind_udp_ephemeral(relay_target, live.mark).map_err(OpenAssocError::Bind)?;
+         Ok(DedicatedRelay {
+             assoc: SocksAssoc {
+@@ -428,6 +430,7 @@ impl DedicatedRelay {
+             socket: Arc::new(socket),
+             relay_local,
+             _permit: permit,
++            _registered: registered,
+         })
+     }
+ 
+diff --git a/crates/net/src/sockets.rs b/crates/net/src/sockets.rs
+index 30d2923..78bd997 100644
+--- a/crates/net/src/sockets.rs
++++ b/crates/net/src/sockets.rs
+@@ -7,6 +7,7 @@ use std::time::Duration;
+ 
+ use async_trait::async_trait;
+ use concord_common::addr::{unmap, unmap_socket};
++use concord_common::ext::SocketRole;
+ use concord_common::{
+     BoxStream, CoreError, RawSocket, SockOpts, SocketFactory, io_error, ip4p_target,
+ };
+@@ -149,7 +150,7 @@ impl Sockets {
+             socket,
+             keeps_identifier,
+         } = icmp_echo_socket(domain_of(dst), protocol)?;
+-        self.route(&socket, opts, dst)?;
++        self.route(&socket, opts, dst, SocketRole::Icmp)?;
+         let any = match dst {
+             IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+             IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+@@ -212,10 +213,37 @@ impl Sockets {
+         }
+     }
+ 
+-    fn route(&self, socket: &Socket, opts: &SockOpts, dest: IpAddr) -> io::Result<()> {
+-        if self.held.guard(&*self.platform, raw_socket_of(socket)) == Protection::Refused {
++    fn route(
++        &self,
++        socket: &Socket,
++        opts: &SockOpts,
++        dest: IpAddr,
++        role: SocketRole,
++    ) -> io::Result<()> {
++        self.route_kept(socket, opts, dest, role)
++            .map(concord_common::ext::Registered::forget)
++    }
++
++    /// `route` for a socket that keeps its registration (a listener): the hook's token comes
++    /// back in a `Registered`, which reports the socket released when it is dropped, also when
++    /// routing it fails here.
++    fn route_kept(
++        &self,
++        socket: &Socket,
++        opts: &SockOpts,
++        dest: IpAddr,
++        role: SocketRole,
++    ) -> io::Result<concord_common::ext::Registered> {
++        let raw = raw_socket_of(socket);
++        if self.held.guard(&*self.platform, raw) == Protection::Refused {
+             return Err(io_error("the host did not keep the socket out of its VPN"));
+         }
++        let registered = concord_common::ext::register_raw(raw.0, role)?;
++        self.bind_route(socket, opts, dest)?;
++        Ok(registered)
++    }
++
++    fn bind_route(&self, socket: &Socket, opts: &SockOpts, dest: IpAddr) -> io::Result<()> {
+         if let Some((name, index)) = self.resolve_interface(opts, dest)? {
+             bind_to_interface(socket, &name, index, dest.is_ipv6())?;
+         }
+@@ -259,13 +287,32 @@ impl Sockets {
+     fn open_tcp(&self, endpoint: SocketAddr, opts: &SockOpts) -> io::Result<Socket> {
+         self.check_pressure()?;
+         let socket = Self::new_tcp_socket(opts, domain_of(endpoint.ip()))?;
+-        self.route(&socket, opts, endpoint.ip())?;
++        self.route(&socket, opts, endpoint.ip(), SocketRole::Outbound)?;
+         Self::configure_tcp(&socket, opts)?;
++        // sing-box common/dialer/default.go::NewDefault appends its control functions (the
++        // eBPF outbound port reservation among them) to run here: routed, not yet connected.
++        concord_common::ext::before_connect(raw_socket_of(&socket).0, endpoint.is_ipv6())?;
+         socket.set_nonblocking(true)?;
+         Ok(socket)
+     }
+ }
+ 
++/// Makes an outbound TCP dial again while the installed socket hook asks for it, each time on a
++/// new socket: sing-box common/dialer/ebpf_self_bypass_linux.go::dialWithSelfBypassRetry.
++async fn redialed<T, F, Fut>(mut dial: F) -> io::Result<T>
++where
++    F: FnMut() -> Fut,
++    Fut: std::future::Future<Output = io::Result<T>>,
++{
++    for _ in 0..concord_common::ext::CONNECT_RETRIES {
++        match dial().await {
++            Err(err) if concord_common::ext::redial_after(&err) => {}
++            done => return done,
++        }
++    }
++    dial().await
++}
++
+ struct EchoRequest {
+     v6: bool,
+     identifier: u16,
+@@ -332,15 +379,20 @@ impl SocketFactory for Sockets {
+         opts: &SockOpts,
+     ) -> io::Result<()> {
+         let dest = dest.unwrap_or(if ipv6 { ANY_GLOBAL_V6 } else { ANY_GLOBAL_V4 });
+-        with_foreign_socket(socket, |socket| self.route(socket, opts, dest))?
++        with_foreign_socket(socket, |socket| {
++            self.route(socket, opts, dest, SocketRole::Outbound)
++        })?
+     }
+ 
+     async fn connect_tcp(&self, target: SocketAddr, opts: &SockOpts) -> io::Result<TcpStream> {
+         let endpoint = self.ip4p(target);
+-        let socket = self.open_tcp(endpoint, opts)?;
+-        TcpSocket::from_std_stream(socket.into())
+-            .connect(endpoint)
+-            .await
++        redialed(move || async move {
++            let socket = self.open_tcp(endpoint, opts)?;
++            TcpSocket::from_std_stream(socket.into())
++                .connect(endpoint)
++                .await
++        })
++        .await
+     }
+ 
+     async fn connect_stream(&self, target: SocketAddr, opts: &SockOpts) -> io::Result<BoxStream> {
+@@ -352,24 +404,27 @@ impl SocketFactory for Sockets {
+         endpoint: SocketAddr,
+         opts: &SockOpts,
+     ) -> io::Result<BoxStream> {
+-        let mut socket = self.open_tcp(endpoint, opts)?;
+-        if opts.tfo {
+-            match fast_open::start(socket, endpoint, || self.open_tcp(endpoint, opts))? {
+-                Start::FastOpen(stream) => return Ok(Box::new(stream)),
+-                Start::Connect(plain) => socket = plain,
++        redialed(move || async move {
++            let mut socket = self.open_tcp(endpoint, opts)?;
++            if opts.tfo {
++                match fast_open::start(socket, endpoint, || self.open_tcp(endpoint, opts))? {
++                    Start::FastOpen(stream) => return Ok(Box::new(stream) as BoxStream),
++                    Start::Connect(plain) => socket = plain,
++                }
+             }
+-        }
+-        let stream = TcpSocket::from_std_stream(socket.into())
+-            .connect(endpoint)
+-            .await?;
+-        Ok(Box::new(stream))
++            let stream = TcpSocket::from_std_stream(socket.into())
++                .connect(endpoint)
++                .await?;
++            Ok(Box::new(stream) as BoxStream)
++        })
++        .await
+     }
+ 
+     fn bind_udp(&self, peer: IpAddr, opts: &SockOpts) -> io::Result<UdpSocket> {
+         let peer = unmap(peer);
+         self.check_pressure()?;
+         let socket = Socket::new(domain_of(peer), Type::DGRAM, Some(Protocol::UDP))?;
+-        self.route(&socket, opts, peer)?;
++        self.route(&socket, opts, peer, SocketRole::Outbound)?;
+         prepare_udp_socket(&socket)?;
+         if opts.tunnel_udp_buffers {
+             grow_udp_buffers(&socket, self.udp_buffer);
+@@ -387,7 +442,7 @@ impl SocketFactory for Sockets {
+         let local = unmap_socket(local);
+         self.check_pressure()?;
+         let socket = Socket::new(domain_of(local.ip()), Type::DGRAM, Some(Protocol::UDP))?;
+-        self.route(&socket, opts, route_as(local))?;
++        self.route(&socket, opts, route_as(local), SocketRole::Outbound)?;
+         prepare_udp_socket(&socket)?;
+         if opts.tunnel_udp_buffers {
+             grow_udp_buffers(&socket, self.udp_buffer);
+@@ -402,11 +457,11 @@ impl SocketFactory for Sockets {
+         local: SocketAddr,
+         shared: bool,
+         opts: &SockOpts,
+-    ) -> io::Result<TcpListener> {
++    ) -> io::Result<(TcpListener, concord_common::ext::Registered)> {
+         let local = unmap_socket(local);
+         self.check_pressure()?;
+         let socket = Socket::new(domain_of(local.ip()), Type::STREAM, Some(Protocol::TCP))?;
+-        self.route(&socket, opts, route_as(local))?;
++        let registered = self.route_kept(&socket, opts, route_as(local), SocketRole::Listener)?;
+         // On Windows SO_REUSEADDR lets another socket take a port that is in use.
+         #[cfg(unix)]
+         {
+@@ -422,7 +477,7 @@ impl SocketFactory for Sockets {
+         bind_within_family(&socket, local)?;
+         socket.listen(concord_platform::LISTEN_BACKLOG)?;
+         socket.set_nonblocking(true)?;
+-        TcpListener::from_std(socket.into())
++        Ok((TcpListener::from_std(socket.into())?, registered))
+     }
+ 
+     fn ip4p(&self, addr: SocketAddr) -> SocketAddr {
+@@ -546,7 +601,7 @@ mod tests {
+         let udp = factory.bind_udp_at(any, &opts).unwrap();
+         assert!(socket2::SockRef::from(&udp).only_v6().unwrap());
+         for shared in [false, true] {
+-            let tcp = factory.listen_tcp(any, shared, &opts).unwrap();
++            let (tcp, _registered) = factory.listen_tcp(any, shared, &opts).unwrap();
+             assert!(
+                 socket2::SockRef::from(&tcp).only_v6().unwrap(),
+                 "shared: {shared}"
+@@ -562,7 +617,7 @@ mod tests {
+         let udp = factory.bind_udp_at(mapped, &opts).unwrap();
+         assert!(udp.local_addr().unwrap().is_ipv4());
+         for shared in [false, true] {
+-            let tcp = factory.listen_tcp(mapped, shared, &opts).unwrap();
++            let (tcp, _registered) = factory.listen_tcp(mapped, shared, &opts).unwrap();
+             let addr = tcp.local_addr().unwrap();
+             assert!(addr.is_ipv4(), "shared: {shared}");
+             let (dialed, accepted) = tokio::join!(factory.connect_tcp(addr, &opts), tcp.accept());
+@@ -577,7 +632,7 @@ mod tests {
+         let factory = sockets(&platform);
+         let opts = SockOpts::default();
+         let any = "127.0.0.1:0".parse().unwrap();
+-        let alone = factory.listen_tcp(any, false, &opts).unwrap();
++        let (alone, _registered) = factory.listen_tcp(any, false, &opts).unwrap();
+         assert_eq!(lock(&platform.protected).len(), 1);
+         assert!(
+             factory
+@@ -586,8 +641,8 @@ mod tests {
+         );
+         #[cfg(unix)]
+         {
+-            let first = factory.listen_tcp(any, true, &opts).unwrap();
+-            factory
++            let (first, _registered) = factory.listen_tcp(any, true, &opts).unwrap();
++            let _second = factory
+                 .listen_tcp(first.local_addr().unwrap(), true, &opts)
+                 .unwrap();
+         }
+@@ -1065,4 +1120,132 @@ mod tests {
+         peer.read_exact(&mut buf).await.unwrap();
+         assert_eq!(&buf, b"ping");
+     }
++
++    /// A socket hook installed once for this test binary. It counts what it is called for and
++    /// fails `before_connect` only on a thread that armed it, so every other test sees a hook
++    /// that lets its sockets through.
++    mod hook {
++        use std::cell::Cell;
++        use std::io;
++        use std::sync::{Arc, Once};
++
++        use concord_common::ext::{self, RawSock, SocketHook, SocketRole, SocketToken};
++
++        thread_local! {
++            pub(super) static COLLISIONS: Cell<usize> = const { Cell::new(0) };
++            pub(super) static ATTEMPTS: Cell<usize> = const { Cell::new(0) };
++            pub(super) static RELEASED: Cell<usize> = const { Cell::new(0) };
++        }
++
++        fn bump(counter: &'static std::thread::LocalKey<Cell<usize>>) {
++            counter.with(|count| count.set(count.get() + 1));
++        }
++
++        struct Counting;
++
++        impl SocketHook for Counting {
++            fn created(&self, _: RawSock, _: SocketRole) -> io::Result<SocketToken> {
++                Ok(SocketToken(1))
++            }
++
++            fn released(&self, _: SocketToken) {
++                bump(&RELEASED);
++            }
++
++            fn before_connect(&self, _: RawSock, _: bool) -> io::Result<()> {
++                bump(&ATTEMPTS);
++                COLLISIONS.with(|left| match left.get() {
++                    0 => Ok(()),
++                    n => {
++                        left.set(n - 1);
++                        Err(io::ErrorKind::AddrNotAvailable.into())
++                    }
++                })
++            }
++
++            fn redial_after(&self, err: &io::Error) -> bool {
++                err.kind() == io::ErrorKind::AddrNotAvailable
++            }
++        }
++
++        pub(super) fn install() {
++            static ONCE: Once = Once::new();
++            ONCE.call_once(|| {
++                let hooks = ext::Extensions {
++                    socket_hook: Some(Arc::new(Counting)),
++                    ..Default::default()
++                };
++                assert!(
++                    ext::install(hooks).is_ok(),
++                    "nothing else installs extensions here"
++                );
++            });
++        }
++
++        pub(super) fn take(counter: &'static std::thread::LocalKey<Cell<usize>>) -> usize {
++            counter.with(Cell::take)
++        }
++    }
++
++    #[tokio::test]
++    async fn a_dial_the_hook_asks_to_redo_is_made_again_three_times_then_once_more() {
++        hook::install();
++        let factory = sockets(&Arc::new(FakePlatform::default()));
++        let opts = SockOpts::default();
++        let (listener, addr) = loopback_listener().await;
++        let _accepting = tokio::spawn(async move {
++            loop {
++                drop(listener.accept().await);
++            }
++        });
++        hook::take(&hook::ATTEMPTS);
++
++        hook::COLLISIONS.with(|left| left.set(concord_common::ext::CONNECT_RETRIES));
++        factory.connect_tcp(addr, &opts).await.unwrap();
++        assert_eq!(
++            hook::take(&hook::ATTEMPTS),
++            concord_common::ext::CONNECT_RETRIES + 1
++        );
++        hook::COLLISIONS.with(|left| left.set(concord_common::ext::CONNECT_RETRIES));
++        factory.connect_stream(addr, &opts).await.unwrap();
++        assert_eq!(
++            hook::take(&hook::ATTEMPTS),
++            concord_common::ext::CONNECT_RETRIES + 1
++        );
++
++        hook::COLLISIONS.with(|left| left.set(concord_common::ext::CONNECT_RETRIES + 1));
++        let err = factory.connect_tcp(addr, &opts).await.unwrap_err();
++        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
++        assert_eq!(
++            hook::take(&hook::ATTEMPTS),
++            concord_common::ext::CONNECT_RETRIES + 1
++        );
++        hook::COLLISIONS.with(|left| left.set(0));
++    }
++
++    #[tokio::test]
++    async fn a_node_listener_reports_its_socket_released_once_when_it_closes() {
++        hook::install();
++        let factory = sockets(&Arc::new(FakePlatform::default()));
++        let opts = SockOpts::default();
++        hook::take(&hook::RELEASED);
++        let listener = factory
++            .listen_tcp("127.0.0.1:0".parse().unwrap(), false, &opts)
++            .unwrap();
++        assert_eq!(hook::take(&hook::RELEASED), 0, "released while listening");
++        drop(listener);
++        assert_eq!(hook::take(&hook::RELEASED), 1);
++
++        // A listener that fails after it was registered (its port is taken) is released too.
++        let (holder, _registered) = factory
++            .listen_tcp("127.0.0.1:0".parse().unwrap(), false, &opts)
++            .unwrap();
++        hook::take(&hook::RELEASED);
++        assert!(
++            factory
++                .listen_tcp(holder.local_addr().unwrap(), false, &opts)
++                .is_err()
++        );
++        assert_eq!(hook::take(&hook::RELEASED), 1);
++    }
+ }
+diff --git a/crates/platform/src/listen.rs b/crates/platform/src/listen.rs
+index 8320131..f0b487b 100644
+--- a/crates/platform/src/listen.rs
++++ b/crates/platform/src/listen.rs
+@@ -35,14 +35,20 @@ pub fn bind_wildcard<T>(
+     }
+ }
+ 
+-pub fn listen_wildcard(port: u16) -> io::Result<TcpListener> {
++/// The listener, and its registration with the installed socket hook (keep it as long as the
++/// listener).
++pub fn listen_wildcard(
++    port: u16,
++) -> io::Result<(TcpListener, concord_common::ext::Registered)> {
+     bind_wildcard(port, |addr| {
+         let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
++        let registered =
++            concord_common::ext::register_socket(&socket, concord_common::ext::SocketRole::Listener)?;
+         crate::prepare_listener(&socket, addr.is_ipv6())?;
+         socket.bind(&addr.into())?;
+         socket.listen(LISTEN_BACKLOG)?;
+         socket.set_nonblocking(true)?;
+-        TcpListener::from_std(socket.into())
++        Ok((TcpListener::from_std(socket.into())?, registered))
+     })
+ }
+ 
+diff --git a/crates/platform/src/tproxy_udp.rs b/crates/platform/src/tproxy_udp.rs
+index 1d83222..2a3d0e9 100644
+--- a/crates/platform/src/tproxy_udp.rs
++++ b/crates/platform/src/tproxy_udp.rs
+@@ -59,6 +59,11 @@ mod linux {
+             return Err(io::Error::from(io::ErrorKind::InvalidInput));
+         }
+         let socket = Socket::new(Domain::for_address(from), Type::DGRAM, None)?;
++        concord_common::ext::register_socket(
++            &socket,
++            concord_common::ext::SocketRole::TransparentReply,
++        )?
++        .forget();
+         socket.set_reuse_address(true)?;
+         if from.is_ipv6() {
+             socket.set_ip_transparent_v6(true)?;
+diff --git a/crates/proxy/src/easytier/host.rs b/crates/proxy/src/easytier/host.rs
+index 74af6c2..9dcc561 100644
+--- a/crates/proxy/src/easytier/host.rs
++++ b/crates/proxy/src/easytier/host.rs
+@@ -86,10 +86,14 @@ impl VirtualTcpListenerFactory for Host {
+         let asked = bind
+             .local_addr
+             .unwrap_or_else(|| any_of(&bind.context, bind.only_v6));
+-        let listener = self.reach.listen(asked, shared).map(|socket| Listener {
+-            socket,
+-            over: self.over.clone(),
+-        });
++        let listener = self
++            .reach
++            .listen(asked, shared)
++            .map(|(socket, registered)| Listener {
++                socket,
++                over: self.over.clone(),
++                _registered: registered,
++            });
+         self.bound(asked, listener)
+     }
+ }
+diff --git a/crates/proxy/src/easytier/sockets.rs b/crates/proxy/src/easytier/sockets.rs
+index e3a38f6..00364e2 100644
+--- a/crates/proxy/src/easytier/sockets.rs
++++ b/crates/proxy/src/easytier/sockets.rs
+@@ -206,6 +206,9 @@ impl VirtualTcpSocket for Tcp {
+ pub(super) struct Listener {
+     pub(super) socket: TcpListener,
+     pub(super) over: CancellationToken,
++    /// The socket's registration with the installed socket hook; dropped after `socket`, so the
++    /// hook hears of the close once the descriptor is gone.
++    pub(super) _registered: concord_common::ext::Registered,
+ }
+ 
+ #[async_trait]
+diff --git a/crates/proxy/src/easytier/tests.rs b/crates/proxy/src/easytier/tests.rs
+index 54b4c6c..52ff4f0 100644
+--- a/crates/proxy/src/easytier/tests.rs
++++ b/crates/proxy/src/easytier/tests.rs
+@@ -297,7 +297,7 @@ async fn an_ip4p_peer_is_admitted_as_the_address_it_dials() {
+         concord_platform::NativePlatform::new(),
+     )));
+     sockets.set_ip4p(true);
+-    let listener = sockets
++    let (listener, _registered) = sockets
+         .listen_tcp("127.0.0.1:0".parse().unwrap(), false, &Default::default())
+         .unwrap();
+     let [high, low] = listener.local_addr().unwrap().port().to_be_bytes();
+@@ -369,7 +369,7 @@ async fn ip4p_turned_on_after_admission_does_not_move_the_dial() {
+     let sockets = std::sync::Arc::new(concord_net::Sockets::new(std::sync::Arc::new(
+         concord_platform::NativePlatform::new(),
+     )));
+-    let listener = sockets
++    let (listener, _registered) = sockets
+         .listen_tcp("127.0.0.1:0".parse().unwrap(), false, &Default::default())
+         .unwrap();
+     let [high, low] = listener.local_addr().unwrap().port().to_be_bytes();
+diff --git a/crates/proxy/src/easytier/tests/runs.rs b/crates/proxy/src/easytier/tests/runs.rs
+index af48513..826ceba 100644
+--- a/crates/proxy/src/easytier/tests/runs.rs
++++ b/crates/proxy/src/easytier/tests/runs.rs
+@@ -346,9 +346,11 @@ async fn ending_a_run_fails_every_socket_the_node_still_holds() {
+     let (mut tcp, over) = over(&front, Box::new(Scripted(script.clone()))).await;
+     let device = Arc::new(super::reach(json!({})));
+     let local = "127.0.0.1:0".parse().unwrap();
++    let (socket, registered) = device.listen(local, false).unwrap();
+     let listener = Listener {
+-        socket: device.listen(local, false).unwrap(),
++        socket,
+         over: over.clone(),
++        _registered: registered,
+     };
+     let direct = Udp::bind(device, over.clone(), &tracked.tasks, local).unwrap();
+     let carried = Udp::bind(reach(&front), over.clone(), &tracked.tasks, local).unwrap();
+@@ -392,11 +394,13 @@ async fn ending_a_run_fails_every_socket_the_node_still_holds() {
+ async fn an_accept_loop_that_ignores_errors_can_be_aborted_once_its_run_has_ended() {
+     let tracked = Tracked::new();
+     let over = CancellationToken::new();
++    let (socket, registered) = super::reach(json!({}))
++        .listen("127.0.0.1:0".parse().unwrap(), false)
++        .unwrap();
+     let listener = Listener {
+-        socket: super::reach(json!({}))
+-            .listen("127.0.0.1:0".parse().unwrap(), false)
+-            .unwrap(),
++        socket,
+         over: over.clone(),
++        _registered: registered,
+     };
+     let (turns, let_go) = (
+         Arc::new(AtomicUsize::new(0)),
+diff --git a/crates/proxy/src/easytier/underlay.rs b/crates/proxy/src/easytier/underlay.rs
+index 8740753..50208a8 100644
+--- a/crates/proxy/src/easytier/underlay.rs
++++ b/crates/proxy/src/easytier/underlay.rs
+@@ -111,7 +111,12 @@ impl Reach {
+         self.env.sockets.bind_udp_at(local, &self.bind_opts())
+     }
+ 
+-    pub(super) fn listen(&self, local: SocketAddr, shared: bool) -> io::Result<TcpListener> {
++    /// The listener and the registration of its socket, which the caller keeps beside it.
++    pub(super) fn listen(
++        &self,
++        local: SocketAddr,
++        shared: bool,
++    ) -> io::Result<(TcpListener, concord_common::ext::Registered)> {
+         self.env
+             .sockets
+             .listen_tcp(local, shared, &self.bind_opts())
+diff --git a/crates/tun/src/redirect/listener.rs b/crates/tun/src/redirect/listener.rs
+index 5f9f893..a2d75a7 100644
+--- a/crates/tun/src/redirect/listener.rs
++++ b/crates/tun/src/redirect/listener.rs
+@@ -17,9 +17,13 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+ const KEEP_ALIVE_PROBES: u32 = 9;
+ 
+ /// Both families on one port: the redirect rule of an `inet` table carries a single port.
+-pub(crate) fn bind() -> io::Result<TcpListener> {
++/// The listener, and its registration with the installed socket hook (keep it as long as the
++/// listener).
++pub(crate) fn bind() -> io::Result<(TcpListener, concord_common::ext::Registered)> {
+     concord_platform::bind_wildcard(0, |addr| {
+         let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
++        let registered =
++            concord_common::ext::register_socket(&socket, concord_common::ext::SocketRole::Listener)?;
+         if addr.is_ipv6() {
+             socket.set_only_v6(false)?;
+         }
+@@ -32,7 +36,7 @@ pub(crate) fn bind() -> io::Result<TcpListener> {
+         socket.set_tcp_keepalive(&keepalive)?;
+         socket.listen(concord_platform::LISTEN_BACKLOG)?;
+         socket.set_nonblocking(true)?;
+-        TcpListener::from_std(socket.into())
++        Ok((TcpListener::from_std(socket.into())?, registered))
+     })
+ }
+ 
+@@ -99,7 +103,7 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn a_connection_whose_client_vanished_is_probed_after_ten_minutes() {
+-        let listener = bind().unwrap();
++        let (listener, _registered) = bind().unwrap();
+         let address = (Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+         let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+         let _client = client.unwrap();
+diff --git a/crates/tun/src/redirect/runtime.rs b/crates/tun/src/redirect/runtime.rs
+index 81079d6..b59fc12 100644
+--- a/crates/tun/src/redirect/runtime.rs
++++ b/crates/tun/src/redirect/runtime.rs
+@@ -123,12 +123,14 @@ pub(crate) struct Start<'a> {
+ pub(crate) struct AutoRedirect {
+     stop: CancellationToken,
+     task: JoinHandle<()>,
++    // The listener's registration with the installed socket hook.
++    _registered: concord_common::ext::Registered,
+ }
+ 
+ impl AutoRedirect {
+     /// The ruleset is in the kernel when this returns, and the listener is accepting.
+     pub(crate) async fn start(start: Start<'_>) -> io::Result<Self> {
+-        let listener = listener::bind()?;
++        let (listener, registered) = listener::bind()?;
+         let port = listener.local_addr()?.port();
+         // Subscribed before the addresses are read, so that no change between the two is missed.
+         let (connection, handle, messages) = rtnetlink::new_multicast_connection(&[
+@@ -179,7 +181,11 @@ impl AutoRedirect {
+             tasks: start.tasks.clone(),
+         };
+         let task = task.spawn(listener, handoff, sets, messages, stop.clone(), connection);
+-        Ok(AutoRedirect { stop, task })
++        Ok(AutoRedirect {
++            stop,
++            task,
++            _registered: registered,
++        })
+     }
+ 
+     /// Returns once the table is gone and the listener closed.
+@@ -603,7 +609,7 @@ mod tests {
+                 std::task::Poll::<Option<()>>::Pending
+             });
+             let running = task.spawn(
+-                listener::bind().unwrap(),
++                listener::bind().unwrap().0,
+                 handoff,
+                 None,
+                 messages,

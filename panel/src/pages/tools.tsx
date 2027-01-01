@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'preact/hooks';
-import { getJson, getText, post, postText, setToken, type CnDirectStatus, type EbpfProbe, type UpdateCheck, type WifiDirectStatus, type UpdatePart } from '../api';
-import { getEbpf } from '../clash';
-import { refreshStatus, useMode, useRunning } from '../data';
+import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, localPlaneSetting, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart } from '../api';
+import { refreshStatus, useRunning } from '../data';
 import { back, go } from '../router';
 import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
 import { saveOptions, useOptions, useSettings } from '../settings';
 import { Button, confirmDialog, Empty, inputDialog, ListItem, optionsSheet, Page, Section, Segmented, Spinner, SwitchItem } from '../ui/kit';
+import { MODE_NAMES } from './dashboard';
 import { Providers } from './proxies';
 import { Access } from './access';
 import { Logs } from './logs';
@@ -74,91 +74,234 @@ function TextSetting(props: { k: string; title: string; icon?: string; sub?: str
   return <ListItem icon={props.icon} title={props.title} subtitle={props.sub ?? (v || '（空）')} chevron disabled={!s} onClick={edit} />;
 }
 
-function IntSetting(props: { k: string; title: string; icon?: string; min: number; max: number; unit: string }) {
-  const { get, save, s } = useSettings();
-  const v = get(props.k);
-  const edit = async () => {
-    const n = await inputDialog({
-      title: props.title,
-      label: `${props.min}–${props.max} ${props.unit}`,
-      value: v,
-      validate: (x) => (!/^\d+$/.test(x) || Number(x) < props.min || Number(x) > props.max ? `要在 ${props.min} 到 ${props.max} 之间` : ''),
-    });
-    if (n === undefined || n === v) return;
-    save(props.k, n);
-  };
-  return <ListItem icon={props.icon} title={props.title} value={v ? `${v} ${props.unit}` : ''} chevron disabled={!s} onClick={edit} />;
-}
-
-const ipv4list = (v: string) => (v.trim() && v.trim().split(/\s+/).every((x) => /^(\d{1,3}\.){3}\d{1,3}$/.test(x)) ? '' : '空格分隔的 IPv4 地址');
-/** WIFI_DIRECT_SSIDS split into names, as concordd's wifidirect.rs parse_ssids: separated by
- * spaces, a name with spaces between single quotes (a quote opens a name only at the start of a
- * word and closes it only before a space or the end, so `Bob's` stays one word); null when a
- * quote is left open. */
+// DNS_UPSTREAMS (P1, docs/interface-sweep.md): empty allowed, as concordd (settings.rs Ipv4List,
+// after NetProxy: no floor on DNS servers); each entry a dotted quad 0-255 without leading zeros,
+// the same check as Rust's Ipv4Addr there
+const octet = '(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
+const ipv4re = new RegExp(`^${octet}(\\.${octet}){3}$`);
+const ipv4list = (v: string) => (!v.trim() || v.trim().split(/ +/).every((x) => ipv4re.test(x)) ? '' : '空格分隔的 IPv4 地址');
+/** Rust char::is_whitespace (Unicode White_Space), as wifidirect.rs parse_ssids uses. */
+const WS = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
+/** Wi-Fi name list (WIFI_BLACKLIST / WIFI_WHITELIST, settings.def type ssids), split exactly as
+ * concordd wifidirect.rs::parse_ssids: whitespace separated; a word starting with a single quote
+ * runs to a quote followed by whitespace or the end (so `Bob's` stays one word, `'' ` is empty and
+ * dropped); null when that closing quote is missing. */
 function parseSsids(raw: string): string[] | null {
+  const c = Array.from(raw);
+  const sp = (x: string | undefined) => x !== undefined && WS.test(x);
   const out: string[] = [];
   let i = 0;
-  const sp = (c: string | undefined) => c !== undefined && /\s/.test(c);
-  while (i < raw.length) {
-    if (sp(raw[i])) {
+  while (i < c.length) {
+    if (sp(c[i])) {
       i++;
       continue;
     }
     let name: string;
-    if (raw[i] === "'") {
-      let j = i + 1;
-      while (j < raw.length && !(raw[j] === "'" && (j + 1 === raw.length || sp(raw[j + 1])))) j++;
-      if (j >= raw.length) return null;
-      name = raw.slice(i + 1, j);
+    if (c[i] === "'") {
+      const start = i + 1;
+      let j = start;
+      for (;;) {
+        if (j >= c.length) return null;
+        if (c[j] === "'" && (j + 1 === c.length || sp(c[j + 1]))) break;
+        j++;
+      }
+      name = c.slice(start, j).join('');
       i = j + 1;
     } else {
-      const s0 = i;
-      while (i < raw.length && !sp(raw[i])) i++;
-      name = raw.slice(s0, i);
+      const start = i;
+      while (i < c.length && !sp(c[i])) i++;
+      name = c.slice(start, i).join('');
     }
     if (name) out.push(name);
   }
   return out;
 }
+const utf8len = (x: string) => new TextEncoder().encode(x).length;
+/** concordd wifidirect.rs::validate: no " ` $ \ or control characters (Rust char::is_control =
+ * Unicode Cc), at most 1024 bytes, quotes closed, every name at most 32 bytes. */
 const ssids = (v: string) => {
-  if (/["`$\\]/.test(v)) return '不能有双引号、反引号、$ 或反斜杠';
+  // eslint-disable-next-line no-control-regex
+  if (/["`$\\\u0000-\u001f\u007f-\u009f]/.test(v)) return '含不允许的字符（引号、反引号、$、反斜杠或控制字符）';
+  if (utf8len(v) > 1024) return '太长（最多 1024 字节）';
   const names = parseSsids(v);
   if (!names) return "单引号没有闭合（含空格的名称写成 'My Wi-Fi'）";
-  return names.some((x) => new TextEncoder().encode(x).length > 32) ? '每个名称最多 32 字节' : '';
+  const long = names.find((x) => utf8len(x) > 32);
+  return long ? `「${long}」超过 32 字节，不是有效的 Wi-Fi 名称` : '';
 };
-const ifaces = (v: string) => (/^[A-Za-z0-9+._ -]+$/.test(v) ? '' : '只能有字母、数字和 + . _ -');
 
-// ---------------------------------------------------------------- network (eBPF data plane)
+// ---------------------------------------------------------------- network (eBPF inbound, schema 6)
+// Keys: files/scripts/settings.def (schema 6). Layout follows NetProxy manager inbound / wifi pages:
+// two paths (本机 local / 共享 shared), each with enabled, data plane, DNS mode, IPv6, bypass.
+const DNS_OPTS = [
+  { value: 'hijack', label: '劫持', sub: '所有 53 端口 DNS 交给核心' },
+  { value: 'respect_policy', label: '遵循策略', sub: '只劫持会被接管的 DNS（实际模式为直连时临时关闭）' },
+  { value: 'off', label: '关闭', sub: '不劫持 DNS' },
+];
+// EBPF_FAKEIP_ICMP (settings.def enum:off/reply, default off; the listener's fakeip-icmp, NetProxy
+// ebpf.go:21-23). reply: PrepareTC loads the embedded ICMP echo-reply responder (sing-ebpf 57b271b
+// tc.go:480-487; a build without icmp_echo_reply.o refuses with ICMP_ECHO_REPLY_UNAVAILABLE)
+const FAKEIP_ICMP_OPTS = [
+  { value: 'off', label: '关闭（推荐）', sub: '对 FakeIP 地址的 ping 照常交给核心，不在 eBPF 层应答' },
+  { value: 'reply', label: '本机回应', sub: '在 eBPF 层直接回应对 FakeIP 地址的 ping。需要 TC 数据面（本机 socket_assign 或开启共享）和 FakeIP 网段' },
+];
+const LOCAL_PLANE_OPTS = [
+  { value: 'socket_assign', label: 'socket_assign（推荐）', sub: 'TC 层直接分配给核心套接字' },
+  { value: 'cgroup', label: 'cgroup', sub: '手动兼容选择，不会自动回退' },
+];
+const SHARED_PLANE_OPTS = [
+  { value: 'socket_assign', label: 'socket_assign（推荐）', sub: 'TC 层直接分配给核心套接字' },
+  { value: 'packet_rewrite', label: 'packet_rewrite', sub: '手动兼容选择，不会自动回退' },
+];
+const ROOT_OPTS = [
+  { value: 'include', label: '接管', sub: 'Root（UID 0）进程也走代理；空白名单时只接管 Root' },
+  { value: 'exclude', label: '排除', sub: 'Root 进程始终直连' },
+  { value: 'default', label: '默认', sub: '不单独处理 Root，跟随分应用名单' },
+];
+const WIFI_MODE_OPTS = [
+  { value: 'blacklist', label: '黑名单', sub: '连上名单里的 Wi-Fi 时切到直连' },
+  { value: 'whitelist', label: '白名单', sub: '只有名单里的 Wi-Fi 保持代理，其余 Wi-Fi 切到直连' },
+];
+
+/** What the running core says about the cgroup socket hooks (status localPlane.state). */
+export function localPlaneState(state: string): { ok: boolean; text: string } {
+  if (state === 'active') return { ok: true, text: '已生效：本机流量由 cgroup 套接字钩子接管' };
+  if (state.startsWith('failed')) {
+    const why = state.replace(/^failed:?\s*/, '');
+    return { ok: false, text: `cgroup 钩子挂载失败${why ? `：${why}` : ''}。本机流量没有被接管，不会自动回退；可改回 socket_assign` };
+  }
+  if (state === 'off') return { ok: false, text: '核心没有启用 cgroup 套接字钩子，本机流量没有被接管' };
+  return { ok: true, text: '等待核心报告状态' };
+}
+
+/** 网络 → 本机 → cgroup 接管状态: shown only while the core runs, the local path is on and both the
+ *  saved EBPF_LOCAL_DATA_PLANE and the status report say cgroup (socket_assign has no extra state). */
+function LocalPlaneState() {
+  const lp = useStore((st) => st.status?.localPlane);
+  const running = useRunning();
+  const { get } = useSettings();
+  // concordd sends no hook state since b3 (the kernel's view is in 工具 → eBPF 诊断)
+  if (!running || !lp || !lp.state || lp.enabled === false || localPlaneSetting(lp) !== 'cgroup') return null;
+  if (get('EBPF_LOCAL_ENABLED') !== '1' || get('EBPF_LOCAL_DATA_PLANE') !== 'cgroup') return null;
+  const r = localPlaneState(lp.state);
+  return <ListItem class={r.ok ? undefined : 'danger'} icon={r.ok ? 'check' : 'close'} title="cgroup 接管状态" subtitle={r.text} />;
+}
+
+/** status.wifiPolicy as one line: what concordd's last pass saw and did. */
+export function wifiPolicyText(w: WifiPolicyStatus | null | undefined): string {
+  if (!w) return '等待模块报告';
+  if (!w.enabled) return '未开启';
+  const list = w.mode === 'whitelist' ? '白名单' : '黑名单';
+  const where = w.wifi === false ? '当前非 Wi-Fi 网络' : w.ssid ? `Wi-Fi「${w.ssid}」` : '当前 Wi-Fi（名称未知）';
+  const act = w.active ? '实际模式已切到直连' : `使用默认模式${w.defaultMode ? `「${MODE_NAMES[w.defaultMode] || w.defaultMode}」` : ''}`;
+  return `${list}：${where}，${act}${w.note ? `。${w.note}` : ''}`;
+}
+
+function WifiPolicyState() {
+  const running = useRunning();
+  const w = useStore((s) => s.status?.wifiPolicy);
+  if (!running || w === undefined) return null;
+  return <ListItem title="状态" subtitle={wifiPolicyText(w)} />;
+}
+
+/** An enum key of settings.def shown as one row with an options sheet. */
+export function EnumSetting(props: { k: string; title: string; sub?: string; options: { value: string; label: string; sub?: string }[]; fallback: string; disabled?: boolean }) {
+  const { get, save, s } = useSettings();
+  const saving = usePending().includes('正在保存设置');
+  const v = get(props.k) || props.fallback;
+  const cur = props.options.find((o) => o.value === v);
+  const pick = async () => {
+    const n = await optionsSheet({ title: props.title, options: props.options, value: v });
+    if (n && n !== v) save(props.k, n);
+  };
+  return <ListItem title={props.title} subtitle={props.sub} value={cur ? cur.label.replace('（推荐）', '') : v} chevron disabled={!s || saving || props.disabled} onClick={pick} />;
+}
+
+// optional lists (settings.def default ""): an empty value clears the key, as concordd accepts it
+// (settings.rs validate: cidrs / ports / portranges / macs / ifnames split on whitespace)
+const optional = (check: (v: string) => string) => (v: string) => (v.trim() ? check(v) : '');
+const cidrs = optional((v) => (v.trim().split(/\s+/).every((x) => /^[0-9A-Fa-f:.]+\/\d{1,3}$/.test(x)) ? '' : '空格分隔的 CIDR，例如 10.0.0.0/8 fd00::/8'));
+const ports = optional((v) => (v.trim().split(/\s+/).every((x) => /^\d{1,5}$/.test(x) && +x > 0 && +x < 65536) ? '' : '空格分隔的端口 1–65535'));
+const portRanges = optional((v) => (v.trim().split(/\s+/).every((x) => /^\d{1,5}:\d{1,5}$/.test(x)) ? '' : '空格分隔的端口范围，例如 1000:2000'));
+const macs = optional((v) => (v.trim().split(/\s+/).every((x) => /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(x)) ? '' : '空格分隔的 MAC 地址'));
+const exactIfaces = optional((v) => (/^[A-Za-z0-9._ -]+$/.test(v) ? '' : '空格分隔的网卡精确名（不支持通配），例如 wlan2'));
+
 function NetworkPage() {
-  const st = useStore((s) => s.status);
-  const ign = st?.ebpfIgnored?.trim();
+  const { get } = useSettings();
+  const localOn = get('EBPF_LOCAL_ENABLED') === '1';
+  const sharedOn = get('EBPF_SHARED_ENABLED') === '1';
   return (
     <Page title="网络" sub>
-      <Section title="数据面" icon="shield" footer="透明代理由核心内的 tc eBPF 数据面接管，修改后会重新生成配置并重新应用数据面。">
-        <ListItem title="数据面" value="eBPF" subtitle={st?.dataplaneActive ? `当前：${st.dataplaneActive}` : undefined} />
-        {ign && <ListItem title="未按设置生效" subtitle={ign.split('\n').join('；')} />}
+      <Section title="本机" icon="shield" footer="本机应用的流量由核心内的 eBPF 入站接管；修改后重新生成配置并重载核心，已有连接可能中断。">
+        <Bool k="EBPF_LOCAL_ENABLED" title="接管本机流量" />
+        <EnumSetting k="EBPF_LOCAL_DATA_PLANE" title="数据面" options={LOCAL_PLANE_OPTS} fallback="socket_assign" disabled={!localOn} />
+        <LocalPlaneState />
+        <EnumSetting k="EBPF_LOCAL_DNS_MODE" title="DNS 模式" options={DNS_OPTS} fallback="respect_policy" disabled={!localOn} />
+        <Bool k="EBPF_LOCAL_IPV6" title="IPv6" sub="同时接管 IPv6" disabled={!localOn} />
+        <Bool k="EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS" title="绕过私有地址" disabled={!localOn} />
+        <Bool k="EBPF_LOCAL_BYPASS_CN" title="绕过中国大陆 IP" sub="在 eBPF 层直连 CN IP，不进核心" disabled={!localOn} />
+        <EnumSetting k="ROOT_POLICY" title="Root 进程" options={ROOT_OPTS} fallback="include" disabled={!localOn} />
+        <TextSetting k="EBPF_LOCAL_BYPASS_RULE_SET" title="额外绕过规则集" hint="空格分隔的 rule-providers 名（只取其中目的 IP CIDR）" mono />
+        <TextSetting k="EBPF_LOCAL_BYPASS_EXCLUDE" title="绕过排除" hint="空格分隔的 CIDR：即使在绕过名单里也接管" validate={cidrs} mono />
+        <TextSetting k="EBPF_LOCAL_BYPASS_PORT" title="绕过端口" validate={ports} mono />
+        <TextSetting k="EBPF_LOCAL_BYPASS_PORT_RANGE" title="绕过端口范围" validate={portRanges} mono />
       </Section>
-      <Section title="热点" icon="hotspot">
-        <Bool k="PROXY_HOTSPOT" title="代理热点 / USB 共享" sub="让共享网络的设备也走代理" />
-        <TextSetting k="HOTSPOT_IFACES" title="共享网卡" hint="末尾 + 表示前缀，例如 ap+；不要填 Wi-Fi 上网网卡 wlan0" validate={ifaces} mono />
+      <Section title="共享（热点 / USB）" icon="hotspot" footer="共享给其他设备的网络。关闭时保留全部偏好，运行时只写 enabled: false。">
+        <Bool k="EBPF_SHARED_ENABLED" title="接管共享流量" />
+        <TextSetting k="EBPF_SHARED_INTERFACE" title="共享网卡" hint="空格分隔的精确网卡名，不要填上网网卡 wlan0" validate={exactIfaces} mono />
+        <Bool k="EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE" title="允许默认上联网卡" sub="共享网卡同时是默认出口时也接管" disabled={!sharedOn} />
+        <EnumSetting k="EBPF_SHARED_DATA_PLANE" title="数据面" options={SHARED_PLANE_OPTS} fallback="socket_assign" disabled={!sharedOn} />
+        <EnumSetting k="EBPF_SHARED_DNS_MODE" title="DNS 模式" options={DNS_OPTS} fallback="hijack" disabled={!sharedOn} />
+        <Bool k="EBPF_SHARED_IPV6" title="IPv6" disabled={!sharedOn} />
+        <Bool k="EBPF_SHARED_BYPASS_PRIVATE_ADDRESS" title="绕过私有地址" disabled={!sharedOn} />
+        <Bool k="EBPF_SHARED_BYPASS_CN" title="绕过中国大陆 IP" disabled={!sharedOn} />
+        <TextSetting k="EBPF_SHARED_BYPASS_RULE_SET" title="额外绕过规则集" hint="空格分隔的 rule-providers 名" mono />
+        <TextSetting k="EBPF_SHARED_BYPASS_EXCLUDE" title="绕过排除" validate={cidrs} mono />
+        <TextSetting k="EBPF_SHARED_INCLUDE_SOURCE_CIDR" title="只接管来源网段" validate={cidrs} mono />
+        <TextSetting k="EBPF_SHARED_EXCLUDE_SOURCE_CIDR" title="排除来源网段" validate={cidrs} mono />
+        <TextSetting k="EBPF_SHARED_INCLUDE_MAC_ADDRESS" title="只接管设备 MAC" validate={macs} mono />
+        <TextSetting k="EBPF_SHARED_EXCLUDE_MAC_ADDRESS" title="排除设备 MAC" validate={macs} mono />
+        <TextSetting k="EBPF_SHARED_BYPASS_PORT" title="绕过端口" validate={ports} mono />
+        <TextSetting k="EBPF_SHARED_BYPASS_PORT_RANGE" title="绕过端口范围" validate={portRanges} mono />
+      </Section>
+      <Section title="数据面（本机与共享共用）" icon="settings" footer="对两条路径同时生效；修改后重新生成配置并重载核心。">
+        <Bool k="EBPF_UDP_FRAGMENT" title="UDP 分片" sub="透明 UDP 套接字可把超长数据报分片发送；关闭时不分片" />
+        <EnumSetting k="EBPF_FAKEIP_ICMP" title="FakeIP ICMP" options={FAKEIP_ICMP_OPTS} fallback="off" />
       </Section>
       <Section title="IPv6" icon="ipv6">
-        <Bool k="IPV6_TPROXY" title="IPv6 透明代理" sub="应用的 IPv6 也交给核心（会重启核心）" />
-        <Bool k="IPV6_FAKE" title="虚拟 IPv6" sub="实验性：没有 IPv6 的网络上建 concord6 虚拟网卡（需要 IPv6 透明代理）" />
+        <Bool k="IPV6_FAKE" title="虚拟 IPv6" sub="实验性：没有 IPv6 的网络上建 concord6 虚拟网卡" />
         <Fake6Prefer />
-        <Bool k="BLOCK_IPV6" title="阻止 IPv6" sub="没被接管的 IPv6 快速失败，让应用改用 IPv4" />
       </Section>
       <Fake6Status />
-      <CnDirectSection />
-      <LocalPlaneSection />
-      <Section title="Wi-Fi 自动直连" icon="globe" footer="连上名单里的 Wi-Fi 时核心切到直连模式，离开后恢复原来的模式；期间手动改过模式就不再自动切换，直到离开这个 Wi-Fi。Android 10 起未开启定位时系统可能隐藏 Wi-Fi 名称。">
-        <TextSetting k="WIFI_DIRECT_SSIDS" title="Wi-Fi 名称" hint="空格分隔，留空关闭；名称里有空格时用单引号括起来，例如 Home 'My Cafe 5G'" validate={ssids} keepSpaces />
-        <WifiDirectState />
-      </Section>
-      <Section title="上游 DNS" icon="dns" footer="核心使用的上游 DNS，这些地址始终直连。">
-        <TextSetting k="DNS_UPSTREAMS" title="上游 DNS 地址" hint="空格分隔的 IPv4" validate={ipv4list} mono />
+      <WifiPolicySection />
+      <Section title="上游 DNS" icon="dns" footer="这些地址始终直连，不进 eBPF 接管。可以留空：只直连保留网段，核心自己的 DNS 查询仍按路由标记直连。">
+        <TextSetting k="DNS_UPSTREAMS" title="上游 DNS 地址" hint="空格分隔的 IPv4，可留空" validate={ipv4list} mono />
       </Section>
     </Page>
+  );
+}
+
+/** Wi-Fi 自动切换 (contract §12.4, NetProxy wifi-policy): only changes the actual mode, never the
+ *  default mode; the switch and the list mode are independent, turning it off keeps the lists. */
+function WifiPolicySection() {
+  const { get } = useSettings();
+  const on = get('WIFI_POLICY_ENABLED') === '1';
+  const white = get('WIFI_POLICY_MODE') === 'whitelist';
+  return (
+    <Section
+      title="Wi-Fi 自动切换"
+      icon="globe"
+      footer="按当前默认出口判断：黑名单命中或白名单未命中时实际模式切到直连，否则用默认模式；离开后恢复。空黑名单不绕过任何 Wi-Fi，空白名单绕过所有 Wi-Fi。名称完整匹配，区分大小写与空格。Android 10 起未开启定位时系统可能隐藏 Wi-Fi 名称。"
+    >
+      <Bool k="WIFI_POLICY_ENABLED" title="启用" />
+      <EnumSetting k="WIFI_POLICY_MODE" title="名单模式" options={WIFI_MODE_OPTS} fallback="blacklist" />
+      {white ? (
+        <TextSetting k="WIFI_WHITELIST" title="白名单" hint="空格分隔；名称里有空格时用单引号括起来" validate={ssids} keepSpaces />
+      ) : (
+        <TextSetting k="WIFI_BLACKLIST" title="黑名单" hint="空格分隔；名称里有空格时用单引号括起来" validate={ssids} keepSpaces />
+      )}
+      <Bool k="WIFI_PROXY_ON_NON_WIFI" title="非 Wi-Fi 时代理" sub="移动数据或有线网络下使用默认模式；关闭则切到直连" disabled={!on} />
+      <WifiPolicyState />
+    </Section>
   );
 }
 
@@ -215,184 +358,9 @@ function Fake6Status() {
   );
 }
 
-// ---------------------------------------------------------------- eBPF CN direct (EBPF_DIRECT_CN)
-const CN_OPTS = [
-  { value: '0', label: '关闭', sub: '国内 IP 照常交给核心按规则分流' },
-  { value: '1', label: '严格（推荐）', sub: '规则里 GEOIP,CN,DIRECT 之前没有可能把国内 IP 分到代理的规则时才生效，结果和核心一致' },
-  { value: '2', label: '宽松', sub: '不看规则：国内 IP 总在 eBPF 层直连，不进核心；之前的规则对国内 IP 不再生效，全局模式也覆盖不了' },
-];
-const CN_MODE: Record<string, CnDirectStatus['mode']> = { '0': 'off', '1': 'strict', '2': 'loose' };
-
-/** the mode the last generation used ('off' / 'strict' / 'loose'); older modules only say enabled */
-const cnMode = (c: CnDirectStatus) => c.mode ?? (c.enabled ? 'strict' : 'off');
-
-function cnDirectText(v: string, c: CnDirectStatus | null | undefined): string {
-  const on = v !== '0';
-  if (!c) return on ? '重新生成配置后显示' : '还没有生成过配置';
-  if (cnMode(c) !== CN_MODE[v]) return on ? '已修改，重新生成配置后生效' : '已关闭，重新生成配置后生效';
-  if (cnMode(c) === 'loose') return '已生效（宽松）：国内 IP 总在 eBPF 层直连，不经过核心';
-  if (c.active) return '已生效：国内 IP 在 eBPF 层直连';
-  if (!c.gateOk) return `${on ? '未生效' : '打开后也不会生效'}：${c.reason}`;
-  return on ? '未生效' : '规则顺序满足条件，打开后生效';
-}
-
-/** 网络 → 国内直连: the three-way EBPF_DIRECT_CN choice (like Fake6Prefer), what the last
- * generation decided (status API cnDirect) and, in loose mode, the rules it overrides. */
-/** Loose mode's warnings hold rule lines (「第 N 条规则…」), a 「另有 K 条…」 line for the rules
- *  past the list's cap, and notes that are no rule (the profile's mode, no GEOIP,CN,DIRECT):
- *  the title counts the rules, not the lines. */
-function overriddenRules(warnings: string[]): number {
-  let n = 0;
-  for (const w of warnings) {
-    if (w.startsWith('第 ')) n += 1;
-    const m = /^另有 (\d+) 条/.exec(w);
-    if (m) n += Number(m[1]);
-  }
-  return n;
-}
-
-function overriddenTitle(warnings: string[]): string {
-  const n = overriddenRules(warnings);
-  return n > 0 ? `被覆盖的规则（${n}）` : `注意事项（${warnings.length}）`;
-}
-
-/** Whether the running core applies direct-cn now (GET /ebpf config.direct-cn), read while `on`
- *  (strict mode, core in global mode); null when unknown (not asked, older core, request failed).
- *  Read once more after a moment: PATCH /configs reloads the core's data plane asynchronously. */
-function useCoreDirectCn(on: boolean): boolean | null {
-  const [v, setV] = useState<boolean | null>(null);
-  useEffect(() => {
-    setV(null);
-    if (!on) return;
-    let live = true;
-    const read = () =>
-      getEbpf()
-        .then((e) => {
-          const d = e?.config?.['direct-cn'];
-          if (live) setV(typeof d === 'boolean' ? d : null);
-        })
-        .catch(() => {
-          if (live) setV(null);
-        });
-    read();
-    const t = setTimeout(read, 2500);
-    return () => {
-      live = false;
-      clearTimeout(t);
-    };
-  }, [on]);
-  return v;
-}
-
-function CnDirectSection() {
-  const { get, save, s } = useSettings();
-  const saving = usePending().includes('正在保存设置');
-  const c = useStore((st) => st.status?.cnDirect);
-  const raw = get('EBPF_DIRECT_CN') || '0';
-  const v = CN_MODE[raw] ? raw : '0';
-  const cur = CN_OPTS.find((o) => o.value === v);
-  const pick = async () => {
-    const n = await optionsSheet({ title: '国内 IP 直连', options: CN_OPTS, value: v });
-    if (n && n !== v) save('EBPF_DIRECT_CN', n);
-  };
-  const loose = v === '2';
-  const warnings = c && cnMode(c) === 'loose' ? (c.warnings ?? []) : [];
-  const running = useRunning();
-  const { mode: coreMode } = useMode();
-  // strict mode is decided at generation for rule mode; a mode switched at run time (panel, other
-  // clients) does not regenerate, but the section carries direct-cn-modes: [rule, direct] and the
-  // core turns direct-cn off in global mode (F3-1); GET /ebpf says what the core actually applied
-  const strictGlobal = !!(running && c && cnMode(c) === 'strict' && c.active && coreMode === 'global');
-  const coreCn = useCoreDirectCn(strictGlobal);
-  const uidRules = c && c.active ? (c.uidRules ?? []) : [];
-  return (
-    <Section
-      title="国内直连"
-      icon="globe"
-      footer={
-        loose
-          ? '宽松：参考 NetProxy 的 geoip/cn 提前绕过。国内 IP 不进核心、不查规则；全局模式下国内 IP 仍直连。修改后重新生成配置。'
-          : '实验性：国内 IPv4 / IPv6 在 eBPF 层直连，不经过核心。严格模式只在规则顺序满足时生效；修改后重新生成配置。'
-      }
-    >
-      <ListItem title="国内 IP 直连" subtitle={cur ? cur.sub : undefined} value={cur ? cur.label.replace('（推荐）', '') : v} chevron disabled={!s || saving} onClick={pick} />
-      <ListItem title="状态" subtitle={cnDirectText(v, c)} />
-      {strictGlobal && coreCn === true && <ListItem icon="close" title="当前是全局模式" subtitle="核心仍在 eBPF 层直连国内 IP（GET /ebpf：direct-cn 开），与全局模式不一致，可能是核心还没重载完或核心版本过旧。要国内 IP 也走代理，请关闭国内直连。" />}
-      {strictGlobal && coreCn !== true && <ListItem title="当前是全局模式" subtitle={`${coreCn === false ? '核心已暂停国内直连' : '严格档在全局模式下由核心暂停国内直连'}，国内 IP 也走核心；切回规则模式后自动恢复。`} />}
-      {uidRules.length > 0 && <ListItem title={`按应用交给核心的规则（${uidRules.length} 条，${c?.excludeUids ?? 0} 个 uid）`} subtitle={<>{uidRules.map((r) => <div key={r.index} class="cn-warning">{`第 ${r.index} 条「${r.rule}」`}</div>)}</>} />}
-      {loose && <ListItem title="全局模式" subtitle="全局模式下国内 IP 仍直连（eBPF 层先放行，核心的模式管不到）" />}
-      {loose && warnings.length > 0 && <ListItem title={overriddenTitle(warnings)} subtitle={<>{warnings.map((w, i) => <div key={i} class="cn-warning">{w}</div>)}</>} />}
-      {loose && c && cnMode(c) === 'loose' && warnings.length === 0 && <ListItem title="被覆盖的规则" subtitle="没有：GEOIP,CN,DIRECT 之前没有会改变国内 IP 去向的规则" />}
-    </Section>
-  );
-}
-
-// ---------------------------------------------------------------- local plane (EBPF_LOCAL_PLANE)
-const PLANE_OPTS = [
-  { value: 'tc', label: 'tc（推荐）', sub: '每个包在上行网卡出口判定，兼容性最好' },
-  { value: 'cgroup', label: 'cgroup（实验性）', sub: '在 connect() / sendmsg() 时用 cgroup v2 套接字钩子判定；需要 Linux 5.7+ 和 cgroup v2，能力不足时核心不启动，不自动回退 tc' },
-];
-
-/** 网络 → 本机接管方式: EBPF_LOCAL_PLANE (saving it restarts the core; the start's eBPF
- * preflight refuses cgroup when the kernel lacks it, see 工具 → eBPF 诊断). */
-/** What the running core says about the cgroup socket hooks (status localPlane.state). */
-function localPlaneState(state: string): { ok: boolean; text: string } {
-  if (state === 'active') return { ok: true, text: '已生效：本机流量由 cgroup 套接字钩子接管' };
-  if (state.startsWith('failed')) {
-    const why = state.replace(/^failed:?\s*/, '');
-    return { ok: false, text: `cgroup 钩子挂载失败${why ? `：${why}` : ''}。本机流量没有被接管；可改回 tc` };
-  }
-  if (state === 'off') return { ok: false, text: '核心没有启用 cgroup 套接字钩子，本机流量没有被接管' };
-  return { ok: true, text: '等待核心报告状态' };
-}
-
-function LocalPlaneSection() {
-  const lp = useStore((st) => st.status?.localPlane);
-  const running = useRunning();
-  const { get, save, s } = useSettings();
-  const saving = usePending().includes('正在保存设置');
-  const v = get('EBPF_LOCAL_PLANE') === 'cgroup' ? 'cgroup' : 'tc';
-  const cur = PLANE_OPTS.find((o) => o.value === v);
-  const pick = async () => {
-    const n = await optionsSheet({ title: '本机接管方式', options: PLANE_OPTS, value: v });
-    if (n && n !== v) save('EBPF_LOCAL_PLANE', n);
-  };
-  return (
-    <Section title="本机接管方式" icon="shield" footer="修改后核心重启；切换会中断现有连接。热点 / USB 共享客户端始终走 tc。先在「工具 → eBPF 诊断」确认 cgroup 套接字钩子可用。">
-      <ListItem title="本机接管方式" subtitle={cur ? cur.sub : undefined} value={cur ? cur.label.replace('（推荐）', '').replace('（实验性）', '') : v} chevron disabled={!s || saving} onClick={pick} />
-      {running && lp && lp.setting === 'cgroup' && (() => {
-        const r = localPlaneState(lp.state);
-        return <ListItem icon={r.ok ? 'check' : 'close'} title="cgroup 接管状态" subtitle={<span class={r.ok ? undefined : 'cn-warning'}>{r.text}</span>} />;
-      })()}
-    </Section>
-  );
-}
-
-// ---------------------------------------------------------------- Wi-Fi auto direct (WIFI_DIRECT_SSIDS)
-function wifiDirectText(w: WifiDirectStatus | null | undefined): string {
-  if (!w || !w.enabled) return '未开启';
-  if (w.error) return `切换失败：${w.error}`;
-  if (!w.checkedAt) return '等待检测（核心运行时检测）';
-  if (w.wifi && !w.ssid) return w.note || '读不到 Wi-Fi 名称';
-  const net = w.wifi ? `当前 Wi-Fi「${w.ssid}」` : '当前不是 Wi-Fi';
-  if (w.active) return `${net}，已自动切到直连（离开后恢复 ${w.prevMode || 'rule'}）`;
-  if (w.manual) return `${net}，模式已被手动修改，离开这个 Wi-Fi 前不自动切换`;
-  if (w.matched) return `${net}，在名单里（核心已是直连）`;
-  return `${net}，不在名单里`;
-}
-
-/** Read-only: what the daemon saw and did (status API wifiDirect). */
-function WifiDirectState() {
-  const w = useStore((s) => s.status?.wifiDirect);
-  return <ListItem title="状态" subtitle={wifiDirectText(w)} />;
-}
-
 function DnsPage() {
   return (
     <Page title="DNS" sub>
-      <Section footer="关闭时 DNS 交给系统，核心靠嗅探（TLS SNI / HTTP Host / QUIC）识别域名。">
-        <Bool k="DNS_HIJACK" title="接管 DNS" sub="把手机的 DNS（53 端口）交给核心的 fake-ip DNS" />
-      </Section>
       <Section footer="订阅里有可用的 dns 配置时使用它（和 FlClash 一样），否则使用内置 DNS。">
         <Bool k="SUB_DNS" title="使用订阅的 DNS" />
       </Section>
@@ -416,14 +384,6 @@ function OverridePage() {
         <SwitchItem title="IPv6" subtitle="核心解析和连接 IPv6" value={o?.IPV6 === '1'} disabled={!o || savingOpt} onChange={(v) => saveOptions({ IPV6: v ? '1' : '0' })} />
         <SwitchItem title="域名嗅探" subtitle="从连接里识别域名（TLS / HTTP / QUIC）" value={o?.SNIFFER !== '0'} disabled={!o || savingOpt} onChange={(v) => saveOptions({ SNIFFER: v ? '1' : '0' })} />
       </Section>
-      <Section title="省电" icon="battery" footer="修改后会重新生成并应用配置。">
-        <Bool k="HEALTH_TUNE" title="健康检查优化" sub="url-test / fallback 组懒检查，并放宽检查间隔" />
-        <IntSetting k="HEALTH_MIN_INTERVAL" title="最短检查间隔" min={60} max={86400} unit="秒" />
-        <Bool k="KEEPALIVE_TUNE" title="保活优化" sub="减少 TCP 保活唤醒" />
-      </Section>
-      <Section title="节点" icon="layers">
-        <Bool k="SKIP_BAD_NODES" title="跳过无效节点" sub="核心不认识的节点直接去掉，而不是整个配置失败" />
-      </Section>
     </Page>
   );
 }
@@ -435,11 +395,9 @@ function GeneralPage() {
       <Section title="启动" icon="power">
         <Bool k="AUTO_START" title="开机自启" sub="KernelSU / Magisk 启动后自动启动核心" />
         <Bool k="WEB_AUTO_START" title="面板后台开机自启" sub="不启动核心时也能打开面板" />
-        <Bool k="WATCHDOG" title="核心守护" sub="核心退出时自动重启" />
       </Section>
       <Section title="订阅" icon="profiles">
         <TextSetting k="SUB_UA" title="User-Agent" hint="下载订阅时使用" validate={(v) => (!v.trim() ? 'UA 不能为空' : /["`$\\]/.test(v) ? '含不允许的字符' : '')} />
-        <Bool k="SUB_TLS_VERIFY" title="校验证书" sub="https 订阅只在证书有效时下载" />
       </Section>
     </Page>
   );
@@ -447,21 +405,14 @@ function GeneralPage() {
 
 // ---------------------------------------------------------------- update (auto updates + module upgrade)
 // The core ships with the module (upstream's pinned commit + the module's patches, static, with the
-// eBPF data plane): `concordd update core` refuses upstream's own releases, so the core row only
-// reports the check and the core is updated by upgrading the module.
-const CORE_WITH_MODULE = '核心随模块发布（上游固定版本 + 模块补丁，内置 eBPF 数据面），升级模块即更新核心；上游发布的核心不能直接替换。';
+// eBPF data plane) and has no update of its own since b3 (NetProxy has none): the check answers the
+// module part only, and the core is updated by upgrading the module.
+const CORE_WITH_MODULE = '核心随模块发布（上游固定版本 + 模块补丁，内置 eBPF 数据面），升级模块即更新核心，没有单独的核心更新。';
 function partText(p?: UpdatePart): string {
   if (!p) return '';
   if (p.error) return p.error + (p.detail ? `：${p.detail}` : '');
   return p.available ? `可更新：${p.installed} → ${p.latest}` : `已是最新（${p.installed || p.latest || ''}）`;
 }
-/** the core row: upstream's newer release is news, not an upgrade (it comes with a module update) */
-function coreText(p?: UpdatePart): string {
-  if (!p) return '';
-  if (p.error || !p.available) return partText(p);
-  return `当前 ${p.installed}，上游已发布 ${p.latest}（随模块更新）`;
-}
-
 // the last check / diagnosis outlives the page (it can finish while another page is open)
 type Kept<T> = { value: T | null; error: string };
 const keptCheck: Kept<UpdateCheck> = { value: null, error: '' };
@@ -506,22 +457,15 @@ function UpdatePage() {
   };
   // each row says its own result: a part that failed shows its reason, the other its version; when
   // the whole check failed both rows say so (the reason, from the daemon, is in the bar below)
-  const sub = (p?: UpdatePart, first = false, text = partText) =>
-    checking ? '检查中…' : err ? '检查失败（原因见下方）' : text(p) || (chk ? '没有结果' : first ? '点「检查更新」' : '—');
-  const failed = !!err || !!chk?.module?.error || !!chk?.core?.error;
+  const sub = (p?: UpdatePart) => (checking ? '检查中…' : err ? '检查失败（原因见下方）' : partText(p) || (chk ? '没有结果' : '点「检查更新」'));
+  const failed = !!err || !!chk?.module?.error;
   return (
     <Page title="更新" sub>
       <Section title="自动更新" icon="clock">
         <Bool k="SUB_AUTO_UPDATE" title="自动更新订阅" sub="按每个配置的更新间隔下载" />
-        <Bool k="GEO_AUTO_UPDATE" title="自动更新 Geo 数据" sub="Country.mmdb / GeoSite.dat（sha256 校验）" />
-        <IntSetting k="GEO_UPDATE_HOURS" title="Geo 更新间隔" min={6} max={168} unit="小时" />
       </Section>
       <Section title="版本" icon="update" footer={CORE_WITH_MODULE} trailing={<Button kind="text" onClick={check} disabled={checking}>{checking ? '检查中…' : failed ? '重试' : '检查更新'}</Button>}>
-        <ListItem title="模块" subtitle={sub(chk?.module || undefined, true)} trailing={chk?.module?.available ? <Button onClick={upgrade} disabled={upgrading}>升级</Button> : undefined} />
-        <ListItem title="核心" subtitle={sub(chk?.core || undefined, false, coreText)} />
-      </Section>
-      <Section title="网络" icon="globe">
-        <Bool k="UPDATE_VIA_CORE" title="检查更新 / 升级经核心" sub="开：核心运行时经核心的本机入站（按规则和所选节点）访问 GitHub；关：直连" />
+        <ListItem title="模块" subtitle={sub(chk?.module || undefined)} trailing={chk?.module?.available ? <Button onClick={upgrade} disabled={upgrading}>升级</Button> : undefined} />
       </Section>
       {err && !checking && (
         <div class="op-error gap-top" role="alert">
@@ -590,13 +534,13 @@ function DiagPage() {
 
 // ---------------------------------------------------------------- eBPF capability diagnosis
 function EbpfProbePage() {
-  const [r, setR] = useState<EbpfProbe | null>(null);
+  const [text, setText] = useState('');
   const [err, setErr] = useState('');
   const running = usePending().includes('正在检测 eBPF');
   const probe = async () => {
     setErr('');
-    const v = await runOr('正在检测 eBPF', () => getJson<EbpfProbe>('ebpf_probe'));
-    if (v.ok) setR(v.value);
+    const v = await runOr('正在检测 eBPF', () => ebpfDiagnostics());
+    if (v.ok) setText(v.value);
     else setErr(v.error);
   };
   useEffect(() => {
@@ -604,9 +548,8 @@ function EbpfProbePage() {
   }, []);
   return (
     <Page title="eBPF 诊断" sub actions={[{ icon: 'sync', label: '重新检测', onClick: () => !running && probe() }]}>
-      <Section footer="检查这台设备的内核能否运行 eBPF 数据面（TC 接管、直连表、cgroup 钩子、BTF）。只检查内核能力，实际接管以核心启动日志为准；缺少必要能力时模块不会启动，也不会自动换用其他接管方式。">
-        {running && !r && <ListItem title="正在检测…" trailing={<Spinner size={22} />} />}
-        {r && <ListItem icon={r.ok ? 'check' : 'close'} title={r.conclusion} subtitle={r.kernel ? `内核 ${r.kernel} · 本机接管方式 ${r.plane}` : undefined} />}
+      <Section footer={EBPF_PRECHECK_NOTE}>
+        {running && !text && <ListItem title="正在检测…" trailing={<Spinner size={22} />} />}
       </Section>
       {err && !running && (
         <div class="op-error gap-top" role="alert">
@@ -616,33 +559,7 @@ function EbpfProbePage() {
           </button>
         </div>
       )}
-      {r && r.reasons.length > 0 && (
-        <Section title="原因" icon="info">
-          {r.reasons.map((x) => (
-            <ListItem key={x} class="no-lead" title={x} />
-          ))}
-        </Section>
-      )}
-      {r && (
-        <Section title="检查项" icon="activity">
-          {r.items.map((i) => (
-            <ListItem
-              key={i.key}
-              class="no-lead"
-              title={i.title}
-              value={i.ok ? '通过' : i.required ? '缺少（必要）' : '不可用'}
-              subtitle={i.ok ? i.detail : `${i.detail}；建议：${i.advice}`}
-            />
-          ))}
-        </Section>
-      )}
-      {r && r.warnings.length > 0 && (
-        <Section title="注意事项">
-          {r.warnings.map((x) => (
-            <ListItem key={x} class="no-lead" title={x} />
-          ))}
-        </Section>
-      )}
+      {text && <pre class="mono diag-text">{text}</pre>}
     </Page>
   );
 }
