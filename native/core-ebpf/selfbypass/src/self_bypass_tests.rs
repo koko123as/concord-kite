@@ -583,7 +583,7 @@ fn sb1_runtime_fds_follow_the_held_links_and_maps() {
     assert_eq!(b.mode(), SelfBypassMode::CgroupSocket);
     assert_eq!(
         b.with_runtime_fds(Clone::clone),
-        SelfBypassRuntimeFds { programs: vec![201, 202], sockets: 100, storage: 101 }
+        SelfBypassRuntimeFds { programs: vec![1001, 1002], sockets: 100, storage: 101 }
     );
     b.close().unwrap();
     assert_eq!(b.with_runtime_fds(Clone::clone), none);
@@ -591,7 +591,7 @@ fn sb1_runtime_fds_follow_the_held_links_and_maps() {
     let b = bare();
     b.test_state(|t| t.push_link(Box::new(MemoryLink::retryable(1))));
     assert!(b.close().is_err());
-    assert_eq!(b.with_runtime_fds(|f| f.programs.clone()), vec![200], "a link that failed to close keeps its program");
+    assert_eq!(b.with_runtime_fds(|f| f.programs.clone()), vec![1000], "a link that failed to close keeps its program");
     b.close().unwrap();
     assert_eq!(b.with_runtime_fds(Clone::clone), none);
 }

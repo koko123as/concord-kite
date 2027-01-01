@@ -821,7 +821,7 @@ impl SelfBypass {
     pub fn with_runtime_fds<T>(&self, f: impl FnOnce(&SelfBypassRuntimeFds) -> T) -> T {
         let s = self.read();
         let fds = SelfBypassRuntimeFds {
-            programs: s.links.iter().flatten().map(|l| l.program_fd()).collect(),
+            programs: s.links.iter().flatten().map(|l| l.program_fd().unwrap_or(-1)).collect(),
             sockets: s.sockets.as_ref().map_or(-1, |m| m.fd()),
             storage: s.storage.as_ref().map_or(-1, |m| m.fd()),
         };

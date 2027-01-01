@@ -124,8 +124,8 @@ impl CgroupLink for RawCgroupLink {
     fn mechanism(&self) -> &'static str {
         "bpf_link"
     }
-    fn program_fd(&self) -> i32 {
-        self.program.unwrap_or(-1)
+    fn program_fd(&self) -> Option<i32> {
+        self.program
     }
 }
 
@@ -168,8 +168,8 @@ impl CgroupLink for LegacyCgroupLink {
     fn legacy_fallback_error(&self) -> Option<String> {
         Some(self.fallback_err.clone())
     }
-    fn program_fd(&self) -> i32 {
-        self.program.unwrap_or(-1)
+    fn program_fd(&self) -> Option<i32> {
+        self.program
     }
 }
 
