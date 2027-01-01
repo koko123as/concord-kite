@@ -408,6 +408,26 @@ pub struct OobDatagram {
     pub source: SocketAddr,
 }
 
+/// R26 ②c LC1: the length check every `NewOOBPacketBatch` starts with (sing-box 8fcc403
+/// protocol/ebpf/tc_listener.go:35-38, inbound_connection.go:114-117,
+/// shared_rewrite_connection.go:119-122): buffers, control messages and sources of different
+/// lengths drop the whole batch (`buf.ReleaseMulti`, here the batch is dropped); otherwise one
+/// [`OobDatagram`] per read datagram, in read order.
+pub fn oob_batch_datagrams(batch: crate::udp_oob_batch::OobPacketBatch) -> Option<Vec<OobDatagram>> {
+    let crate::udp_oob_batch::OobPacketBatch { buffers, oobs, sources } = batch;
+    if buffers.len() != oobs.len() || buffers.len() != sources.len() {
+        return None;
+    }
+    Some(
+        buffers
+            .into_iter()
+            .zip(oobs)
+            .zip(sources)
+            .map(|((payload, oob), source)| OobDatagram { payload, oob, source })
+            .collect(),
+    )
+}
+
 /// U6: tc_listener.go:33-80 `NewOOBPacketBatch`; `flush` is `udpNat.NewPacketBufferBatch(key,
 /// payloads, groupSource, destinations)`.
 pub fn tc_listener_new_oob_packet_batch<B: TcConnBackend>(

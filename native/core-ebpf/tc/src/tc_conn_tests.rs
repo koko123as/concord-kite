@@ -508,3 +508,30 @@ fn u7_take_ownership_branch() {
     assert_eq!(back, None);
     assert_eq!(env.maintenance.load(Ordering::SeqCst), 2, "newTCPacket0(requestMaintenance=false)");
 }
+
+/// LC1 — sing-box 8fcc403 protocol/ebpf/tc_listener.go:35-38 (also inbound_connection.go:114-117,
+/// shared_rewrite_connection.go:119-122): mismatched lengths drop the whole batch; matching ones
+/// become one datagram each, in read order.
+#[test]
+fn lc1_oob_batch_datagrams_checks_lengths() {
+    use crate::udp_oob_batch::OobPacketBatch;
+    let a: SocketAddr = "10.0.0.2:5000".parse().unwrap();
+    let b: SocketAddr = "[fd00::2]:5001".parse().unwrap();
+    let batch = OobPacketBatch {
+        buffers: vec![b"one".to_vec(), b"two".to_vec()],
+        oobs: vec![vec![1], vec![2, 2]],
+        sources: vec![a, b],
+    };
+    assert_eq!(
+        oob_batch_datagrams(batch),
+        Some(vec![
+            OobDatagram { payload: b"one".to_vec(), oob: vec![1], source: a },
+            OobDatagram { payload: b"two".to_vec(), oob: vec![2, 2], source: b },
+        ])
+    );
+    let short_oobs = OobPacketBatch { buffers: vec![b"x".to_vec()], oobs: vec![], sources: vec![a] };
+    assert_eq!(oob_batch_datagrams(short_oobs), None);
+    let short_sources = OobPacketBatch { buffers: vec![b"x".to_vec()], oobs: vec![vec![]], sources: vec![] };
+    assert_eq!(oob_batch_datagrams(short_sources), None);
+    assert_eq!(oob_batch_datagrams(OobPacketBatch::default()), Some(vec![]));
+}

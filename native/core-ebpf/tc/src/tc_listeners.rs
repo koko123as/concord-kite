@@ -20,6 +20,7 @@
 //! | L8 | self-bypass registration only when it needs userspace registration; rollback in reverse | inbound_connection.go:250-295 |
 //! | L9 | close: every slot cleared, port 0, each closed, errors joined | listener.go:190-215 |
 //! | L10 | `registerTCListeners`: tcp4, tcp6 then udp4, udp6; the first error is returned | listener.go:267-323 |
+//! | LC7 | `udpReadDiagnostics(prefix)` (R26 ②c, sing-box 8fcc403): udp4 then udp6; a missing listener or one without a batch reader is skipped; each entry is `<prefix>/<udp4|udp6>` with the reader's 13 counters | protocol/ebpf/listener.go:233-265 |
 //!
 //! L11 — the TCP accept loop (sing-box e04d310 `common/listener/listener_tcp.go::{loopTCPIn,
 //! handleTCPConnection}`, `listener.go::{Start, Close}`, `protocol/ebpf/tc_listener.go`; Go
@@ -86,6 +87,52 @@ impl TcListenerRegistrar for crate::backend::TcBackend {
     }
     fn register_udp_listener(&self, ipv6: bool, fd: i32) -> Result<(), TcError> {
         crate::backend::TcBackend::register_udp_listener(self, ipv6, fd)
+    }
+}
+
+/// LC7: a listener's `UDPReadDiagnostics` (common/listener/listener_udp.go:221-229 at 8fcc403).
+pub trait UdpReadDiagnosticsSource {
+    fn udp_read_diagnostics(&self) -> Option<crate::udp_oob_batch::OobPacketBatchReadDiagnostics>;
+}
+
+/// LC7: one `adapter.EBPFUDPReceiveDiagnostics` entry (protocol/ebpf/listener.go:246-260 at
+/// 8fcc403): `listener` as given, the reader's counters copied field by field.
+pub fn udp_receive_entry(
+    listener: String,
+    d: &crate::udp_oob_batch::OobPacketBatchReadDiagnostics,
+) -> core_ebpf_config::runtime_diagnostics::EbpfUdpReceiveDiagnostics {
+    core_ebpf_config::runtime_diagnostics::EbpfUdpReceiveDiagnostics {
+        listener,
+        gro_enabled: d.gro_enabled,
+        batch_size: d.batch_size as i64,
+        read_buffer: d.read_buffer,
+        kernel_drops: d.kernel_drops,
+        read_batches: d.read_batches,
+        full_batches: d.full_batches,
+        max_batch: d.max_batch,
+        partial_batches: d.partial_batches,
+        received_messages: d.received_messages,
+        datagrams: d.datagrams,
+        gro_packets: d.gro_packets,
+        gro_segments: d.gro_segments,
+        truncated: d.truncated,
+    }
+}
+
+impl<L: UdpReadDiagnosticsSource> InternalListenerSet<L> {
+    /// LC7: protocol/ebpf/listener.go:233-265 `udpReadDiagnostics` (8fcc403), under the caller's
+    /// lock of the set.
+    pub fn udp_read_diagnostics(
+        &self,
+        prefix: &str,
+    ) -> Vec<core_ebpf_config::runtime_diagnostics::EbpfUdpReceiveDiagnostics> {
+        let mut result = Vec::with_capacity(2);
+        for (family, current) in [("udp4", &self.udp4), ("udp6", &self.udp6)] {
+            let Some(listener) = current else { continue };
+            let Some(d) = listener.udp_read_diagnostics() else { continue };
+            result.push(udp_receive_entry(format!("{prefix}/{family}"), &d));
+        }
+        result
     }
 }
 
@@ -400,6 +447,29 @@ impl ProdListener {
         })
     }
 
+    /// A UDP listener over an already bound datagram socket, without the listener options (L7 needs
+    /// CAP_NET_ADMIN): tests of what reads the listener (LC7/LC8) run unprivileged over it.
+    ///
+    /// Test-only (M-204-1, review §204): it skips every L7 option (IP(V6)_TRANSPARENT,
+    /// IP(V6)_RECVORIGDSTADDR, IPV6_RECVPKTINFO, IPV6_V6ONLY), so a product listener made here would
+    /// drop every datagram for want of packet info; it has no upstream counterpart. Decision:
+    /// `#[cfg(test)]`, not a `test-listener` feature for ext's tests (the udp-nat `test-clock`
+    /// precedent): ext is tested as a path dependency outside the concord core workspace, and cargo
+    /// refuses to test a non-member with dev-dependencies (run 53104609915), so ext's LC8 test reads
+    /// a generic `UdpReceiveListeners` over a fake listener instead.
+    #[cfg(test)]
+    pub fn udp_from_bound(socket: std::net::UdpSocket) -> std::io::Result<Self> {
+        let local = socket.local_addr()?;
+        Ok(Self {
+            network: ListenerNetwork::Udp,
+            ipv6: local.is_ipv6(),
+            fd: Some(Arc::new(OwnedFd::from(socket))),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            listen: local.ip(),
+            udp_batch: Default::default(),
+        })
+    }
+
     /// The socket, for the accept / read loop (b.4).
     pub fn socket(&self) -> Option<&OwnedFd> {
         self.fd.as_deref()
@@ -416,7 +486,7 @@ impl ProdListener {
         Some(crate::tc_udp_loop::UdpReceiver::from_parts(fd, local, self.shutdown.clone(), self.udp_batch.clone()))
     }
 
-    /// LB7: listener_udp.go:221-229 `UDPReadDiagnostics` — the batch reader's counters once the
+    /// LB7: common/listener/listener_udp.go:221-229 `UDPReadDiagnostics` — the batch reader's counters once the
     /// read loop runs one (`None`: reading one datagram at a time, or never started).
     pub fn udp_read_diagnostics(&self) -> Option<crate::udp_oob_batch::OobPacketBatchReadDiagnostics> {
         crate::tc_udp_loop::udp_read_diagnostics(&self.udp_batch)
@@ -456,6 +526,12 @@ pub(crate) fn sockaddr(addr: &std::net::SocketAddr) -> (libc::sockaddr_storage, 
         }
     };
     (storage, len as libc::socklen_t)
+}
+
+impl UdpReadDiagnosticsSource for ProdListener {
+    fn udp_read_diagnostics(&self) -> Option<crate::udp_oob_batch::OobPacketBatchReadDiagnostics> {
+        ProdListener::udp_read_diagnostics(self)
+    }
 }
 
 impl InternalListener for ProdListener {
