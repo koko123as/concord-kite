@@ -924,6 +924,19 @@ pub(crate) fn privileged_shared_network_object() -> &'static [u8] {
     built_in_shared_network_object().unwrap_or(&FIXTURE.0)
 }
 
+/// Test support (no upstream counterpart): where [`privileged_shared_network_object`] comes from,
+/// for the CI log of the privileged jobs — the object CI built (embedded from
+/// `CORE_EBPF_TC_OBJ_DIR`, in core-ebpf-privileged-tc the downloaded bpf-objects artifact) or the
+/// loader fixture (a build without that directory, e.g. the privileged-tc job run on its own).
+#[cfg(test)]
+pub(crate) fn privileged_shared_network_object_source() -> &'static str {
+    if built_in_shared_network_object().is_some() {
+        "built object (CORE_EBPF_TC_OBJ_DIR)"
+    } else {
+        "loader fixture (loader/tests/fixtures/shared_network.o)"
+    }
+}
+
 /// BL7/BL8 in production: the built-in object (refused without it), a replacement pin directory
 /// for this load only, the memlock raise and the permission explanation of the TC prepare.
 pub fn prepare_shared_packet_rewrite_prod(

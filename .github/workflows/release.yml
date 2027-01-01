@@ -379,14 +379,41 @@ jobs:
   # clsact attach/detach on a veth, tc_control and LPM trie writes, netlink interface events.
   # The crate-level #[ignore] privileged tests these steps should call come with b1b (b.1 object
   # load); until then the job only proves the runner allows clsact and BPF map creation.
+  #
+  # P1: the privileged tests load the objects CI built. After core-ebpf (push, pull request,
+  # jobs=all, or a fast lane naming both) the job downloads its bpf-objects artifact and sets
+  # CORE_EBPF_TC_OBJ_DIR, so tc/build.rs embeds them; run on its own (core-ebpf skipped, or failed)
+  # it falls back to the loader fixtures (tests that need the built-in TC objects skip, the
+  # shared-network ones load the fixture). The "Object source" step prints which.
   core-ebpf-privileged-tc:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || contains(format(',{0},', inputs.jobs), ',core-ebpf-privileged-tc,') || contains(format(',{0},', inputs.jobs), ',privileged-tc,') }}
+    needs: [core-ebpf]
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || contains(format(',{0},', inputs.jobs), ',core-ebpf-privileged-tc,') || contains(format(',{0},', inputs.jobs), ',privileged-tc,')) }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        if: ${{ needs.core-ebpf.result == 'success' }}
+        with:
+          name: bpf-objects
+          path: ${{ runner.temp }}/bpf-objects
+      - name: Object source (built bpf-objects or loader fixtures)
+        run: |
+          set -euo pipefail
+          dir=""
+          if [ -d "$RUNNER_TEMP/bpf-objects" ]; then
+            f=$(find "$RUNNER_TEMP/bpf-objects" -name shared_network.o -print -quit)
+            [ -n "$f" ] || { echo "bpf-objects artifact has no shared_network.o" >&2; find "$RUNNER_TEMP/bpf-objects" >&2; exit 1; }
+            dir=$(dirname "$f")
+            for o in tc.o tc_storage.o private_lookup.o shared_network.o; do test -s "$dir/$o" || { echo "missing $dir/$o" >&2; exit 1; }; done
+            ls -l "$dir"
+            echo "CORE_EBPF_TC_OBJ_DIR=$dir" >> "$GITHUB_ENV"
+            echo "::notice::privileged-tc object source: built objects (bpf-objects artifact of core-ebpf, $dir)"
+          else
+            echo "::notice::privileged-tc object source: loader fixtures (core-ebpf result '${{ needs.core-ebpf.result }}', no bpf-objects artifact)"
+          fi
       - name: Runner capabilities (clsact on a veth, netlink events)
         run: |
           set -eux
@@ -404,6 +431,8 @@ jobs:
         working-directory: native/core-ebpf
         run: |
           rustup toolchain install stable --profile minimal
+          # which object the privileged tests below load, printed by the test itself
+          cargo +stable test --release -j1 -p core-ebpf-tc --lib po_privileged_object_source_is_reported -- --nocapture
           cargo +stable test --release -j1 -p core-ebpf-tc --lib --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']" -- --ignored --test-threads=1
       # The delivery hook / handle kernel steps (HP2-HP7 of delivery_hook_prod, R2/R4 of
       # delivery_handles_prod; review §90 ①) and the data plane's S2-S4 success paths

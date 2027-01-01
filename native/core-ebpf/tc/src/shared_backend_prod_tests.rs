@@ -712,6 +712,39 @@ fn privileged_object_is_an_aligned_elf() {
     }
 }
 
+/// Test support `privileged_shared_network_object_source` (no upstream counterpart): prints the
+/// source of the object the privileged tests load (the privileged-tc job runs this with
+/// `--nocapture`, so its log says which one), and pins it. With `CORE_EBPF_TC_OBJ_DIR` naming a
+/// directory at run time (the job that built it, or downloaded the bpf-objects artifact) the
+/// object is the embedded one and equals that directory's `shared_network.o`; without a built-in
+/// object it is the loader fixture byte for byte.
+#[test]
+fn po_privileged_object_source_is_reported() {
+    let source = privileged_shared_network_object_source();
+    let bytes = privileged_shared_network_object();
+    let tc = crate::prepare_prod::built_in_tc_objects().is_some();
+    eprintln!(
+        "privileged shared_network.o source: {source}; {} bytes; TC objects (tc.o, …) built in: {tc}",
+        bytes.len()
+    );
+    let dir = std::env::var_os("CORE_EBPF_TC_OBJ_DIR").filter(|v| !v.is_empty());
+    match (built_in_shared_network_object(), dir) {
+        (Some(built_in), Some(dir)) => {
+            let file = std::path::Path::new(&dir).join("shared_network.o");
+            let on_disk = std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            assert_eq!(built_in, &on_disk[..], "embedded object differs from {}", file.display());
+            assert!(source.starts_with("built object"), "{source}");
+            assert!(tc, "CORE_EBPF_TC_OBJ_DIR set but no TC objects built in");
+        }
+        (Some(_), None) => assert!(source.starts_with("built object"), "{source}"),
+        (None, dir) => {
+            assert!(dir.is_none(), "CORE_EBPF_TC_OBJ_DIR set at run time but no shared_network.o built in");
+            assert!(source.starts_with("loader fixture"), "{source}");
+            assert_eq!(bytes, &include_bytes!("../../loader/tests/fixtures/shared_network.o")[..]);
+        }
+    }
+}
+
 /// BL1/BL3/BL4 against the built-in object (unprivileged): both plans fit the object — every
 /// planned map and section is there (`eBPF object is missing map / program section`).
 #[test]
