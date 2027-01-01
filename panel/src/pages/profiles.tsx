@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { getJson, getText, post, type Profile, type Revision } from '../api';
+import { applyFailed, getJson, getText, post, type Profile, type Revision } from '../api';
 import { refreshProfiles, refreshProxies, refreshStatus, useProfiles } from '../data';
 import { ago, bytes, dateTime, daysLeft } from '../fmt';
 import { back, go } from '../router';
@@ -27,7 +27,7 @@ import {
 function applyToast(r?: { apply?: { state: string; message: string }; message?: string }, ok = '已保存') {
   if (!r) return;
   const a = r.apply;
-  if (a && /^ERROR/.test(a.state)) toast(a.message || '应用失败', 'error');
+  if (applyFailed(a)) toast(a?.message || '应用失败', 'error');
   else toast(a?.message || r.message || ok, 'success');
 }
 

@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, localPlaneSetting, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart } from '../api';
+// (own line, kept apart from the import above so concurrent edits of that line merge cleanly)
+import { applyFailed } from '../api';
 import { refreshStatus, useRunning } from '../data';
 import { back, go } from '../router';
 import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
@@ -591,7 +593,7 @@ function AboutPage() {
   };
   const apply = async () => {
     const r = await run('正在应用配置', () => post('apply'));
-    if (r?.ok) toast(r.apply?.message || '已应用', r.apply && /^ERROR/.test(r.apply.state) ? 'error' : 'success');
+    if (r?.ok) toast(r.apply?.message || (applyFailed(r.apply) ? '应用失败' : '已应用'), applyFailed(r.apply) ? 'error' : 'success');
     refreshStatus();
   };
   return (

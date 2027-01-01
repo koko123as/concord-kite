@@ -620,10 +620,13 @@ fn panel_service(args: &[String]) -> i32 {
                 out("stopped\n");
             }
         }
-        // `$STUB_DIR/apply.fail`: the generation fails (the panel shows the apply error)
+        // `$STUB_DIR/apply.fail`: the generation fails (the panel shows the apply error);
+        // `$STUB_DIR/apply.reject`: the core took the profile but not its listeners (BUG-2)
         "apply" => {
             if flag("apply.fail") {
                 out("ERROR 生成配置失败：stub\n")
+            } else if flag("apply.reject") {
+                out("REJECTED 核心已接受配置，但监听器没有启动：stub（已回退到上一份配置）\n")
             } else {
                 out("OK 已热重载\n")
             }

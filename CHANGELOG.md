@@ -19,6 +19,7 @@
 - 假 IPv6（`local.fake6`）由核心真正建拆：cgroup 数据平面下创建 dummy 网卡 concord6、假地址与每个无真实 IPv6 的上行网络表里的默认路由，切网时重算，关闭时拆除。此前核心只校验该字段、从未创建 concord6，假 IPv6 一直不生效。socket_assign 下暂不应用（核心日志一条 warn）。
 
 ### 面板
+- 应用配置被核心拒绝（`REJECTED`：核心接受了配置但监听器没起来、已回退）时，保存设置 / 覆写、「重新生成并应用配置」、配置页的应用提示改为失败（红色），不再显示成功；只有 `OK` / `SAVED` 算成功（对齐 NetProxy：任何应用错误都回滚并报错）。
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。
 
 ## r10（2027-01-02）
