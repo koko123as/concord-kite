@@ -345,9 +345,15 @@ impl ExtensionListener for EbpfListener {
         // GET /ebpf (diagnostics_snapshot.rs S11).
         let spec = crate::diagnostics_snapshot::SnapshotSpec::from_inbound(&self.0.name, &self.0.spec);
         let runtime = self.0.diagnostics_runtime();
-        crate::diagnostics_snapshot::register_listener(crate::diagnostics::providers(), self.0.id, spec, move || {
-            runtime.view()
-        });
+        let owners = runtime.clone();
+        // K1: diagnostics_api.go:81-93, the owners snapshotted under the listener's locks
+        crate::diagnostics_snapshot::register_listener_with_kernel_owners(
+            crate::diagnostics::providers(),
+            self.0.id,
+            spec,
+            move || runtime.view(),
+            move || owners.kernel_owners(),
+        );
         Ok(())
     }
 

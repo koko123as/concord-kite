@@ -145,7 +145,10 @@
 //!   [`TcConnWarnings`] per listener.
 //!
 //! Not wired yet (left at their zero value until their owners report them):
-//! - the kernel-runtime owners (S10, [`OWNERS_NOT_WIRED`]).
+//! - the kernel-runtime owners' own resources (R27 B 遗留): K1 snapshots which owners run, K2
+//!   lists each present one as unwired (`status: unknown` naming them), K3 runs the scan
+//!   (`core_ebpf_tc::runtime_resources`) inside the S10 gate; a provider registered without owners
+//!   still answers [`OWNERS_NOT_WIRED`].
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -180,6 +183,10 @@ use core_ebpf_config::warning_limiter::{
 };
 use core_ebpf_tc::cgroup_diagnostics::CgroupDiagnostics;
 use core_ebpf_tc::interfaces::InterfaceWarnings;
+use core_ebpf_tc::runtime_resources::{
+    inspect_runtime_resources_context, kernel_runtime_for_api, KernelRuntimeOwner, RuntimeKernel, RuntimeResources,
+};
+use core_ebpf_tc::runtime_resources_prod::ProdRuntimeKernel;
 use core_ebpf_tc::tc_conn::TcConnWarnings;
 
 /// S10: the kernel-runtime error while no owner is handed in.
@@ -550,6 +557,41 @@ pub fn rand_text() -> String {
 }
 
 type ViewFn = Box<dyn Fn() -> RuntimeView + Send + Sync>;
+type OwnersFn = Box<dyn Fn() -> KernelOwners + Send + Sync>;
+
+/// K1: the kernel-runtime owners the lifecycle snapshot found (diagnostics_api.go:81-93): the
+/// ones that report their resources, and the kinds present whose resources are not read yet.
+#[derive(Default)]
+pub struct KernelOwners {
+    pub wired: Vec<Arc<dyn KernelRuntimeOwner>>,
+    pub unwired: Vec<&'static str>,
+}
+
+/// K2: `inspectKernelRuntimeOwners`' resources (kernel_runtime_adapter.go:18-25): each wired
+/// owner's, plus — decision (not upstream) — one owner error naming the present kinds this build
+/// does not read yet, so the answer is `status: unknown` with what was read instead of a `pass`
+/// that leaves their maps out (runtime_resources.go:202-204, :226-228).
+pub fn kernel_owner_resources(owners: &KernelOwners) -> Vec<RuntimeResources> {
+    let mut resources: Vec<RuntimeResources> = owners.wired.iter().map(|o| o.runtime_resources()).collect();
+    if !owners.unwired.is_empty() {
+        let mut missing = RuntimeResources::default();
+        missing.errors.push(format!("{OWNERS_NOT_WIRED}: {}", owners.unwired.join(", ")));
+        resources.push(missing);
+    }
+    resources
+}
+
+/// K3: diagnostics_api.go:72-94 inside the gate: `observedAt` is read first, then the owners are
+/// snapshotted and inspected over `kernel` (`kernelRuntimeForAPI`).
+pub fn inspect_kernel_owners<K: RuntimeKernel>(
+    ctx: &CancelToken,
+    kernel: &K,
+    owners: impl FnOnce() -> KernelOwners,
+) -> EbpfKernelRuntimeDiagnostics {
+    let observed_at = Timestamp::now();
+    let resources = kernel_owner_resources(&owners());
+    kernel_runtime_for_api(observed_at, inspect_runtime_resources_context(ctx, kernel, resources))
+}
 
 /// The listener's provider (`Inbound` as adapter.EBPFDiagnosticsProvider).
 pub struct ListenerDiagnostics {
@@ -560,6 +602,8 @@ pub struct ListenerDiagnostics {
     samples: Mutex<CounterSampleRecorder>,
     cache: DiagnosticsApiCache,
     kernel: KernelRuntimeGate,
+    /// K1 (None: the provider was registered without owners, S10)
+    owners: Option<OwnersFn>,
 }
 
 impl ListenerDiagnostics {
@@ -571,7 +615,14 @@ impl ListenerDiagnostics {
             samples: Mutex::new(CounterSampleRecorder::default()),
             cache: DiagnosticsApiCache::default(),
             kernel: KernelRuntimeGate::default(),
+            owners: None,
         }
+    }
+
+    /// K1: the listener's lifecycle snapshot of its kernel-runtime owners.
+    pub fn with_kernel_owners(mut self, owners: impl Fn() -> KernelOwners + Send + Sync + 'static) -> Self {
+        self.owners = Some(Box::new(owners));
+        self
     }
 
     /// diagnostics_snapshot.go::Diagnostics (uncached).
@@ -593,7 +644,10 @@ impl EbpfDiagnosticsProvider for ListenerDiagnostics {
         self.cache.get(Instant::now(), || self.diagnostics())
     }
     fn ebpf_kernel_runtime(&self, ctx: &CancelToken) -> EbpfKernelRuntimeDiagnostics {
-        self.kernel.get(ctx, |_| EbpfKernelRuntimeDiagnostics::unknown(Timestamp::now(), OWNERS_NOT_WIRED))
+        self.kernel.get(ctx, |ctx| match &self.owners {
+            Some(owners) => inspect_kernel_owners(ctx, &ProdRuntimeKernel, owners),
+            None => EbpfKernelRuntimeDiagnostics::unknown(Timestamp::now(), OWNERS_NOT_WIRED),
+        })
     }
 }
 
@@ -605,6 +659,17 @@ pub fn register_listener(
     view: impl Fn() -> RuntimeView + Send + Sync + 'static,
 ) {
     slot.register(instance, Arc::new(ListenerDiagnostics::new(spec, view)));
+}
+
+/// S11 with K1: what the running listener registers, its kernel owners included.
+pub fn register_listener_with_kernel_owners(
+    slot: &ProviderSlot,
+    instance: u64,
+    spec: SnapshotSpec,
+    view: impl Fn() -> RuntimeView + Send + Sync + 'static,
+    owners: impl Fn() -> KernelOwners + Send + Sync + 'static,
+) {
+    slot.register(instance, Arc::new(ListenerDiagnostics::new(spec, view).with_kernel_owners(owners)));
 }
 
 /// S12: diagnostics_snapshot.go:283-310 `scopedBypassRuleSetDiagnostics` of one scope; `backends`
@@ -917,6 +982,41 @@ impl ListenerRuntime {
     }
 }
 
+impl ListenerRuntime {
+    /// K1: diagnostics_api.go:81-93 — under the listener's locks, which owners run: the cgroup
+    /// backend (`cgroupBackendInstance`), the TC data plane (`tcDataPlaneInstance`), the
+    /// self-bypass, the process tracker (when it is a `kernelRuntimeOwner`) and the shared
+    /// packet-rewrite backend (`sharedBackendInstance`). None of them reports its resources in
+    /// this build yet (R27 B 遗留), so each present one is listed as unwired (K2).
+    pub fn kernel_owners(&self) -> KernelOwners {
+        let mut owners = KernelOwners::default();
+        if let Some(interfaces) = &self.interfaces {
+            let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
+            if i.cgroup.is_some() {
+                owners.unwired.push("cgroup");
+            }
+            if i.tc.is_some() {
+                owners.unwired.push("tc");
+            }
+        }
+        if self.self_bypass.is_some() {
+            owners.unwired.push("self_bypass");
+        }
+        let tracker =
+            self.process_tracker.as_ref().is_some_and(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        if tracker {
+            owners.unwired.push("process_tracker");
+        }
+        if let Some(interfaces) = &self.interfaces {
+            let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
+            if i.shared.as_ref().is_some_and(|p| !p.state().0) {
+                owners.unwired.push("shared_rewrite");
+            }
+        }
+        owners
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1196,6 +1296,68 @@ mod tests {
         assert_eq!(warnings.newest(Some(&InterfaceWarnings::default())), None);
         let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", RuntimeView::default());
         assert_eq!((d.recovery.last_error.as_str(), d.recovery.last_error_at.is_none()), ("", true));
+    }
+
+    /// K2/K3 — diagnostics_api.go:64-101, kernel_runtime_adapter.go:18-25: with no owner present
+    /// the scan is an empty `pass` (Go's answer with every owner nil), and it never touches the
+    /// kernel (no map to open or count).
+    #[test]
+    fn k3_no_owner_present_is_an_empty_pass() {
+        let d = inspect_kernel_owners(&CancelToken::default(), &ProdRuntimeKernel, KernelOwners::default);
+        assert_eq!((d.map_occupancy.status.as_str(), d.map_occupancy.error.as_str()), ("pass", ""));
+        assert!(d.programs.is_empty() && d.map_occupancy.maps.is_empty() && d.programs_error.is_empty());
+    }
+
+    /// K2 — decision: present owners whose resources are not read make the answer `unknown`, the
+    /// error naming them, while the wired owners' programs are still listed.
+    #[test]
+    fn k2_unwired_owners_are_unknown_and_wired_ones_listed() {
+        struct Owner;
+        impl KernelRuntimeOwner for Owner {
+            fn runtime_resources(&self) -> RuntimeResources {
+                let mut r = RuntimeResources::default();
+                r.add_program(Ok(Some(core_ebpf_tc::runtime_resources::RuntimeProgram {
+                    id: 5,
+                    name: "sb_tc_ingress".into(),
+                    program_type: 3,
+                    map_ids: vec![],
+                })));
+                r
+            }
+        }
+        let owners = || KernelOwners { wired: vec![Arc::new(Owner)], unwired: vec!["cgroup", "self_bypass"] };
+        let d = inspect_kernel_owners(&CancelToken::default(), &ProdRuntimeKernel, owners);
+        assert_eq!(d.map_occupancy.status, "unknown");
+        assert_eq!(d.map_occupancy.error, format!("{OWNERS_NOT_WIRED}: cgroup, self_bypass"));
+        assert_eq!(d.programs_error, d.map_occupancy.error);
+        assert_eq!((d.programs[0].id, d.programs[0].type_.as_str()), (5, "SchedCLS"));
+    }
+
+    /// K1 — diagnostics_api.go:81-93 over a listener with nothing running: no owner.
+    #[test]
+    fn k1_listener_without_running_parts_has_no_owners() {
+        let r = ListenerRuntime {
+            interfaces: None,
+            workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            local_socket_assign: false,
+            shared_socket_assign: false,
+            udp: TcUdpStats::default(),
+            self_bypass: None,
+            sweep: None,
+            cgroup_overflow: Arc::default(),
+            cgroup_stats: None,
+            shared_udp: Default::default(),
+            cgroup: None,
+            process_tracker: Some(Default::default()),
+            warnings: Default::default(),
+            receive: Default::default(),
+        };
+        let owners = r.kernel_owners();
+        assert!(owners.wired.is_empty() && owners.unwired.is_empty());
+        // registered with owners, the provider answers through the gate with the scan
+        let p = ListenerDiagnostics::new(spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled), RuntimeView::default)
+            .with_kernel_owners(move || r.kernel_owners());
+        assert_eq!(p.ebpf_kernel_runtime(&CancelToken::default()).map_occupancy.status, "pass");
     }
 
     #[test]

@@ -156,7 +156,7 @@ const WINDOWS_TAG: u32 = 1 << 28;
 
 /// cilium `ProgramType.String()` (stringer, types_string.go:138-151): every Linux type by name,
 /// the Windows types by name, anything else `ProgramType(<n>)`.
-fn program_type_name(t: u32) -> String {
+pub(crate) fn program_type_name(t: u32) -> String {
     const WINDOWS_LOW: [&str; 4] = ["WindowsXDP", "WindowsBind", "WindowsCGroupSockAddr", "WindowsSockOps"];
     const WINDOWS_HIGH: [&str; 2] = ["WindowsXDPTest", "WindowsSample"];
     if let Some(name) = PROGRAM_TYPE_NAMES.get(t as usize) {
