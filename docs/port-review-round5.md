@@ -4778,3 +4778,14 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 合并提示：release.yml 与其他分支无冲突；docs/ebpf-config.md、CHANGELOG 与 §247/§249/§253 同文件。
 ### 结论
 - **6c6870e：可合**（确认；FakeIP ICMP 生成期提前报错记为跟进项，推断）。
+
+## §251 审查：面板窄屏溢出 / 长错误折叠 / 退役 cgroup 接管状态行（origin/fix/panel-overflow @9722a7f = 510e706 + aab7478 + 9722a7f，基于 4f7dcae）（非作者审）
+- 布局（确认，读码）：styles.css 用 `minmax(0,1fr)`、`min-width:0`、`overflow-wrap:anywhere`、`.page{overflow-x:clip}` 解决网格 / flex 轨道被长 token 撑宽；Chip 包 `.chip-text` 可省略；seg 等宽收缩。e2e.py 在 360px 下量卡片 / 速度块 / 模式按钮边界与 error-text scrollWidth，断言具体，可信。aab7478 连接进程行换行同理。
+- A5 退役（确认）：9722a7f 删 `LocalPlaneState` / `localPlaneState` 与 `LocalPlaneStatus.state`；concordd 自 b3 不发 `localPlane.state`（读取者无写入者），做法与 §245 fake6 一致；MIGRATION.md 登记、device-check S1-21 改写、e2e 加反向断言。未删自动用例。tools.tsx 不再 import `localPlaneSetting`，api.ts 里它现在无调用者——正是 Q3 `fix/panel-local-plane-unused` 要删的，**两者同改 api.ts 219-225 附近，Q3 应基于本分支合入后的 integrate 做**（确认）。
+- **问题（确认，代码）：「监听器故障」徽章会误报。** 510e706 的 `degraded = running && listenerFault(lastError)`，而 concordd 在 apply / rollback / reload 被拒时**无论放回是否成功**都写 `run/last_error = 监听器没有启动：…`（fix/audit-listener-state 的 service.rs:604、:708、:754；旧代码 apply / rollback 同样）。放回成功时核心跑的是旧配置、数据面正常，面板却显示红色「监听器故障」、eBPF 红色 Chip、错误卡标题「监听器没有启动」，直到下一次成功启动清掉 last_error。§246 合入后，真正「核心在跑但监听器没起」只剩放回 HTTP 失败一种罕见情形，所以合并后这枚徽章几乎只会误报。NetProxy 参考（CatalogDashboardContent.kt / DashboardSnapshotReducer：ready 才算运行中）讲的是服务状态，不是 last_error 文本，推不出用 last_error 正则判故障（推断）。
+- 需改（二选一，建议 ①）：
+  ① 本分支去掉 `degraded` 分支（徽章、eBPF Chip 着色、ErrorCard 的「running → 监听器没有启动」标题），保留「未运行 + 监听器故障 → 启动失败」标题与折叠 / 复制 / 窄屏全部改动；e2e 里三条 degraded 断言（「badged 监听器故障」「no 运行中 badge」「error cleared -> 运行中 again」的前半）随之改为未运行场景或删去（本分支新增、未上 main，不需登记 MIGRATION）。
+  ② 保留徽章，但要 concordd 给信号：放回成功时 last_error 改写为带前缀的文本（如「配置未生效，已恢复运行中的配置：…」）或 status 增加 listener 故障字段，面板据此判断并锚定 `^`；这会改 service.rs（与 §246、§252 同文件），宜在 §246 合入后另开分支做。
+- CI（确认）：run 53188027227（9722a7f）panel / core / concordd **success**，build 作业审查时仍 in_progress（e2e 结论待 integ 跟进）。
+### 结论
+- **9722a7f：需改**（确认）——误报的「监听器故障」徽章；按 ① 改后复审（只看 dashboard.tsx / e2e.py 的差异即可放行）。
