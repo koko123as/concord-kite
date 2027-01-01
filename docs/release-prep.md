@@ -4,11 +4,12 @@
 
 ## 1. 前置（都满足才发）
 
-- 挡发版项已解决：默认 TCP+UDP + `socket_assign` 下 eBPF 入站的 UDP NAT / reply sweeper（queue ②）。
+- 原挡发版项（默认 TCP+UDP + `socket_assign` 下 eBPF 入站的 UDP NAT / reply sweeper）已修（`StartUdpReplySweeper` 接线，批 69 `509f9e7`），待模拟器 / 真机确认。
+- RESERVED6 绕过缺陷（kite-bypass 含 `::ffff:0:0/96` 让 IPv4 全部绕过核心）的修复已合入，且模拟器「接管 uid 2000」通过。
 - `integrate/ebpf` 最新批次的 release 工作流 `jobs=all` GREEN（含 musl-smoke、build）。
 - 模拟器工作流 API30 / API34 GREEN，`docs/device-check.md` §8b 结果表已填。
 - 真机按 `docs/device-check.md` §8a 点按通过（root 设备，覆盖安装旧版 r9-fix3 一次、全新安装一次）。
-- 预发布 zip 检查按 `docs/prerelease-check.md`（c3f 分支合入后）。
+- 预发布 zip 检查按 `docs/prerelease-check.md`。
 
 ## 2. 版本号（用户定名后一次改齐，一个提交）
 
