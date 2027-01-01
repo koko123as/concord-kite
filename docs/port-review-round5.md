@@ -4955,3 +4955,53 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - d5c1612：**通过**（确认）。
 - 8d29927、8013f1f、3d24fa0：**通过 @3d24fa0**（确认；§261 d4c62fd 条件项满足）。
 - e3b299c：**通过**（确认；由有条件转通过）。
+
+## §265 审查：F1a 诊断单列 concord6 fake6 role + F1b 非 fake-ip 时 fakeip-icmp=reply 不提前报错（origin/fix/f1-diag-fake6 @715484c 基于 cmf@3d24fa0；origin/fix/f1-fakeip-icmp @247e6fd 基于 f0900ae，仅文档）（非作者审）
+
+### F1a @715484c（run 53198151929 八作业 success 含 build/ext/privileged-tc，确认）
+- 字段对照 sing-ebpf 57b271b runtime/tc_dataplane.go:369-404 `attachmentDiagnostics`（确认）：name/index/framing/mechanism（clsact|tcx，同 tc_dataplane.go:478 与 shared_rewrite_dataplane.go:726 的取值）/ICMPEchoReply（local_icmp||shared_icmp，同 :375-376）/slot/`framing` 选择（auto/unknown/verified/interface_classification，同 :380）一致；排序由 build_snapshot S4 按名排，单测 `f6_concord6_listed_with_the_fake6_role` 钉住 ap0/concord6/wlan0。
+- role `fake6` 不计入 `local`（attachment_has_role 单测 + waiting_roles 仍为 ["local"]），不改 S5/状态推导（确认）。
+- 读取走资源自身锁、每次现读，关闭/无过滤器返回 None；listener 启动前把 reader 置 None，启动失败不残留（确认）。
+- 非阻断：上游条目另有 `attachment` 选择（tc_dataplane.go:379 `attachment.selection.Snapshot()`），fake6 条目只有 `framing`；与现有 S6 移植（dataplane_prod.rs 只列 framing）一致，不单独要求（推断无消费方依赖）。
+- 结论：**通过 @715484c**（确认）；并入需随 cmf 一批（父为 3d24fa0）。
+
+### F1b @247e6fd（run 53198343204 success 含 build，确认）
+- 引用核对（确认）：NetProxy dfa0788 `src/netproxyd/internal/inbound/ebpf.go`:21-23 只校验 off/reply 取值；`host/config_validation.go`:20-41 `validateInboundTree` = Prepare + checkPreparedConfiguration（sing-box check），保存时由核心报错；sing-box e04d310 `protocol/ebpf/config.go`:240-241 原文一致。
+- 决定「gen 不提前报错、交核心」与 NetProxy 宿主行为一致，理由（避免复刻 DNS 生效规则漂移）成立（确认）。
+- 结论：**通过 @247e6fd**（确认）。与 F1c 同在 docs/open-questions.md 末尾追加，合并时两节都保留。
+
+## §266 审查：F1c concord6 不回 ICMPv6 unreachable + BUG-1 settings 热重载被拒回滚 settings.ini（origin/fix/f1-concord6-icmp6 @ed88156 仅文档；origin/fix/bug1-settings-rollback @fe92051 基于 integrate/ebpf 1d70840）（非作者审）
+
+### F1c @ed88156（run 53198429330 success 含 build，确认）
+- 引用核对（确认）：sing-ebpf 57b271b `native/icmp_echo_reply.bpf.c`:344 只认 echo request（type 128），:431 改写为 echo reply（129），无 dest-unreach 生成；`runtime/localnet_restore.go`:37 `RTN_UNREACHABLE` 为 route_localnet 恢复记录；NetProxy dfa0788 `src/` grep unreachable/prohibit/blackhole 无生成路径。
+- 决定维持 Q6、不回 ICMPv6，三种替代均违反既有约束（改 BPF / iptables / 破坏 fake6 前提），理由成立（确认；影响小为推断）。
+- 后续项核对：integrate/ebpf 上 files/scripts/settings.def:106-107 `IPV6_FAKE` 注释「fails fast and apps fall back to IPv4」确实过时（确认），改时同步 tests/entries/golden.txt，建议入队。
+- 结论：**通过 @ed88156**（确认）。
+
+### BUG-1 @fe92051（最新头即 fe92051；run 53198933062：core/concordd/panel success，build 审查时仍 in_progress，确认）
+- 对照 NetProxy host/config.go:322-326（applyErr → rollbackConfigApply）、config_transaction.go:337-383（rollback 末尾 transaction.restore() 把磁盘配置恢复）：本修在 regen 写入后 apply 非 OK/SAVED 时把 settings.ini 写回快照，答复 `restored:true`、`changed` 清空、不唤醒 updater/wifipolicy，语义对应磁盘回滚（确认）。
+- apply 状态集合核对：service.rs 只出 OK/SAVED/REJECTED/ERROR（确认），apply_kept 白名单 OK/SAVED 正确；测试替身 `apply.reject` + golden settings-apply-rejected 覆盖 REJECTED 路径（确认）。
+- 与 BUG-2 merge-tree 无冲突（确认）。
+- 非阻断问题：
+  1. `before = fs::read(&sp).ok()`：非 NotFound 的读错误也成 None，回滚时会 remove_file 删掉 settings.ini；建议只在 NotFound 时记「原本不存在」，其他读错误直接 500 不写。
+  2. ERROR 中的「apply 超时已终止」：核心可能已换上新 profile，磁盘却回旧值（NetProxy 回滚同时恢复运行实例，这里只恢复磁盘）；可接受（下次启动按旧值且旧值已知可用），建议 message 注明需重启生效（推断）。
+  3. restore 用 write_atomic 0o600，建议确认与 ini_set 原文件权限一致（未核实，推断）。
+- 结论：**有条件通过 @fe92051**：run 53198933062 build 作业 success 后即通过（确认代码面，build 待出）。
+
+## §267 审查：BUG-2 面板把 REJECTED 当失败 + BUG-3 pid 按可执行文件与 boot_id 认进程（origin/fix/bug2-panel-rejected @5bc38ee = 2c3a073 + 5bc38ee；origin/fix/bug3-alive-pid @9ab2041）（非作者审）
+
+### BUG-2 @5bc38ee（4b4600d 已不在分支历史，现头 5bc38ee 仅挪 tools.tsx 的 import 行，确认）
+- applyFailed 改为「非 OK/SAVED 即失败」，与 service.rs 状态集合及 NetProxy host/config.go:325-326 一致；settings.ts:42/:89、tools.tsx:596、profiles.tsx:30、dashboard.tsx:274 全部走 applyFailed，无残留 `/^ERROR/` 判断（确认，git grep）。
+- e2e.py 加 REJECTED 横幅用例，stub `apply.reject` 与 BUG-1 同名旗标，merge-tree bug1×bug2、integrate×bug2 均无冲突（确认）。
+- CI：run 53199074226 @2c3a073 core/concordd/panel/build success（确认）；5bc38ee 未跑。
+- 非阻断：BUG-1 合入后答复带 `restored:true`，面板宜在此时重读设置以免表单仍显示被回滚的新值（推断，现仅 toast）。
+- 结论：**有条件通过 @5bc38ee**：5bc38ee 只动 import 位置，代码面通过；按守则需一个含 build 的 run 在 5bc38ee（jobs=panel,build 即可）绿后放行。
+
+### BUG-3 @9ab2041（run 53199686327：core/concordd/panel success，build 审查时 in_progress，确认）
+- pid_matches/exe_matches 对照 NetProxy service/control.go:381-406 `processMatches`/`executableMatches`：排除 pid≤0 与自身、readlink exe 失败退 cmdline 首段、去 " (deleted)"、路径规范化比较，一致（确认）；另加 Z/X 状态排除、`<pidfile>.boot` boot_id 比对、boot 时 clean_stale_run 清旧 pid/api.lock。
+- write_pid 统一写 pid 与 boot 戳（main.rs concordd、service.rs/supervisor.rs concord），core 认 bin/concord 或 bin/gidrun（确认）。
+- 非阻断问题：
+  1. clean_stale_run 对 api.lock：无 pid 文件（mkdir 后尚未写 pid 的窗口）holder=0 即删目录；仅在 boot 调用、窗口极小，建议 holder 解析失败时看目录 mtime 或跳过（推断）。
+  2. 无 .boot 戳的 pid 文件（旧版本写的）在 boot 时一律删除、运行中 alive_exe 则接受；同一 boot 内模块升级后再跑 boot 可能丢失对旧核心的跟踪（推断，概率低）。
+  3. module.rs:224 迁移旧 httpd/updater/watchdog 与 web.rs:133 legacy guard 仍用 cmdline 子串 `alive()`，属遗留迁移路径，可保留（确认范围）。
+- 结论：**有条件通过 @9ab2041**：run 53199686327 build success 后即通过。
