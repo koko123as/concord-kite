@@ -469,3 +469,28 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
      `dns.ipv6` 决定 v6 段），两处判断会漂移；NetProxy 宿主同样不做。
 - 不改代码，无新单测（既有覆盖：核心 `factory.rs::profile_values_reach_new_inbound`、patch 0002
   `listener_fake_ip_ranges_follow_the_running_pools`、`config.rs` validate_fakeip_icmp 表驱动用例）。
+
+## F1c（第十三轮跟进）：放行的 IPv6 进 concord6 被静默丢弃，要不要回 ICMPv6 unreachable：已定（不回）
+
+- 现象（推断，按代码）：`local.fake6` 在无真实 IPv6 的网络上加 `default dev concord6 src <fake6> metric 4096`
+  （`core_ebpf_tc::fake6_runtime` F5）。cgroup 平面下被接管的 IPv6 在 connect()/sendmsg() 就已改写、不走这条路由；
+  策略放行（不接管）的 IPv6 则按这条路由进 dummy，被内核静默丢弃，TCP 要等到应用自己的超时（socket_assign 平面下
+  concord6 上的 local egress 程序放行的包同样进 dummy）。
+- 决定：不回 ICMPv6 目的不可达，维持 Q6「BPF 无 fake6 逻辑、未接管的 fake6 流量进 dummy 自然丢弃」。
+- NetProxy / sing-ebpf 引用（确认，grep 钉住版）：NetProxy dfa0788 没有 fake6，也没有任何生成 ICMP/ICMPv6 不可达的代码
+  （`src/` 无 unreachable/prohibit/blackhole）；sing-ebpf 57b271b 唯一的 ICMP 程序 `native/icmp_echo_reply.bpf.c` 只把
+  FakeIP 目的的 echo request（:344 type 128）改写成 echo reply（:431 type 129），不产生目的不可达；`runtime/localnet_restore.go`:37
+  的 `RTN_UNREACHABLE` 是 route_localnet 恢复记录，不承载流量。无可对照的上游行为。
+- 理由：
+  1. 回 ICMPv6 只能三种做法，都不可取：(a) 在 concord6 egress/BPF 里造 ICMPv6 dest-unreach —— 违反 Q6（上游程序逐文件照搬、
+     不为 fake6 改）；(b) ip6tables `REJECT` —— 项目禁用 iptables；(c) 把假默认路由换成 `unreachable` 类型 —— connect() 立即
+     ENETUNREACH 虽然快，但 fake6 的前提（应用看到可用的 IPv6 路由，如 bionic 对 2000:: 的 UDP connect 探测）随之失效（推断），
+     等于关掉 fake6。
+  2. 实际影响小（推断）：缺省 `FAKE6_PREFER=ipv4`（`fd00:c0c0::1`，ULA），按 RFC 6724 ULA 源对全局目的地输给 IPv4，双栈站点走
+     IPv4，不会进 concord6；会进 concord6 又被放行的只有纯 IPv6 目的地，这类目的地在无真实 IPv6 的网络上本来就不通，差别只是
+     失败快慢。`FAKE6_PREFER=ipv6` 时应用优先 IPv6，放行流量受影响更明显，属用户主动选择。
+- 方案（留给后续，不在本轮做）：`files/scripts/settings.def`:106-107 `IPV6_FAKE` 注释「IPv6 the core would not get fails fast
+  and apps fall back to IPv4」是 kited 时代（ip6tables 兜底）的说法，现与行为不符，应改成「放行的 IPv6 会超时，双栈站点在
+  FAKE6_PREFER=ipv4 下本就走 IPv4」；改 settings.def 要同步 `tests/entries/golden.txt` 的 settings.def 哈希（含 tests/entries.sh
+  set_ini 派生行），单独一个小提交、跑含 build 的 run。面板「虚拟 IPv6」说明如有同样措辞一并改（待查）。
+- 不改代码，无新单测。
