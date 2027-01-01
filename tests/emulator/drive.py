@@ -470,7 +470,16 @@ def main():
     # the TC filter counters around each request, and the same request from three contexts: the
     # static curl (no netd fwmark), toybox nc (bionic: netd marks the socket like an app's), and an
     # app (Chrome, VIEW intent). Nothing here changes a result; it all goes to takeover-diag.txt.
-    takeover_diag(host, hip)
+    # A diagnostic must not cost the items after it: an exception (adb timeout, a probe thread that
+    # never returns) is written to takeover-diag-error.txt and the run goes on.
+    try:
+        takeover_diag(host, hip)
+    except Exception as e:  # noqa: BLE001 - diagnostics only
+        import traceback
+        save("takeover-diag-error.txt", f"{type(e).__name__}: {e}\n{traceback.format_exc()}")
+        log("DIAG takeover_diag raised", repr(e))
+    finally:
+        sh("rm -f /data/local/tmp/chrome-command-line")
 
     # ---------------------------------------------------------------- S1-3 mode
     mres = []
