@@ -407,6 +407,38 @@ bpffs pin（`/sys/fs/bpf/concord_kited`）**按定案 Q9 不清理**，重启后
 | S1-18 | 工具 → 网络 → 上游 DNS 地址（P1） | 清空保存；再填 `256.1.1.1` | 清空后确定可点、应用成功，settings.ini `DNS_UPSTREAMS=""`，`run/providers/kite-bypass.txt` 只剩保留网段（无 /32）；核心 DNS 仍能解析（打开网页）；`256.1.1.1` 确定禁用 | `grep DNS_UPSTREAMS /data/adb/concord/settings.ini`；`grep -c /32 /data/adb/concord/run/providers/kite-bypass.txt` |
 | S1-19 | 工具 → 网络 → 数据面（本机与共享共用）→ UDP 分片 / FakeIP ICMP（P2） | UDP 分片开→关；FakeIP ICMP 选「本机回应」再改回「关闭」 | 每次 toast 含应用结果；UDP 分片开时生成配置有 udp-fragment 为 true；FakeIP ICMP=reply 本构建预期 eBPF 入站启动失败（`TC eBPF ICMP echo reply is not available in this build`），改回关闭后恢复 | `grep -E 'udp-fragment\|fakeip-icmp' /data/adb/concord/run/profile.gen.yaml`；核心日志 |
 
+## 8b. CI 模拟器近真机测试（`.github/workflows/emulator.yml`，r28 第 0 项）
+
+**决定**：另起独立 workflow（dispatch，或推到 `wip/ci/*-emu*`），在 ubuntu-24.04（x86_64，KVM）上用
+reactivecircus/android-emulator-runner 起 `google_apis` x86_64 AVD（API 34 = GKI 6.1 带 BTF，主测；API 30 = 5.4 无
+vmlinux BTF，continue-on-error 观察老内核），`adb root` 后按模块管理器约定装模块、`service.sh` 起 concordd，由
+`tests/emulator/drive.py` 经 adb forward 调面板 API（X-Token）与核心控制器逐项跑 §8a 和 Q-G，产物为结果表、logcat、
+dmesg / avc、`tc filter`、`/sys/fs/bpf`、模块日志、生成配置（secret 打码）。**不**改 release.yml 的七个 job。
+
+**理由 / 依据（probe run 53142884904，确认）**：
+- arm64 runner（ubuntu-24.04-arm）没有 `/dev/kvm`，跑不了 arm64 AVD；x86 宿主上的 arm64 AVD 不再受支持。
+- x86_64 AVD 虽注册了 ndk_translation 的 arm64 binfmt_misc，但静态 aarch64 程序（bins.lock 的 qjs）段错误（exit 139，
+  API 30 与 34 相同）——它只翻译走 bionic 动态链接的应用进程。所以发货的 aarch64 二进制在模拟器里跑不起来。
+- 因此模拟器用 **x86_64 构建**：concordd、核心（同一 `xtask build-core`，`TARGET=x86_64-unknown-linux-musl`，eBPF 对象
+  `AYA_BPF_TARGET_ARCH=x86_64`）、qjs / curl 取 bins.lock 同版本的 x86_64 发布物（sha256 于 2027-01-01 取得并钉死）、
+  gidrun 用 `tests/emulator/gidrun`（Rust，与 224 字节 aarch64 原件同样三个系统调用）。customize.sh 的 arm64 检查由垫片
+  以 `ARCH=arm64` 绕过。测的是同一份源码在 x86_64 上的行为，不是发货的字节。
+- 没有 Magisk / KernelSU：`/data/adb/modules/*/service.sh` 不会被系统执行，驱动自己执行一次；rootAVD 可补但 CI 中
+  需改 ramdisk、冷启动不稳，暂不引入（推断，首版不做）。
+
+**模拟器覆盖不了的（与真机差异）**：
+| 项 | 原因 |
+|---|---|
+| S1-13 开机自启 | 无模块管理器的 late_start service |
+| S1-15 KernelSU 页按钮 | 无 KernelSU 管理器加载 webroot |
+| S1-12 升级 | 无发布版本可升级（不打 tag / 不发版） |
+| S1-17 应用失败 toast | 面板 UI 行为，由 tests/panel e2e 覆盖 |
+| 厂商内核差异 | AVD 是 Google GKI（6.1 / 5.4）；厂商补丁、厂商 SELinux 策略、netd 版本、真实 Wi-Fi/蜂窝/热点网卡（AVD 只有 wlan0/虚拟 radio）、rmnet、共享网络（热点 / USB）都不在 |
+| aarch64 字节 | 见上，测 x86_64 构建；aarch64 特有问题（JIT、对齐、BPF 验证器在 arm64 的差异）仍需真机 |
+| §1a–§8 的内核项 | FRA_FWMASK、netd cgroup 钩子、kill -9 回收、多用户等只做到日志/状态采集，结论仍以真机为准 |
+
+结果表：每次运行的 `emulator-api<N>` 产物里 `results.md`（PASS / FAIL / SKIP + 说明），也写进该 job 的 Summary。
+
 ## 9. 记录表（每台机一份，填完贴回 handoff / PR）
 
 | 项 | 机型 / Android / 内核 / root 方案 | 结果（通过 / 失败 / 不适用） | 关键输出或报错（含 avc） | 日志 |
