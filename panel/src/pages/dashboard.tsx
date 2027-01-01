@@ -1,5 +1,5 @@
 import { useState } from 'preact/hooks';
-import { type WifiPolicyStatus, post } from '../api';
+import { applyFailed, type WifiPolicyStatus, post } from '../api';
 import { setCoreMode as setMode } from '../api';
 import {
   orderedGroups,
@@ -269,7 +269,9 @@ function ProfileCard() {
   const update = async () => {
     if (!cur) return;
     const r = await run('正在更新配置', () => post('profile_update', { id: cur.id }));
-    if (r?.ok) toast(r.apply?.message || '已更新', 'success');
+    // the update of the current profile is applied: an apply that failed is an error, as on the
+    // profiles page (applyToast)
+    if (r?.ok) toast(r.apply?.message || (applyFailed(r.apply) ? '应用失败' : '已更新'), applyFailed(r.apply) ? 'error' : 'success');
     refreshProfiles();
   };
   return (

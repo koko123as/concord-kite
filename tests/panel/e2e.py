@@ -346,6 +346,15 @@ def main():
         check(wait_for(lambda: page.locator(".profile-item", has_text="Pasted").count() == 0), "profiles: delete (profile_delete)")
         idle()
         shot("06b-profiles")
+        # S1 F2: the dashboard's profile card update says when applying the update failed (it
+        # used to say success), as the profiles page does
+        flag("apply.fail")
+        tab("仪表盘")
+        page.locator(".card [aria-label='更新']").first.click()
+        check(wait_for(lambda: page.locator(".banner.error", has_text="生成配置失败").count() > 0), "dashboard: profile update whose apply failed is an error")
+        idle()
+        flag("apply.fail", False)
+        tab("配置")
 
         # ------------------------------------------------------------ tools: requests / rules / resources / logs
         tab("工具")
