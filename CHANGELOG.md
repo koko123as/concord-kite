@@ -2,6 +2,9 @@
 
 ## 未发布（r10 之后）
 
+### DNS
+- IPv6 开着（`EBPF_LOCAL_IPV6` / `EBPF_SHARED_IPV6` / IPv6 选项）且 DNS 为 fake-ip、配置没写 `fake-ip-range6` 时，生成的配置自动补 `fake-ip-range6: fc00::/18`，只有 IPv6 的网站也能拿到假地址并按域名分流；配置里自己写的段照用。自动段避开虚拟 IPv6 地址（`fd00:c0c0::1`、`2001:db8:c0c0::1`、手填的 `FAKE6`）和 eBPF 重定向前缀 `fd53:696e:672d::/48`。NetProxy 默认 DNS 为「仅 IPv4」，不需要此项。
+
 ### 面板
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。
 

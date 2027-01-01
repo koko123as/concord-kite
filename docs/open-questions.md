@@ -423,3 +423,24 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - N1-b：方案③。决定：gen 生成时按 NetProxy inbound/ebpf.go:29-31 查 EBPF_LOCAL_CGROUP_PATH（非空须以 / 开头且本机数据平面为 cgroup，空数据平面按 :95-100 视为 socket_assign），报原文「本机 cgroup 路径必须为绝对路径且使用 cgroup 数据平面」；面板 API 不查（该键面板不能编辑）；不改 settings.def。实现 settings.rs `validate_ebpf_for_gen`，gen.rs `eb_check_settings`。
 - d6：决定：面板保存设置时，若改到 regen 键，先把写入套到候选 settings 文件、完整生成并跑核心 `concord -t --android`，失败不保存并返回错误。参考 NetProxy 保存流程 host/config.go:169-197（候选临时文件 → validateInboundTree = Prepare + `sing-box check`，config_validation.go:20-41、lifecycle_process.go:32-40 → 才 rename）。理由：单键合法的值仍可能让生成（Root/分应用冲突、cgroup 路径）或核心失败，以前会先保存再 apply 失败，settings.ini 与运行配置不一致。只改非 regen 键不检查（生成不读它们）。检查期间 gen 不改 run/mode.json、已存在的 kite-bypass.txt 不重写（推断无其他依赖 settings 的副作用）。
 - d7：决定：EBPF_LOCAL_INCLUDE_ANDROID_USER 每项 0..=42948（(2³²−2−99999)/100000，sing-box protocol/ebpf/config.go:181-185），超出报 `invalid include-android-user: <值>`（docs/ebpf-config.md:115）；非整数仍报 kite 文本；面板 API 与 gen 都查；应用名单「用户ID:包名」≤21473 不变（§109）。
+
+## C3：IPv6 FakeIP 段自动补（c3，用户 2027-01-02 批准）
+
+- 决定：核心说 IPv6（gen 的 `ipv6`：`IPV6` 选项或启用路径的 `EBPF_LOCAL_IPV6` / `EBPF_SHARED_IPV6`）、`dns.enhanced-mode: fake-ip`、
+  DNS 没关、配置没写 `fake-ip-range6`（缺省、空串或 null）时，gen 在 `dns` 末尾补 `fake-ip-range6: fc00::/18`；
+  配置自己写的段照用。候选 `fc00::/18`、`fc00:4000::/18`、`fc00:8000::/18`、`fc00:c000::/18`，取第一个不与
+  `fd00:c0c0::1`、`2001:db8:c0c0::1`（IPV6_FAKE 两种地址）、`fd53:696e:672d::/48`（eBPF v6 重定向候选
+  `config.rs` REDIRECT_IPV6_CANDIDATES）及 listener 自己的 `local.fake6`（FAKE6 手填）重叠的。
+  实现 `native/concordd/src/gen.rs` `auto_fake_ip_range6` / `AUTO_FAKE_IP_RANGE6`。
+- 与 listener 的配合：kite-ebpf 监听的 FakeIP v6 段就取同一个 `dns.fake-ip-range6`（core-patches 0002
+  `ParseEnv::fake_ip_v6`），FakeIP 段按 sing-box `fakeIPForceInterceptRequired`（action_policy.rs）强制接管，
+  先于含 `fc00::/7` 的 kite-bypass 规则集；`validate_fake6` 拒绝落在段内的 `local.fake6`，所以自动段避开它。
+- NetProxy 引用：dfa0788 `src/defaults/config/singbox/config.json`:49 `"strategy": "ipv4_only"`，默认 DNS 无 fakeip 服务器，
+  从不回 AAAA（不需要 v6 池）。concord 7305c41 `crates/config/src/keys.rs`:416 `fake-ip-range6` 缺省为空，
+  `dns.rs`:589-593 只在 ipv6 开时读它。
+- 理由（偏离 NetProxy）：kite 保留 IPv6 接管（EBPF_LOCAL_IPV6 默认 1、IPV6_FAKE），fake-ip 模式下没有 v6 池则
+  只有 IPv6 的站点拿不到假地址、无法按域名分流；`fc00::/18` 是 mihomo 文档示例值（推断：RFC 6724 下 fc00::/7
+  目的地址优先级 3 低于 IPv4 的 35，双栈站点仍优先 IPv4，与 `FAKE6_PREFER=ipv4` 的意图一致）。
+- 单测：`c3_gen_adds_fake_ip_range6_with_ipv6_and_fake_ip`、`c3_gen_keeps_the_profiles_own_fake_ip_range6`、
+  `c3_auto_range_avoids_fake6_and_redirect_prefixes`；tests/gen/golden 中 25 个 IPv6 + fake-ip 用例的 `dns` 补该键
+  （`full-ipv6-paths-off` 不变）。

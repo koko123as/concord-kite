@@ -338,6 +338,60 @@ fn target_names(cfg: &Map) -> Vec<String> {
     n
 }
 
+/// C3 (user approved, 2027-01-02): the IPv6 FakeIP pool gen adds when the core speaks IPv6, the DNS
+/// is fake-ip and the profile names no `fake-ip-range6` (the core's default is empty: no AAAA fake
+/// addresses, so an IPv6-only site had no fake answer for the kite-ebpf listener to take). The first
+/// candidate is mihomo's documented example; the others are only there for a FAKE6 the user put inside
+/// it. The listener reads the same `dns.fake-ip-range6` (core-patches 0002 `ParseEnv::fake_ip_v6`) and
+/// force-intercepts it ahead of the kite-bypass rule set (which holds fc00::/7).
+///
+/// Deviation from NetProxy: its default sing-box DNS is `"strategy": "ipv4_only"` (dfa0788
+/// src/defaults/config/singbox/config.json:49) with no fakeip server, so it never answers AAAA;
+/// kite keeps IPv6 (EBPF_LOCAL_IPV6 / IPV6_FAKE) and so needs a v6 pool. A profile's own
+/// `fake-ip-range6` always wins.
+pub const AUTO_FAKE_IP_RANGE6: &[&str] = &["fc00::/18", "fc00:4000::/18", "fc00:8000::/18", "fc00:c000::/18"];
+
+/// What the automatic v6 pool never overlaps: IPV6_FAKE's addresses (settings.rs FAKE6_ULA and the
+/// FAKE6_PREFER=ipv6 one) and the eBPF redirect prefixes (core-ebpf config.rs REDIRECT_IPV6_CANDIDATES,
+/// both inside fd53:696e:672d::/48); the listener's own FAKE6 is checked on top (inbound.rs
+/// validate_fake6 refuses a fake6 inside the FakeIP range).
+pub const AUTO_FAKE_IP_RANGE6_AVOID: &[&str] = &["fd00:c0c0::1/128", "2001:db8:c0c0::1/128", "fd53:696e:672d::/48"];
+
+fn v6_prefix(s: &str) -> Option<(u128, u8)> {
+    let (a, l) = s.split_once('/').unwrap_or((s, "128"));
+    let a: std::net::Ipv6Addr = a.trim().parse().ok()?;
+    let l: u8 = l.trim().parse().ok().filter(|l| *l <= 128)?;
+    Some((u128::from(a), l))
+}
+
+fn v6_overlap(a: (u128, u8), b: (u128, u8)) -> bool {
+    let l = a.1.min(b.1);
+    let mask = if l == 0 { 0 } else { u128::MAX << (128 - u32::from(l)) };
+    a.0 & mask == b.0 & mask
+}
+
+/// The `fake-ip-range6` gen adds to `dns` (AUTO_FAKE_IP_RANGE6), or None: IPv6 off, DNS off or not
+/// fake-ip, or the profile names its own range.
+fn auto_fake_ip_range6(dns: &Map, v6: bool, fake6: Option<&str>) -> Option<&'static str> {
+    if !v6 || matches!(dns.get("enable"), Some(Value::Bool(false))) {
+        return None;
+    }
+    if dns.get("enhanced-mode").and_then(Value::as_str) != Some("fake-ip") {
+        return None;
+    }
+    match dns.get("fake-ip-range6") {
+        None | Some(Value::Null) => {}
+        Some(Value::Str(s)) if s.trim().is_empty() => {}
+        Some(_) => return None,
+    }
+    let mut avoid: Vec<(u128, u8)> = AUTO_FAKE_IP_RANGE6_AVOID.iter().copied().filter_map(v6_prefix).collect();
+    avoid.extend(fake6.and_then(v6_prefix));
+    AUTO_FAKE_IP_RANGE6.iter().copied().find(|c| match v6_prefix(c) {
+        Some(c) => !avoid.iter().any(|a| v6_overlap(c, *a)),
+        None => false,
+    })
+}
+
 /// Inputs of build() besides the parameters.
 pub struct Sources<'a> {
     /// consumed: a 50 000-node profile is not copied
@@ -452,6 +506,12 @@ pub fn build(p: &Params, src: Sources) -> R<String> {
             d
         }
     };
+    // C3: the v6 FakeIP pool the core and the kite-ebpf listener read (dns.fake-ip-range6)
+    let mut dns = dns;
+    let fake6 = p.ebpf.get("local").and_then(|l| l.get("fake6")).and_then(Value::as_str);
+    if let Some(r) = auto_fake_ip_range6(&dns, v6, fake6) {
+        dns.insert("fake-ip-range6", Value::str(r));
+    }
     let enable = |on: bool| {
         let mut m = Map::new();
         m.insert("enable", Value::Bool(on));
@@ -1760,5 +1820,113 @@ mod tests {
         assert_eq!(json::compact(&v), r#"{"a":1}"#);
         let v = parse("{a: 1, b: [x]}", "x").unwrap();
         assert_eq!(json::compact(&v), r#"{"a":1,"b":["x"]}"#);
+    }
+
+    // ---- C3: the automatic IPv6 FakeIP pool (dns.fake-ip-range6)
+
+    fn c3_params(ipv6: bool, fake6: Option<&str>) -> Params {
+        let mut local = Map::new();
+        if let Some(f) = fake6 {
+            local.insert("fake6", Value::str(f));
+        }
+        let mut l = Map::new();
+        l.insert("local", Value::Obj(local));
+        Params {
+            mode: "nodes".into(),
+            log_level: String::new(),
+            ipv6,
+            sniffer: true,
+            sub_dns: false,
+            no_sub_dns: false,
+            dns_port: 1153.0,
+            controller_port: 9090.0,
+            probe_port: 0.0,
+            routing_mark: 0.0,
+            secret: "t".into(),
+            ebpf: Value::Obj(l),
+        }
+    }
+
+    fn c3_dns(p: &Params, tpl_dns: &str) -> Value {
+        let base = parse(r#"{"proxies": [], "rules": ["MATCH,DIRECT"]}"#, "base").unwrap();
+        let tpl = parse(&format!(r#"{{"dns": {tpl_dns}}}"#), "template").unwrap();
+        let text = build(p, Sources { base, tpl: &tpl, dns_src: None, rules: None }).unwrap();
+        parse(&text, "out").unwrap().get("dns").cloned().unwrap()
+    }
+
+    fn c3_map(v: &str) -> Map {
+        parse(v, "dns").unwrap().as_obj().cloned().unwrap()
+    }
+
+    /// Upstream: concord 7305c41 crates/config/src/keys.rs:416 (`fake-ip-range6` defaults to ""),
+    /// crates/config/src/dns.rs:589-593 (the v6 range is read only with ipv6 on) and :610-620
+    /// (`fake_ip_ranges`); NetProxy dfa0788 src/defaults/config/singbox/config.json:49
+    /// (`"strategy": "ipv4_only"`, the deviation documented on AUTO_FAKE_IP_RANGE6).
+    #[test]
+    fn c3_gen_adds_fake_ip_range6_with_ipv6_and_fake_ip() {
+        let fake = r#"{"enable": true, "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16", "nameserver": ["1.1.1.1"]}"#;
+        let d = c3_dns(&c3_params(true, None), fake);
+        assert_eq!(d.get("fake-ip-range6").and_then(Value::as_str), Some("fc00::/18"));
+        assert_eq!(d.get("fake-ip-range").and_then(Value::as_str), Some("198.18.0.1/16"));
+        assert_eq!(d.get("ipv6"), Some(&Value::Bool(true)));
+        // IPv6 off: nothing added (the core drops fake-ip-range6 then anyway, dns.rs:591)
+        let d = c3_dns(&c3_params(false, None), fake);
+        assert_eq!(d.get("fake-ip-range6"), None);
+        // redir-host (the core's default enhanced-mode, keys.rs:414): no pool
+        let d = c3_dns(
+            &c3_params(true, None),
+            r#"{"enable": true, "enhanced-mode": "redir-host", "nameserver": ["1.1.1.1"]}"#,
+        );
+        assert_eq!(d.get("fake-ip-range6"), None);
+    }
+
+    /// Upstream: concord 7305c41 crates/config/src/dns.rs:273-285 (`fake_ip_range`: the profile's own
+    /// non-empty range is what the core reads); NetProxy dfa0788 src/defaults/config/singbox/config.json:49.
+    #[test]
+    fn c3_gen_keeps_the_profiles_own_fake_ip_range6() {
+        let own = r#"{"enable": true, "enhanced-mode": "fake-ip", "fake-ip-range6": "fdfe:dcba::/64", "nameserver": ["1.1.1.1"]}"#;
+        let d = c3_dns(&c3_params(true, None), own);
+        assert_eq!(d.get("fake-ip-range6").and_then(Value::as_str), Some("fdfe:dcba::/64"));
+        // an empty one is the core's "none" (keys.rs:416, dns.rs:274): filled
+        let m = c3_map(r#"{"enhanced-mode": "fake-ip", "fake-ip-range6": ""}"#);
+        assert_eq!(auto_fake_ip_range6(&m, true, None), Some("fc00::/18"));
+        let m = c3_map(r#"{"enhanced-mode": "fake-ip", "fake-ip-range6": null}"#);
+        assert_eq!(auto_fake_ip_range6(&m, true, None), Some("fc00::/18"));
+        // DNS switched off: left alone
+        let m = c3_map(r#"{"enable": false, "enhanced-mode": "fake-ip"}"#);
+        assert_eq!(auto_fake_ip_range6(&m, true, None), None);
+    }
+
+    /// Upstream: sing-box e04d310 protocol/ebpf/inbound.go redirectIPv6Candidates (kite core-ebpf
+    /// config.rs:650 REDIRECT_IPV6_CANDIDATES, both in fd53:696e:672d::/48) and kite
+    /// core-ebpf/config/src/inbound.rs:145-153 validate_fake6 (local.fake6 inside the FakeIP v6 range is
+    /// refused); NetProxy dfa0788 src/defaults/config/singbox/config.json:49 (no v6 pool upstream).
+    #[test]
+    fn c3_auto_range_avoids_fake6_and_redirect_prefixes() {
+        let all: Vec<(u128, u8)> = AUTO_FAKE_IP_RANGE6.iter().map(|c| v6_prefix(c).unwrap()).collect();
+        for (i, c) in all.iter().enumerate() {
+            assert_eq!(c.1, 18, "{}", AUTO_FAKE_IP_RANGE6[i]);
+            for a in AUTO_FAKE_IP_RANGE6_AVOID {
+                assert!(!v6_overlap(*c, v6_prefix(a).unwrap()), "{} overlaps {a}", AUTO_FAKE_IP_RANGE6[i]);
+            }
+            for r in ["fd53:696e:672d:626f::/64", "fd53:696e:672d:6270::/64", "fd00:c0c0::1", "2001:db8:c0c0::1"] {
+                assert!(!v6_overlap(*c, v6_prefix(r).unwrap()), "{} overlaps {r}", AUTO_FAKE_IP_RANGE6[i]);
+            }
+            for (j, d) in all.iter().enumerate() {
+                assert!(i == j || !v6_overlap(*c, *d), "candidates {i} and {j} overlap");
+            }
+        }
+        let m = c3_map(r#"{"enhanced-mode": "fake-ip"}"#);
+        // the FAKE6 the listener carries (local.fake6) moves the pool off it
+        assert_eq!(auto_fake_ip_range6(&m, true, Some("fd00:c0c0::1")), Some("fc00::/18"));
+        assert_eq!(auto_fake_ip_range6(&m, true, Some("fc00::5")), Some("fc00:4000::/18"));
+        assert_eq!(auto_fake_ip_range6(&m, true, Some("fc00:4000::1")), Some("fc00::/18"));
+        let d = c3_dns(
+            &c3_params(true, Some("fc00:12::1")),
+            r#"{"enable": true, "enhanced-mode": "fake-ip", "nameserver": ["1.1.1.1"]}"#,
+        );
+        assert_eq!(d.get("fake-ip-range6").and_then(Value::as_str), Some("fc00:4000::/18"));
+        assert!(v6_overlap(v6_prefix("fc00::/7").unwrap(), v6_prefix("fc00::/18").unwrap()));
+        assert!(!v6_overlap(v6_prefix("fc00::/18").unwrap(), v6_prefix("fc00:4000::/18").unwrap()));
     }
 }

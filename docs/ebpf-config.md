@@ -168,7 +168,7 @@ listener 工厂构造 `type: ebpf` 时按此顺序执行，第一条错误即整
 9. network；端口容量先 local 后 shared
 10. 没有网络管理扩展点 → `missing network manager`（concord 里 = engine hooks 未安装，§9）
 11. local 启用但自身防回环注册表未准备 → `eBPF self-bypass sockets were not prepared`（socket 注册钩子，§9）
-12. tc-priority 0 → 1；从 concord `dns.fake-ip-range` / `dns.fake-ip-range6` 读 FakeIP v4 / v6 段（核心差异：来源字段名）
+12. tc-priority 0 → 1；从 concord `dns.fake-ip-range` / `dns.fake-ip-range6` 读 FakeIP v4 / v6 段（核心差异：来源字段名）；concordd gen 在 IPv6 + fake-ip 且配置未写 `fake-ip-range6` 时补 `fc00::/18`（C3，docs/open-questions.md）
 13. `normalizeFakeIPPrefixes` → `validateFakeIPICMP`（无 FakeIP 段 → `fakeip-icmp=reply requires a FakeIP range to be configured (dns.fake-ip-range)`；local socket_assign 或任一 shared → 通过；local=cgroup 且 shared 未启用 → cgroup 专门报错；其余 → 通用报错）
 14. （kite）`local.fake6` 校验（§5）
 15. `warnBypassPortConflicts`：bypass-port 含 53 时按三种 dns-mode 各一条 WARN，不报错
