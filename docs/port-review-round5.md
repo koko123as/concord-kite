@@ -4727,3 +4727,14 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - CHANGELOG 新开「未发布（r10 之后）」节（确认），不影响 r10 说明抽段（release-notes.sh 只取 `## r10`）。
 ### 结论
 - **8b5d8e4：过**（确认）→ 入批 75（r10 之后的第一批）。
+
+## §246 审查：放回的配置监听器仍起不来时停核心（origin/fix/audit-listener-state @bdf54ee，基于 4f7dcae）（非作者审）
+- 引用核对（确认，对照 NetProxy dfa0788 / sing-box e04d310）：`config_transaction.go:337-359` rollbackConfigApply → `:361` restoreConfigApply（affectedRuntime && WasRunning 时调 configRestoreReload = `lifecycle.go:417` reloadConfigSnapshot）；reloadTransaction `lifecycle.go:360-390` 失败同样进 rollbackConfigApply。sing-box `cmd_run.go:202-206` 重载后 `create` 出错直接 `return createErr`（进程退出），所以 reloadConfigSnapshot 走 `!ProcessRunning → startCore`，startCore 就绪失败 → `failServiceStart`（`lifecycle.go:604-630`：terminate、state=failed）。commit 中的调用链与行号均准确。
+- 实现（确认，代码）：`put_back_checked` 在 put_back 前取日志 mark，只有 HTTP 200/204（`PUT_BACK_OK`）才再读 `listener_faults_since`；`stop_if_still_faulty` 停核心、重写 run/last_error 为放回后的故障、答复行加尾。apply / rollback 仍 rc 2，reload 仍 rc 1；reload 把「同一份配置」再放回一次，等同 NetProxy 恢复同一快照。放回未被接受（HTTP 非 2xx / 无答复）时保持旧行为（核心留着），与 NetProxy「恢复失败只报错」一致（推断：NetProxy 该分支状态由 restoreReloadState 写 failed，concord 不写，属既有差异，不阻断）。
+- 副作用（确认）：kitecn.rs:120、updater.rs:210 调 reload 不看 rc，现在放回仍故障时会留下停止的核心——与 NetProxy 启动失败结局一致，是本分支的目的，不算回归。
+- 测试（确认，读码）：tests/service.rs 新增 apply / rollback / reload 三个「放回仍故障 → 核心停、last_error、再 start 能起」用例 + reload 放回成功保留核心用例；替身 stub.rs:538-544 的 `204ebpf` 队列已存在；不在 golden 记录内，不影响现有 transcript。未删/跳测试。
+- 文档（确认）：open-questions.md Q-G ⑤ 记「决定 + NetProxy 引用 + 理由」；CHANGELOG 未发布节一行。
+- CI（确认）：dispatch run 53184949843（bdf54ee）**GREEN**。
+- 合并提示：service.rs 与 fix/audit-life-stop-timeout（§252）同文件，二者都改 stop_core 周边；fb53d68 改 stop_core 返回值的话，这里 `self.stop_core();` 需随之处理（见 §252）。
+### 结论
+- **bdf54ee：可合**（确认）。
