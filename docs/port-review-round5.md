@@ -4811,3 +4811,25 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 范围（确认）：分支头已是 5683283（Go errno 文本，Q1 新提交），不在本节；作为 Q1 产物另审。
 ### 结论
 - **6fe7be0：可合**（确认；放行条件：batch76 run 53189574893 或 5683283 的完整 run GREEN，二者任一绿即可证明 6fe7be0 完整作业通过）。integ 若要合到 5683283，需等 Q1 产物审查。
+
+## CI 覆盖提示（确认，release.yml）
+- `jobs=concordd` 只跑 `cargo test --release --bins` 与 `--tests --no-run`（release.yml:498-499）；tests/gen.rs 金样、tests/service.rs、tests/daemon.rs 等集成测试只在 **build** 作业「Integration tests (cargo, against the packed concordd)」（:674-686）里跑。§252 就是 concordd 绿、build 红。凡改 concordd 行为或 tests/gen/golden 的分支，放行前必须有含 build 作业的 run（jobs=all 或 concordd+build）GREEN。
+
+## §254 审查：Q3 三个小分支（基于 4f7dcae）（非作者审）
+### fix/a7-start-fault-wait @51ca01d（A7）
+- 上游核对（确认）：NetProxy dfa0788 `internal/host/lifecycle.go:23` serviceReadyTimeout = 30s；`:247-251` 启动后立刻 waitForServiceReady；`lifecycle_process.go:97` `context.WithTimeout(ctx, timeout)` 从调用时起算。本分支 START_FAULT_WAIT 10→30 s，截止时间改为「核心拉起时刻 + 30 s」（`spawned` 在控制端口等待循环之前取），与上游起算点一致。决定 + 引用 + 理由写进 open-questions.md 与代码注释，单测 `start_fault_wait_is_netproxys_service_ready_timeout` 注上游行号。
+- 影响（推断）：只在核心迟迟不打 `[INFO] started` 时多等；不改停超时（未碰 §252 的 stop 代码，但同为 service.rs，hunk 相邻于 :434-492，integ 合并留意）。
+- CI：run 53190044065 jobs=concordd **success**；build（tests/service.rs 的 start 用例）未跑。
+- **结论：可合**（确认；放行条件：含 build 的 run GREEN）。
+### fix/c6-store-fake-ip @1358c35（C6）
+- 上游核对（确认）：NetProxy dfa0788 `src/defaults/config/singbox/config.json:6` 只有 `cache_file.enabled`，无 `store_fakeip`；`tests/module_scripts_test.sh:70-72` 默认配置出现 `store_fakeip` 即失败。concord 7305c41 keys.rs:490 默认 false 不在本地上游克隆里（推断，按作者引用）。gen `profile_section()` 改 false，两份模板同改，28 份金样只改该行；单测注上游行号。
+- 代价（推断，作者已记）：核心重启后旧假地址失映射，受 fake-ip TTL 限制为数秒级；Android 应用若自缓存 DNS 更久会短暂失败。可接受，与 NetProxy 同。
+- 冲突（确认）：金样与 §253（删 bypass-mark）、§255（加 fake-ip-range6）改同一批文件不同行，预计自动合并；合后以 build 作业的 gen 金样测试为准。
+- CI：run 53190146805 jobs=concordd 审查时 in_progress；金样测试需 build 作业。
+- **结论：可合**（确认；放行条件：含 build 的 run GREEN）。
+### fix/panel-local-plane-unused @ce46294（api.ts localPlaneSetting）
+- 内容（确认）：删 `localPlaneSetting`，tools.tsx 的 `LocalPlaneState` 直接比 `lp.setting`。理由（concordd 自 b3 报迁移后的值、面板与 concordd 同包）成立。
+- **问题（确认）：与 §251 fix/panel-overflow 直接冲突且部分过时**——9722a7f 已把 `LocalPlaneState` 整个删掉并去掉 tools.tsx 的 import，本分支改的正是被删的那几行；CHANGELOG 新行还写着「『cgroup 接管状态』直接比对 setting，显示不变」，与 §251 删行矛盾；另 CHANGELOG 该行前多一空行，把「### 面板」列表断开。
+- 需改：在 panel-overflow（按 §251 改完后）之上重做，只删 api.ts 的 `localPlaneSetting` 与 `LocalPlaneStatus` 注释里的引用，CHANGELOG 一行（去掉「cgroup 接管状态」那半句、去掉空行）；或直接并入 panel-overflow 的修改提交。
+- CI：run 53190198671 jobs=panel **success**（对当前内容）。
+- **结论：需改**（确认）——需在 panel-overflow 之后重做。
