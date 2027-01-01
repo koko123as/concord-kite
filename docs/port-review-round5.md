@@ -4768,3 +4768,13 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 合并提示：docs/ebpf-config.md、CHANGELOG 与 §250 fakeip、§253 cgroup-mark-fallback 同文件；gen.rs、settings.def、MIGRATION.md 与 §253 同文件（cgroup 分支改 golden，integ 合后若 golden 含 kite-bypass 正文需重生，推断 golden 只记 profile yaml、不含 kite-bypass.txt，合后以 CI 为准）。
 ### 结论
 - **6ddf8ea：可合**（确认）。
+
+## §250 审查：扩展 listener 只拿 DNS 在用的 FakeIP 段（origin/fix/audit-config-fakeip @6c6870e，基于 4f7dcae）（非作者审）
+- 上游核对（确认）：sing-box e04d310 `protocol/ebpf/inbound.go:369-375` FakeIP 前缀只来自 `dnsTransportManager.FakeIP()` 的 store（`FakeIPRanges()`），没有 fakeip transport 就为空，随后 `normalizeFakeIPPrefixes` / `validateFakeIPICMP`。补丁 0002 新 `listener_fake_ip_ranges` 以 `dns.enable && enhanced-mode == FakeIp` 为前提、再取 `DnsConfig::fake_ip_ranges(ipv6)`，对应「DNS 实际建池」；旧代码直接读带默认值 198.18.0.1/16 的 `fake_ip_range`，redir-host / normal 下也给出段，是偏离。
+- 无法本地核对的部分（推断）：concord 核心源码（`crates/dns/src/build.rs` 建池条件、`DnsConfig::fake_ip_ranges` 签名）不在 /workspace/work/up；以 CI 为准——补丁能应用、能编译且新单测通过即说明签名与 `general.ipv6` 在 load_raw 作用域内可用。
+- 行为影响（确认，读码）：gen.rs:1146-1147 在 `EBPF_FAKEIP_ICMP=reply` 时不看 DNS 模式照写 `fakeip-icmp: reply`；合入后 redir-host + reply 的组合会在 listener 构造时报 `fakeip-icmp=reply requires a FakeIP range…`（listener 故障，叠加 §246 会停核心）。这与 sing-box / NetProxy 一致（NetProxy `internal/inbound/ebpf.go:21-22` 只校验取值，不看 DNS 模式），默认 off，不阻断；**跟进建议**（非本分支）：gen 在 fake-ip 以外模式遇到 reply 时提前报错或 WARN，并进 C5 一类的生成期校验。
+- 与 Q2（C3 自动补 fake-ip-range6）的配合（推断）：v6 段现在还需顶层 `ipv6` 与 `dns.ipv6` 同开；C3 自动补段时要同时满足这两项，否则补了也不会传给 listener——Q2 审查时核对。
+- 测试 / CI（确认）：补丁内单测 `listener_fake_ip_ranges_follow_the_running_pools`（双池、dns.ipv6 关、redir-host、normal、默认模式、DNS 关）注上游 inbound.go:369-375；release.yml 新增 core-ebpf-ext 步骤「Core patch unit tests (0002 FakeIP ranges)」。run 53186681211（6c6870e）**GREEN**，jobs：core success、core-ebpf-ext success（含新步骤 success），其余按 dispatch 选择 skipped（补丁不涉 concordd / panel，可接受）。
+- 合并提示：release.yml 与其他分支无冲突；docs/ebpf-config.md、CHANGELOG 与 §247/§249/§253 同文件。
+### 结论
+- **6c6870e：可合**（确认；FakeIP ICMP 生成期提前报错记为跟进项，推断）。
