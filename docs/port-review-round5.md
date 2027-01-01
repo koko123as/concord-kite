@@ -4350,3 +4350,11 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 
 ### 结论
 - **b98b701 / 87b1054 / 3372e03：过，无须修**（确认）→ 以分支头 3372e03 并入批 60（预跑 jobs=all）。
+
+### 批 60 合入（确认）
+- ck22-m 6d0b7a7 → 3e5bae1（`merge: wip/feat/r28-c2 (3372e03) into batch60`，--no-ff，无冲突）。
+- 首次预跑 wip/ci/m-r28-3 @3e5bae1，jobs=all，run 53129519049：**RED**——core 作业 `cannot update the lock file target/core-src/Cargo.lock because --locked was passed`：core-ebpf-tc 新依赖 core-ebpf-asm 未进 native/core-patches/0005-desktop-tools-install.patch 的 Cargo.lock 段（其余作业已取消）。
+- 机动线补 d18dae0（`fix(core-patches): add core-ebpf-asm to core-ebpf-tc in the 0005 Cargo.lock hunk`，同 dbdd519 先例；后续 hunk 头行数同步，脚本校验 0005 各 hunk 计数一致）。属 §211 清单外的机械修补，记于此。
+- 重跑 run 53129907414 @d18dae0：七作业全 success，VERDICT: GREEN（第 2 轮）。
+- 推送：integrate/ebpf 6d0b7a7 → d18dae0（快进，只推一次）；integrate/ebpf 自身 run 53132536012（pull_request，推送时进行中）。
+- 提醒各编码线：tc/ext 等被核心引用的 crate 加依赖时，须同步 0005 补丁的 Cargo.lock 段；快通道不跑 core 作业时发现不了。下一节 §212（待审：c1 d5339b1）。
