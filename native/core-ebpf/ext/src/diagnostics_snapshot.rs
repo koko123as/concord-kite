@@ -99,14 +99,14 @@
 //! - C1 with a running cgroup backend (not closed) its snapshot (`core_ebpf_tc::cgroup_diagnostics`
 //!   CD1–CD6) sets `local.cgroup_attach_mode` and the `udp` cleanup / userspace cleanup / storage
 //!   / time modes, state, recovery mode, map pressure, network generation, release observer,
-//!   fallback reason and program (diagnostics_snapshot.go:100-116); a closed or absent backend
+//!   fallback reason and program (diagnostics_snapshot.go:102-118); a closed or absent backend
 //!   sets none of them, so a cgroup listener without an attached backend still reads
 //!   `needs_attention` (`deriveDiagnosticsState`).
 //! - C2 a local cgroup listener with a running backend lists the cgroup path as a `local`
 //!   attachment with mechanism `cgroup` (:157-165).
 //! - C3 the local bypass rule-set scope reports a `cgroup` backend state while a cgroup backend is
-//!   published (:286-288).
-//! - The `cgroup.` selections (:101) stay absent: decision in `core_ebpf_tc::cgroup_diagnostics`.
+//!   published (:294-296).
+//! - The `cgroup.` selections (:103) stay absent: decision in `core_ebpf_tc::cgroup_diagnostics`.
 //!
 //! Not wired yet (left at their zero value until their owners report them):
 //! - the `cgroup.` selections (:103; decision in `core_ebpf_tc::cgroup_diagnostics`);
@@ -305,7 +305,7 @@ pub fn tc_status(tc: &TcDiagnostics) -> EbpfTcStatus {
     }
 }
 
-/// C1–C3: diagnostics_snapshot.go:100-116, :157-165 with the cgroup backend's snapshot
+/// C1–C3: diagnostics_snapshot.go:102-118, :157-165 with the cgroup backend's snapshot
 /// (`core_ebpf_tc::cgroup_diagnostics`); nothing from a closed or absent backend.
 pub fn apply_cgroup_diagnostics(
     d: &mut EbpfRuntimeDiagnostics,
@@ -356,7 +356,7 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeV
             d.self_bypass = self_bypass_diagnostics(self_bypass);
         }
     }
-    // C1-C3: :100-116 and :157-165
+    // C1-C3: :102-118 and :157-165
     apply_cgroup_diagnostics(&mut d, spec, view.cgroup.as_ref(), &mut view.attachments);
     if d.shared.enabled {
         d.shared.data_plane = spec.shared.as_str().to_string();
@@ -574,14 +574,14 @@ pub struct RuntimeParts {
     pub shared_reconcile_failures: u64,
     /// C1: the cgroup backend's snapshot (None without a backend)
     pub cgroup: Option<CgroupDiagnostics>,
-    /// C3: `runtime.cgroupBackend != nil` (:286-288)
+    /// C3: `runtime.cgroupBackend != nil` (:294-296)
     pub cgroup_backend: bool,
 }
 
 /// S13: diagnostics_snapshot.go:125, 152-156 (attachments of the TC and shared data planes, TC
 /// first), :283-310 (rule-set scopes and the backends they report) and :558/:565 (the monitored
 /// default interface); the local scope also reports `cgroup` while a cgroup backend is published
-/// (:286-288, C3).
+/// (:294-296, C3).
 pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socket_assign: bool) -> RuntimeView {
     let mut attachments = parts.tc_attachments.unwrap_or_default();
     attachments.extend(parts.shared_attachments.unwrap_or_default());
@@ -590,7 +590,7 @@ pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socke
     if local_socket_assign && parts.tc_backend {
         local_backends.push("TC");
     }
-    // C3: diagnostics_snapshot.go:286-288
+    // C3: diagnostics_snapshot.go:294-296
     if parts.cgroup_backend {
         local_backends.push("cgroup");
     }
@@ -823,7 +823,7 @@ mod tests {
         }
     }
 
-    /// C1, C2 — diagnostics_snapshot.go:100-116, :157-165: a running cgroup backend makes a local
+    /// C1, C2 — diagnostics_snapshot.go:102-118, :157-165: a running cgroup backend makes a local
     /// cgroup listener normal; a closed one leaves it needing attention with nothing applied.
     #[test]
     fn c1_c2_cgroup_backend_diagnostics() {
@@ -855,7 +855,7 @@ mod tests {
         assert_eq!(d.udp.state, "release_notification");
     }
 
-    /// C3 — diagnostics_snapshot.go:286-288
+    /// C3 — diagnostics_snapshot.go:294-296
     #[test]
     fn c3_local_scope_reports_the_cgroup_backend() {
         let parts = RuntimeParts { cgroup_backend: true, ..Default::default() };
