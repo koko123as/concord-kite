@@ -250,6 +250,28 @@ fn mk_privileged_counts_on_this_kernel() {
         }
     };
     assert_eq!(counts, BTreeMap::from([(hash_id, 37)]));
+    // LRUHash, the other type the counter stands for (map_count.go:70-72 kernelCountSupported; upstream
+    // map_count_integration_test.go covers Hash only): the kernel's LRU update / delete paths move the
+    // same per-cpu elem_count (htab_lru_map_update_elem / htab_lru_map_delete_elem, Linux 6.6+). A
+    // capacity far above the 37 entries keeps the common LRU from evicting while other CPUs hold free
+    // nodes, so the count is exact.
+    let lru = MapFd::create(map_type::LRU_HASH, 4, 4, 4096, 0).expect("lru");
+    for k in 0u32..37 {
+        lru.update(&k, &k, 0).expect("lru update");
+    }
+    let lru_id = id(&lru);
+    assert_eq!(
+        ProdRuntimeKernel.kernel_map_counts(&[hash_id, lru_id]),
+        Ok(BTreeMap::from([(hash_id, 37), (lru_id, 37)])),
+        "LRUHash counted by the kernel like Hash"
+    );
+    lru.update(&7u32, &70u32, 0).expect("lru overwrite");
+    lru.delete(&0u32).expect("lru delete");
+    assert_eq!(
+        ProdRuntimeKernel.kernel_map_counts(&[lru_id]),
+        Ok(BTreeMap::from([(lru_id, 36)])),
+        "an LRU overwrite keeps the count, a delete lowers it"
+    );
     // BPF_F_NO_PREALLOC LPM trie (8-byte key) and an Array: no elem_count, no record
     let lpm = MapFd::create(map_type::LPM_TRIE, 8, 4, 64, 1).expect("lpm");
     let mut key = [0u8; 8];
