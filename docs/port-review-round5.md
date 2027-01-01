@@ -4696,3 +4696,11 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 需修 N1（确认，文档，非阻断）：ARCHITECTURE.md:95（「eBPF 程序由 native/core-ebpf/build.rs … 或经 CORE_EBPF_BPF_OBJ 传入」）与 :246（core 任务「eBPF 对象先单独编好经 CORE_EBPF_BPF_OBJ 传入…core-ebpf 任务编库与 eBPF 对象…含嵌入对象的栈检查」）仍写旧流程，下一提交改为 ebpf-progs / CORE_EBPF_TC_OBJ_DIR。
 ### 结论
 - **2430c23 / 4790485 / 20bc3c9：过**（确认）→ 入批 74；N1 随后补（可同批）。
+
+## §243 审查：c3 ⑦ self-bypass 槽回收（origin/wip/feat/r30-c3-selfbypass @e6f6527，基于 3c50ffb）（非作者审，§240 开项）
+- 结论复核（确认）：核心补丁 0002 `crates/engine/src/ext.rs` 构建 listener 只有一处：`factory.build` → 紧接 `initialize()` → `start()`（0002 patch :794-799），reconcile 先 close 规格变了 / 被删的旧 listener（:742、:768）；`EbpfListener::initialize` 失败即 close（listener.rs:328-337，注释对应 sing-box lifecycle scope），`start` 失败即 close（:339-343）；close → close_resources → `network().clear`。factory.rs:102-115 在 `prepare_self_bypass` 之后只剩不失败的 `EbpfListener::new`。故本仓无上游 box.go:261-272 那种「已建未启」窗口，不接 `close_unclaimed` 成立。
+- 残留差异（确认，c3 已写明）：钩子卸载失败时 tracker 留槽且已 claim，下次构建报 already configured 直到 ebpfcleanup 重试成功；`close_unclaimed` 不碰已 claim 的 tracker，接上也不改变——与上游同（上游 CloseUnclaimed 同样跳过已 claim）。
+- 测试（确认）：socket_hook.rs 三个单测用独立 `NetworkSelfBypass::default()` 槽（不碰共享 `network()`），覆盖 set 拒第二个 / 同一个可重复、clear 后可 set、close_unclaimed 关闭未 claim 并清槽、已 claim 不动、陈旧 tracker 不能 claim。预跑 run 53165314945（jobs=core-ebpf-ext）审时 PENDING。
+- 文档（确认）：docs/ebpf-config.md 新条按「决定 + 参考 + 理由」写，引用行号与代码一致。
+### 结论
+- **e6f6527：过**（确认）→ 入批 74（⑦ 关项：核心已等价回收）。
