@@ -129,6 +129,10 @@ def main():
         page.on("pageerror", lambda e: console_errors.append(f"pageerror: {e}"))
         page.on("response", on_response)
         page.on("requestfailed", lambda r: failed_requests.append((r.method, r.url, r.failure)))
+        # every concordd API call the panel makes (method, url), for the "backend has it, the
+        # panel does not ask" checks (docs/interface-sweep.md §5)
+        api_requests = []
+        page.on("request", lambda r: api_requests.append((r.method, r.url)) if "/cgi-bin/api?" in r.url else None)
         # no exit address lookup at all since b3 (exitip.rs deleted); the browser never asks an IP
         # service itself either: any request to one from the page is a failure
         page.route("https://ipinfo.io/**", lambda route: (failed_requests.append(("GET", route.request.url, "browser asked ipinfo.io")), route.abort()))
@@ -758,6 +762,18 @@ def main():
         page.locator(".seg", has_text="面板").click()
         page.wait_for_timeout(600)
         back()
+        # §5 decision: the eBPF diagnosis asks only the default scope's readable report, as
+        # NetProxy's manager does (ConfigRepository.kt:86-89 ebpfStatus(mode = "configured"), no
+        # raw; its only caller InboundRepository.kt:96); a=ebpf_diag's scope / raw=1 stay for the
+        # command line. The core's real pre-check is not run here: the answer is a stand-in.
+        ebpf_route = re.compile(r"/cgi-bin/api\?a=ebpf_diag")
+        page.route(ebpf_route, lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True, "text": "e2e eBPF pre-check report"})))
+        open_tool("eBPF 诊断")
+        check(wait_for(lambda: page.locator("pre.diag-text", has_text="e2e eBPF pre-check report").count() > 0), "ebpf diag: the readable report is shown")
+        diag_urls = [u for m, u in api_requests if "a=ebpf_diag" in u]
+        check(bool(diag_urls) and all(re.search(r"a=ebpf_diag(&|$)", u) and "scope=" not in u and "raw=" not in u for u in diag_urls), f"ebpf diag: default scope, readable text only, no scope / raw=1 ({diag_urls})")
+        page.unroute(ebpf_route)
+        back()
         open_tool("关于")
         page.wait_for_selector("text=CONTROLLER_PORT")  # (TPROXY_PORT retired in b3)
         shot("22-about")
@@ -813,6 +829,12 @@ def main():
             shot("41-wide-proxies")
 
         page.wait_for_timeout(500)
+        # §5 decision: the panel never reads GET a=mode (it shows the core's mode from GET /configs
+        # and the default mode from status.wifiPolicy), as NetProxy's manager never reads GET
+        # /api/v1/mode (only ServiceRepository.kt:49-52 PUT; the dashboard shows the status'
+        # outbound mode, DashboardSnapshotReducer.kt:24-25); POST a=mode switches it
+        mode_gets = [u for m, u in api_requests if m == "GET" and re.search(r"[?&]a=mode(&|$)", u)]
+        check(not mode_gets and any(m == "POST" and "a=mode" in u for m, u in api_requests), f"mode: the panel only POSTs a=mode, never GETs it ({mode_gets[:3]})")
         check(expected["wrong-token"] == 1, "network: exactly one 401 (the wrong password)")
         check(sorted(expected["504"]) == ["core", "diag"], f"network: the provoked time limit answers only ({expected['504']})")
         check(not bad_responses, "network: no unexpected 4xx/5xx" + ("" if not bad_responses else ": " + "; ".join(bad_responses[:8])))
