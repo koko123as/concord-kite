@@ -260,6 +260,9 @@ def main():
         # (the exit address following the selected node, its failure and retry went with a=exitip)
         tab("仪表盘")
         check(not ctl(lambda c: c.get("p", "").startswith("/ebpf")), "dashboard: the core's GET /ebpf is never asked (kited-era state gone)")
+        # §5 decision: clash.ts getEbpf / getVersion deleted (no page used them); the version comes
+        # from concordd's status (工具 → 关于), the eBPF view from a=ebpf_diag
+        check(not ctl(lambda c: c.get("p", "") == "/version"), "dashboard: the core's GET /version is never asked (version from a=status)")
         check("ipinfo.io" not in json.dumps(failed_requests), "dashboard: the browser never asks an IP service itself")
 
         # ------------------------------------------------------------ profiles
