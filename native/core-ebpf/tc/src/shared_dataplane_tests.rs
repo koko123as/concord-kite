@@ -130,6 +130,8 @@ impl SharedRewriteKernel for K {
 
 #[derive(Default)]
 struct Be {
+    /// SH3: what the backend reports as a kernel-runtime owner.
+    resources: crate::runtime_resources::RuntimeResources,
     log: Log,
     closed: bool,
     rebuild: bool,
@@ -190,6 +192,9 @@ impl SharedRewriteBackendOps for Be {
     }
     fn icmp_program_fd(&self) -> i32 {
         13
+    }
+    fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        self.resources.clone()
     }
 }
 
@@ -665,4 +670,28 @@ fn d23_backend_state() {
     let rt = SharedRewriteRuntime { kernel: k, plane: p };
     assert_eq!(rt.state(), (false, true));
     assert_eq!(rt.attachment_diagnostics().unwrap().len(), 1);
+}
+
+/// SH3 — diagnostics_api.go:90-92 `shared.sharedBackendInstance()`; runtime_resources.go:112-114:
+/// the data plane reports its backend's resources, and nothing while it has no backend (Go's nil
+/// owner) or after close drops it.
+#[test]
+fn sh3_plane_reports_its_backend_resources() {
+    use crate::runtime_resources::{RuntimeProgram, RuntimeResources};
+    use crate::shared_rewrite::SharedKernelRuntime;
+    let (mut k, mut p, _) = setup(&[("eth0", 5)]);
+    let marker = RuntimeResources {
+        programs: vec![RuntimeProgram { id: 7, name: "sb_share_in".into(), program_type: 3, map_ids: vec![] }],
+        ..Default::default()
+    };
+    let rt = SharedRewriteRuntime { kernel: k, plane: p };
+    assert_eq!(SharedKernelRuntime::runtime_resources(&rt), RuntimeResources::default(), "no backend yet");
+    let SharedRewriteRuntime { kernel, plane } = rt;
+    (k, p) = (kernel, plane);
+    p.reconcile(&mut k, &names(&["eth0"]), &host()).unwrap();
+    p.backend.as_mut().unwrap().resources = marker.clone();
+    let mut rt = SharedRewriteRuntime { kernel: k, plane: p };
+    assert_eq!(SharedKernelRuntime::runtime_resources(&rt), marker);
+    SharedKernelRuntime::close(&mut rt).unwrap();
+    assert_eq!(SharedKernelRuntime::runtime_resources(&rt), RuntimeResources::default(), "closed");
 }

@@ -892,3 +892,27 @@ fn bl16_bypass_cidr_count() {
     assert_eq!(b.bypass_cidr_count(), (2, 0));
     drop(h);
 }
+
+/// SH4 — shared_network_backend.go:287 `runtimeState.mapMetadata = mapMetadataFromOverrides(..)`,
+/// :355 (the fallback bypass tries as configured policy); runtime_resources.go:118: the runtime
+/// keeps the metadata it was loaded with and reports every map by C name; without loaded
+/// classifiers it reports no program.
+#[test]
+fn sh4_aya_runtime_keeps_the_loaded_metadata() {
+    use crate::owner_resources::RuntimeInfos;
+    let i = SharedMapInputs { force_ipv4: 1, ..Default::default() };
+    let plan = shared_maps_plan(&i);
+    let names: Vec<&str> = plan.maps.keys().map(String::as_str).collect();
+    let rt = AyaSharedRuntime::from_maps(null_fds(&names), &plan.maps, None).expect("all maps");
+    assert!(rt.map_metadata().is_empty(), "nothing recorded before the load sets it");
+    let rt = rt.with_map_metadata(shared_map_metadata(&i));
+    let md = rt.map_metadata();
+    assert_eq!(md, shared_map_metadata(&i));
+    assert_eq!(md["shared_bypass_ipv4"], MapMetadata::CONFIGURED_POLICY);
+    assert_eq!(md["shared_force4"], MapMetadata::CONFIGURED_POLICY);
+    let infos = rt.runtime_infos();
+    assert!(infos.programs.is_empty());
+    let mut reported: Vec<&str> = infos.maps.iter().map(|(n, _)| n.as_str()).collect();
+    reported.sort_unstable();
+    assert_eq!(reported, names);
+}

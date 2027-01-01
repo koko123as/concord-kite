@@ -23,6 +23,10 @@
 //! | CG1 | the cgroup backend with a runtime reports its programs (a slot without a program is Go's nil) and maps, each map with the runtime's metadata for its C name (`cgroup_map_metadata`, recorded when the maps are created) | runtime_resources.go:104-108; cgroup_maps.go:152 |
 //! | CG2 | a closed cgroup backend (no runtime) reports nothing, no error | runtime_resources.go:106 |
 //! | CG3 | the cgroup backend is a kernel-runtime owner (`cgroupBackendInstance()`) | diagnostics_api.go:83; kernel_runtime_adapter.go:14-16 |
+//! | SH1 | the shared packet-rewrite backend with a runtime reports its programs and maps, each map with the runtime's metadata for its C name (`shared_map_metadata`: the overrides' plus the fallback bypass tries as configured policy), under the backend's lock; the ICMP echo-reply part adds nothing (never loaded, as RT6) | runtime_resources.go:111-122; shared_network_backend.go:276-287, 344-356 |
+//! | SH2 | a closed shared backend (no runtime) reports nothing, no error | runtime_resources.go:117 |
+//! | SH3 | the shared data plane: its backend's resources (`sharedBackendInstance()`), nothing without a backend | diagnostics_api.go:90-92; runtime_resources.go:112-114 |
+//! | SH4 | the aya shared runtime keeps `runtimeState.mapMetadata` as loaded (`shared_map_metadata` of its inputs) and reports only loaded programs | shared_network_backend.go:287, 355; runtime_resources.go:118 |
 //!
 //! Decisions (参考 + 理由):
 //! - The Go runtime keeps `programs` as an index-addressed slice with nils; here the runtime's
@@ -70,6 +74,15 @@ pub fn runtime_owner_resources<R: RuntimeInfos>(runtime: Option<&R>) -> RuntimeR
     if let Some(runtime) = runtime {
         add_owner_infos(&mut r, runtime.runtime_infos(), &runtime.map_metadata());
     }
+    r
+}
+
+/// SH1/SH2: runtime_resources.go:111-122 past `b.access`: the runtime's programs and maps with
+/// its metadata, then `merge(b.icmpEchoReply.RuntimeResources())`, which is always empty here
+/// (RT6: this port never loads the ICMP echo-reply backend).
+pub fn shared_owner_resources<R: RuntimeInfos>(runtime: Option<&R>) -> RuntimeResources {
+    let mut r = runtime_owner_resources(runtime);
+    r.merge(RuntimeResources::default());
     r
 }
 

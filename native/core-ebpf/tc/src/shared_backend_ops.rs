@@ -477,9 +477,16 @@ impl<R> SharedBackendRef<R> {
     }
 }
 
+impl<R: crate::owner_resources::RuntimeInfos> SharedRewriteBackend<R> {
+    /// SH1/SH2: runtime_resources.go:111-122 (the caller holds `b.access`).
+    pub fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        crate::owner_resources::shared_owner_resources(self.runtime.as_ref())
+    }
+}
+
 impl<R> SharedRewriteBackendOps for SharedBackendRef<R>
 where
-    R: SharedLoadedRuntime + SharedFlowRuntime + Send + 'static,
+    R: SharedLoadedRuntime + SharedFlowRuntime + crate::owner_resources::RuntimeInfos + Send + 'static,
 {
     fn update_host_addresses(&mut self, host: &[std::net::IpAddr]) -> Result<(), TcError> {
         SharedRewriteBackendOps::update_host_addresses(&mut *self.lock(), host)
@@ -519,6 +526,10 @@ where
     }
     fn flow_backend(&self) -> Option<std::sync::Arc<dyn SharedFlowBackend>> {
         Some(self.0.clone())
+    }
+    /// SH1: under the backend's lock (`b.access.RLock()`).
+    fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        self.lock().runtime_resources()
     }
 }
 

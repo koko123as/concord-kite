@@ -86,6 +86,11 @@ pub trait SharedRewriteBackendOps {
     fn flow_backend(&self) -> Option<std::sync::Arc<dyn crate::shared_backend_ops::SharedFlowBackend>> {
         None
     }
+    /// SH1 ([`crate::owner_resources`]): runtime_resources.go:111-122 `RuntimeResources`; a
+    /// backend without kernel objects to report (the test doubles) reports nothing.
+    fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        Default::default()
+    }
 }
 
 /// `SharedPacketRewriteHooks` (api.go:289-294). `prepare_backend` returning `None` is a missing
