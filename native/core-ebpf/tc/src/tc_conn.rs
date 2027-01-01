@@ -22,6 +22,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// The map value and path a TC packet's assignment is read as (re-exported for ext, B1d).
 pub use core_ebpf_abi::tc::{TcAssignValue, PATH_SHARED};
@@ -64,13 +65,27 @@ impl AssignmentLookupCounters {
     }
 }
 
-/// `inbound.tcpWarnings` and `inbound.udpWarnings.{packetInfo, originalDestination}`
-/// (warning_limiter.go:126-131; inbound.go:104).
+/// `inbound.tcpWarnings` and `inbound.udpWarnings` (warning_limiter.go:126-131; inbound.go:104-105):
+/// the listener's one set, shared by its TC and cgroup paths (tc_connection.go, inbound_connection.go)
+/// and read for `Recovery.LastError` (diagnostics_snapshot.go:180-185, e04d310). Each limiter is its
+/// own `Arc` so the cgroup path holds the same one.
 #[derive(Debug, Default)]
 pub struct TcConnWarnings {
-    pub tcp: WarningLimiter,
-    pub packet_info: WarningLimiter,
-    pub original_destination: WarningLimiter,
+    pub tcp: Arc<WarningLimiter>,
+    pub packet_info: Arc<WarningLimiter>,
+    pub original_destination: Arc<WarningLimiter>,
+    /// `udpWarnings.cleanup` (tc_connection.go:216, :368)
+    pub cleanup: Arc<WarningLimiter>,
+    /// `udpWarnings.replySocketCapacity` (tc_connection.go:325)
+    pub reply_socket_capacity: Arc<WarningLimiter>,
+}
+
+impl TcConnWarnings {
+    /// diagnostics_snapshot.go:181-185: `tcpWarnings`, then `udpWarnings.{packetInfo,
+    /// originalDestination, cleanup, replySocketCapacity}`, the order `Recovery.LastError` walks.
+    pub fn limiters(&self) -> [&WarningLimiter; 5] {
+        [&*self.tcp, &*self.packet_info, &*self.original_destination, &*self.cleanup, &*self.reply_socket_capacity]
+    }
 }
 
 /// The `commonEBPF.TCBackend` calls `newTCConnection` and `prepareTCPacket` make.

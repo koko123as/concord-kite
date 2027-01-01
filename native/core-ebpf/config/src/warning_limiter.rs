@@ -138,6 +138,44 @@ impl WarningLimiter {
     }
 }
 
+/// One limiter's [`WarningLimiter::last`] as an option: `None` before anything was recorded.
+pub type RecordedWarning = Option<(String, Instant)>;
+
+impl WarningLimiter {
+    /// [`WarningLimiter::last`] as a [`RecordedWarning`].
+    pub fn recorded(&self) -> RecordedWarning {
+        let (message, at) = self.last();
+        at.map(|at| (message, at))
+    }
+}
+
+/// diagnostics_snapshot.go:193-203 (e04d310): the running pick replaced only by a strictly newer
+/// record (`at.After(lastErrorAt)`), so on a tie the limiter listed first keeps it.
+pub fn newer_warning(pick: RecordedWarning, candidate: RecordedWarning) -> RecordedWarning {
+    match (pick, candidate) {
+        (Some(p), Some(c)) => Some(if c.1 > p.1 { c } else { p }),
+        (None, c) => c,
+        (p, None) => p,
+    }
+}
+
+/// diagnostics_snapshot.go:171-203 (e04d310): the newest record over `limiters`, walked in order.
+pub fn newest_warning<'a>(limiters: impl IntoIterator<Item = &'a WarningLimiter>) -> RecordedWarning {
+    limiters.into_iter().fold(None, |pick, limiter| newer_warning(pick, limiter.recorded()))
+}
+
+/// diagnostics_snapshot.go:199-206 (e04d310): `Recovery.LastError` / `LastErrorAt` from the newest
+/// record; with none both stay unset (Go's "" and nil). The limiters keep a monotonic [`Instant`],
+/// turned into wall-clock time by subtracting its age from now (decision: Go keeps `time.Now()`,
+/// whose wall clock reads the same up to clock steps in between).
+pub fn apply_last_error(recovery: &mut crate::runtime_diagnostics::EbpfRecoveryStatus, newest: RecordedWarning) {
+    let Some((message, at)) = newest else { return };
+    let age = Instant::now().saturating_duration_since(at);
+    let wall = std::time::SystemTime::now().checked_sub(age).unwrap_or(std::time::UNIX_EPOCH);
+    recovery.last_error = message;
+    recovery.last_error_at = Some(crate::runtime_diagnostics::Timestamp::from_system_time(wall));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,5 +330,56 @@ mod tests {
         limiter.error_context("b", |l| lines.push(l));
         limiter.warn_at(Instant::now() + WARNING_INTERVAL, "c", |l| lines.push(l));
         assert_eq!(lines, ["a", "c (1 similar warnings suppressed)"]);
+    }
+    // diagnostics_test.go:643-652 TestDiagnosticsLastErrorPicksTheMostRecentAcrossCategories:
+    // the newer record wins whatever the limiter's position.
+    #[test]
+    fn newest_warning_picks_the_most_recent_across_limiters() {
+        let (topology, policy) = (WarningLimiter::default(), WarningLimiter::default());
+        let now = Instant::now();
+        topology.record(now - Duration::from_secs(60), "older: topology issue");
+        policy.record(now, "newer: policy issue");
+        assert_eq!(newest_warning([&topology, &policy]), Some(("newer: policy issue".into(), now)));
+        assert_eq!(newest_warning([&policy, &topology]), Some(("newer: policy issue".into(), now)));
+    }
+
+    // diagnostics_snapshot.go:199 `at.After(lastErrorAt)`: a tie keeps the earlier limiter, an
+    // unrecorded limiter (zero time) never wins, and none recorded gives nothing.
+    #[test]
+    fn newest_warning_tie_keeps_the_first_and_skips_unrecorded() {
+        let (a, b, empty) = (WarningLimiter::default(), WarningLimiter::default(), WarningLimiter::default());
+        let now = Instant::now();
+        a.record(now, "a");
+        b.record(now, "b");
+        assert_eq!(newest_warning([&empty, &a, &b]), Some(("a".into(), now)));
+        assert_eq!(newest_warning([&empty]), None);
+        assert_eq!(newest_warning(std::iter::empty()), None);
+    }
+
+    // diagnostics_snapshot.go:193-203: the shared packet-rewrite limiters are walked after the
+    // listener's, so a later pick only replaces an earlier one when strictly newer.
+    #[test]
+    fn newer_warning_replaces_only_when_strictly_newer() {
+        let now = Instant::now();
+        let old = Some(("old".to_string(), now - Duration::from_secs(1)));
+        let new = Some(("new".to_string(), now));
+        assert_eq!(newer_warning(old.clone(), new.clone()), new);
+        assert_eq!(newer_warning(new.clone(), old.clone()), new);
+        assert_eq!(newer_warning(new.clone(), Some(("tie".into(), now))), new);
+        assert_eq!(newer_warning(None, old.clone()), old);
+        assert_eq!(newer_warning(old.clone(), None), old);
+    }
+
+    // diagnostics_snapshot.go:199-206: the pick sets LastError and LastErrorAt; nothing recorded
+    // leaves both unset.
+    #[test]
+    fn apply_last_error_sets_both_fields_or_neither() {
+        let mut r = crate::runtime_diagnostics::EbpfRecoveryStatus::default();
+        apply_last_error(&mut r, None);
+        assert_eq!((r.last_error.as_str(), r.last_error_at.is_none()), ("", true));
+        apply_last_error(&mut r, Some(("boom".into(), Instant::now())));
+        assert_eq!(r.last_error, "boom");
+        let at = r.last_error_at.expect("LastErrorAt set").0;
+        assert!(at.ends_with('Z') && at.starts_with("20"), "wall-clock RFC3339 time: {at}");
     }
 }
