@@ -4757,3 +4757,14 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - CI（确认）：run 53185123787（4a27c17）**GREEN**。
 ### 结论
 - **4a27c17：可合**（确认）。
+
+## §249 审查：kite-bypass 不含私有目的网段（origin/fix/audit-config-bypass-private @6ddf8ea = 30a2c54 + 6ddf8ea，基于 4f7dcae）（非作者审）
+- 上游核对（确认）：sing-box e04d310 `protocol/ebpf/action_policy.go:102-116` eBPFPrivateDestinationPrefixes 13 项与 gen.rs 注释逐项一致；`:141-142`（local）、`:166-167`（shared）appendDestinationPolicy 以各路 BypassPrivateAddress 为条件。NetProxy dfa0788 `src/defaults/inbound/android.json:21-22,30-31` 两路 `bypass_private_address: true`、`bypass_rule_set: ["geoip/cn"]`，没有额外的私有网段规则集。引用准确。
+- 问题复核（确认）：kite-bypass 是两路 bypass-rule-set 的固定第一项（gen.rs:1086-1087），旧 body 含 RESERVED4/6 全部私有前缀，`EBPF_*_BYPASS_PRIVATE_ADDRESS=0` 因此无效。
+- 实现（确认）：只在 `kite_providers` 过滤，判定为「条目被某私有前缀包含」（`p.bits() <= e.bits() && p.contains(e.addr())`），保留 192.0.0.0/24、240.0.0.0/4、100::/64、2001:db8::/32 与 DNS_UPSTREAMS（即便上游是私有地址，如 10.0.0.53，仍写入——DNS 上游直连是 kite-bypass 本来的目的）。settings.def 两张表未改；全仓 RESERVED4/6 仅 kite_providers 消费（settings.rs:850 只是注释），无其他路径受影响。
+- 默认行为（确认）：settings.def:193、:226 两开关默认 1，core 侧按同一 13 项放行，默认用户结果不变；只有关掉开关的用户行为改变，这正是修复点。
+- 测试（确认，读码）：新单测 `gen_bypass_private_off_is_not_undone_by_kite_bypass`（逐行对 13 项断言不被包含、DNS 上游照写、开关 0 时 listener 仍写 false 并引用 kite-bypass）；4 个旧单测的期望改动登记在 tests/MIGRATION.md（未删测试）。单测注上游 文件:行号。
+- CI（确认）：run 53187241689（6ddf8ea）**GREEN**。
+- 合并提示：docs/ebpf-config.md、CHANGELOG 与 §250 fakeip、§253 cgroup-mark-fallback 同文件；gen.rs、settings.def、MIGRATION.md 与 §253 同文件（cgroup 分支改 golden，integ 合后若 golden 含 kite-bypass 正文需重生，推断 golden 只记 profile yaml、不含 kite-bypass.txt，合后以 CI 为准）。
+### 结论
+- **6ddf8ea：可合**（确认）。
