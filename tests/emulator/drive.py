@@ -16,6 +16,7 @@ server, reached from the device through adb reverse)."""
 import http.server
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -302,11 +303,39 @@ def main():
     record("eBPF: TC programs attached after the start (socket_assign)", "PASS" if tc_on else "FAIL", "see ebpf-state.txt" if tc_on else f"no bpf filter; core: {' | '.join(listener_errors(rlog)) or rlog[-300:]}")
 
     # ---------------------------------------------------------------- traffic through the local path
+    # The static curl has no resolver on Android (no /etc/resolv.conf; fetch.rs resolves over DoH for
+    # the same reason), so the name is resolved here on the runner and handed over with --resolve: the
+    # request still carries the host name (the core sniffs it as the Host header). /connections only
+    # lists live connections, so the download is rate-limited to stay open while it is polled.
     sh("cp /data/adb/concord/bin/curl /data/local/tmp/ecurl; chmod 755 /data/local/tmp/ecurl")
-    rc, o = sh("su 2000 /data/local/tmp/ecurl -s -m 15 -o /dev/null -w '%{http_code}' http://connectivitycheck.gstatic.com/generate_204", timeout=40)
-    conns = wait(lambda: (lambda c: c if "connectivitycheck" in json.dumps(c) else None)(ctl("GET", "/connections")[1]), 10, 1)
+    host = "speed.cloudflare.com"
+    try:
+        hip = socket.getaddrinfo(host, 80, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+    except OSError as e:
+        hip = ""
+        log(f"resolve {host} on the runner: {e}")
+    sh("rm -f /data/local/tmp/ecurl.out")
+    if hip:
+        sh(
+            f"su 2000 /data/local/tmp/ecurl -s -m 25 --limit-rate 100k --resolve {host}:80:{hip} -o /dev/null"
+            f" -w '%{{http_code}}' 'http://{host}/__down?bytes=20000000' </dev/null >/data/local/tmp/ecurl.out 2>&1 &"
+        )
+
+    def live(c):
+        hit = [x for x in (c or {}).get("connections") or [] if host in json.dumps(x) or (hip and hip in json.dumps(x))]
+        return hit or None
+
+    conns = wait(lambda: live(ctl("GET", "/connections")[1]), 15, 1) if hip else None
     save("connections.json", json.dumps(ctl("GET", "/connections")[1], indent=1))
-    record("接管: uid 2000 的 HTTP 请求出现在核心 /connections（本机 eBPF 入站）", "PASS" if o.endswith("204") and conns else "FAIL", f"curl={o} seen={bool(conns)}")
+    meta = conns[0].get("metadata", {}) if conns else {}
+    sh("pkill -f /data/local/tmp/ecurl")
+    o = sh("cat /data/local/tmp/ecurl.out")[1].strip()
+    ok = bool(conns) and meta.get("inboundName") == "kite-ebpf"
+    record(
+        "接管: uid 2000 的 HTTP 请求出现在核心 /connections（本机 eBPF 入站）",
+        "PASS" if ok else "FAIL",
+        f"{host}={hip or '?'} seen={bool(conns)} inbound={meta.get('inboundName')} uid={meta.get('uid')} host={meta.get('host')} curl={o or '-'}",
+    )
 
     # ---------------------------------------------------------------- S1-3 mode
     mres = []
@@ -327,7 +356,7 @@ def main():
     c, r = api("groupicon", {"u": f"http://127.0.0.1:{SUB_PORT}/icon.png"})
     record("S1-14 策略组图标", "PASS" if c == 200 else "FAIL", f"{c} {str(r)[:100]}")
 
-    # ---------------------------------------------------------------- S1-7 / S1-8 / S1-18 / S1-19 settings
+    # ---------------------------------------------------------------- S1-7 / S1-8 / N1-N3 settings (N*: emulator-only checks of the panel's newer keys, not §8a items)
     def setting(kv, want_ok=True):
         c, r = api("settings", {}, kv)
         good = (c == 200) == want_ok
@@ -345,7 +374,7 @@ def main():
         items = [setting("EBPF_UDP_FRAGMENT=1")]
         gen = sh(f"grep -c udp-fragment {DIR}/run/profile.gen.yaml")[1]
         items.append(setting("EBPF_UDP_FRAGMENT=0"))
-        record("S1-19 UDP 分片 开→关（生成配置含 udp-fragment）", "PASS" if all(g for g, _ in items) and gen.strip() not in ("", "0") else "FAIL", f"gen count={gen}; " + "; ".join(d for _, d in items))
+        record("N2 UDP 分片 开→关（生成配置含 udp-fragment）", "PASS" if all(g for g, _ in items) and gen.strip() not in ("", "0") else "FAIL", f"gen count={gen}; " + "; ".join(d for _, d in items))
         # the setting is saved and applied (200); this build loads no TC ICMP echo object, so the
         # core refuses the eBPF listener's start (tc prepare_prod.rs ICMP_ECHO_REPLY_UNAVAILABLE),
         # which the option's text says; the refusal is in the core's log
@@ -353,8 +382,8 @@ def main():
         ilog = core_log("concord-fakeip-reply.log", ["ICMP echo reply"], 15)
         hit = [l for l in ilog.splitlines() if "ICMP echo reply" in l]
         setting("EBPF_FAKEIP_ICMP=off")
-        record("S1-19 FakeIP ICMP=reply 被拒（本构建无 ICMP 回应程序）", "PASS" if g and hit else "FAIL", f"{d}; core log: {hit[0] if hit else 'no ICMP echo reply refusal'}")
-    # S1-18 is on wip/feat/r28-s2 (empty DNS_UPSTREAMS); run it when this build takes an empty value
+        record("N3 FakeIP ICMP=reply 被拒（本构建无 ICMP 回应程序）", "PASS" if g and hit else "FAIL", f"{d}; core log: {hit[0] if hit else 'no ICMP echo reply refusal'}")
+    # N1 is on wip/feat/r28-s2 (empty DNS_UPSTREAMS); run it when this build takes an empty value
     ups = ["223.5.5.5", "119.29.29.29", "1.12.12.12"]
     kb_path = sh(f"ls {DIR}/run/providers/kite-bypass* 2>/dev/null | head -1")[1].strip()
     before = [u for u in ups if u in sh(f"cat {kb_path}")[1]]
@@ -363,9 +392,9 @@ def main():
     after = [u for u in ups if u in kb]
     if g:
         # the rule set is still generated (reserved ranges only) and no longer names the upstreams
-        record("S1-18 上游 DNS 清空（P1）", "PASS" if before and not after and kb.strip() else "FAIL", f"{d}; {kb_path}: upstreams before={before} after={after} lines={len(kb.splitlines())}")
+        record("N1 上游 DNS 清空（P1）", "PASS" if before and not after and kb.strip() else "FAIL", f"{d}; {kb_path}: upstreams before={before} after={after} lines={len(kb.splitlines())}")
     else:
-        record("S1-18 上游 DNS 清空（P1）", "SKIP", f"this build refuses it (P1 not merged): {d}")
+        record("N1 上游 DNS 清空（P1）", "SKIP", f"this build refuses it (P1 not merged): {d}")
     setting("DNS_UPSTREAMS=223.5.5.5 119.29.29.29 1.12.12.12")
 
     # ---------------------------------------------------------------- S1-9 access control

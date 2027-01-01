@@ -6,7 +6,7 @@ name: emulator
 # the default branch).
 #   mode=full  (default): build an x86_64 module (concordd, the core with its eBPF objects, qjs,
 #              curl, gidrun), boot an x86_64 AVD, install it the module manager's way, run
-#              tests/emulator/drive.py (§8a S1-1..S1-19, Q-G) and keep logcat / dmesg / eBPF state.
+#              tests/emulator/drive.py (§8a S1-1..S1-17, N1-N3, Q-G) and keep logcat / dmesg / eBPF state.
 #   mode=probe: only what the runners offer (the facts §8b rests on).
 # Why x86_64 builds (probe run 53142884904, 2027-01-01): the arm64 runner has no /dev/kvm, and the
 # x86_64 AVDs' ARM translation (ndk_translation binfmt_misc) segfaults on a static aarch64
