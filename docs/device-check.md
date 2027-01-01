@@ -455,8 +455,9 @@ dmesg / avc、`tc filter`、`/sys/fs/bpf`、模块日志、生成配置（secret
 - `uid=0`：未开进程追踪时核心不带 uid，与上游 lifecycle_start.go:411/452 一致，不是缺陷。
 - `toybox nc as uid 2000` 为 false：nc rc=0、输出为空，`/connections` 轮询（1 秒一次）未看到；可能是短连接在轮询前已
   关闭，也可能 nc 未真正连上（推断，未定位）。它只是诊断项，不计入结果。
-- 本头不含 icmp-follow，所以 S1-19 仍是旧的「reply 被拒」项；icmp-follow 改测 reply 后的 API 34 结果见
-  run 53159418900（S1-19 reply 加载 `sb_icmp_local`、off 后卸下，PASS）。
+- 本头不含 icmp-follow，所以 S1-19 仍是旧的「reply 被拒」项。批 72 的组合（icmp-follow `385dd8d` + RESERVED6
+  `2f98e2a`，`wip/ci/c1-emu-2@b836c0b`）另跑 run 53161859622：API 34 PASS 28 / FAIL 0 / SKIP 4 / KNOWN 1，接管
+  uid 2000 PASS，S1-19 reply 加载 `sb_icmp_local`、核心日志无 ICMP echo reply 错误、改回 off 后卸下，PASS。
 - API 30（5.4）FAIL 12 项都源于 `probe eBPF kernel capabilities: 1 required failure(s)`，listener kite-ebpf 起不来
   （TC 的 `bpf_sk_assign` 缺失），job 为 continue-on-error，run 结论 success。
 
