@@ -383,10 +383,6 @@ pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
 }
 
-pub fn msecs() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
-}
-
 /// The old drivers' set_ini: replace KEY=... (the value as written) or append the line.
 pub fn set_ini(file: &Path, key: &str, val: &str) {
     let t = read(file);
