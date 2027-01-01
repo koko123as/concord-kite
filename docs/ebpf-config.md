@@ -168,7 +168,11 @@ listener 工厂构造 `type: ebpf` 时按此顺序执行，第一条错误即整
 9. network；端口容量先 local 后 shared
 10. 没有网络管理扩展点 → `missing network manager`（concord 里 = engine hooks 未安装，§9）
 11. local 启用但自身防回环注册表未准备 → `eBPF self-bypass sockets were not prepared`（socket 注册钩子，§9）
-12. tc-priority 0 → 1；从 concord `dns.fake-ip-range` / `dns.fake-ip-range6` 读 FakeIP v4 / v6 段（核心差异：来源字段名）
+12. tc-priority 0 → 1；从 concord `dns.fake-ip-range` / `dns.fake-ip-range6` 读 FakeIP v4 / v6 段（核心差异：来源字段名）。只传 DNS 真正在用的假 IP 池：`dns.enable` 且 `enhanced-mode: fake-ip` 时才有；v6 段另需顶层 `ipv6` 与 `dns.ipv6`
+    （concord `crates/dns/src/build.rs` 建池条件、`DnsConfig::fake_ip_ranges`）；redir-host / normal / DNS 关闭时两段都为空。
+    **决定**（fix/audit-config-fakeip，补丁 0002 `listener_fake_ip_ranges`）。**参考**：sing-box e04d310 `protocol/ebpf/inbound.go:369-375`
+    （FakeIP 段只来自 DNS 实际运行的 fakeip transport，没有就为空）。**理由**：`fake-ip-range` 有默认值 198.18.0.1/16，以前 redir-host 下也
+    被当成 FakeIP 段：`fakeip-icmp=reply` 不报 sing-box 的「requires a FakeIP range」而是替不存在的假 IP 回 ping，并把它当强制接管前缀
 13. `normalizeFakeIPPrefixes` → `validateFakeIPICMP`（无 FakeIP 段 → `fakeip-icmp=reply requires a FakeIP range to be configured (dns.fake-ip-range)`；local socket_assign 或任一 shared → 通过；local=cgroup 且 shared 未启用 → cgroup 专门报错；其余 → 通用报错）
 14. （kite）`local.fake6` 校验（§5）
 15. `warnBypassPortConflicts`：bypass-port 含 53 时按三种 dns-mode 各一条 WARN，不报错
