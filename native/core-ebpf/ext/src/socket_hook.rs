@@ -152,3 +152,71 @@ impl SocketHook for SocketHookAdapter {
         network().get().is_some_and(|tracker| tracker.redial_after(err))
     }
 }
+
+/// ⑦ (review §240): the slot's hand-over as route/network_ebpf.go keeps it, on a slot of its own
+/// (not [`network`], which other tests share). Together with the listener's rollbacks
+/// (`EbpfListener::{initialize, start}` close on failure, listener.rs) and the core building a
+/// listener only in `ExtensionListeners::reconcile`, which closes a changed listener before
+/// building its successor and calls initialize right after a successful build, no tracker is left
+/// unclaimed in the slot; see docs/ebpf-config.md「self-bypass 槽的回收」.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_ebpf_selfbypass::memory::MemoryCookieMap;
+    use core_ebpf_selfbypass::{RawSock as SbSock, SelfBypass, SocketCookies};
+
+    struct FdCookie;
+    impl SocketCookies for FdCookie {
+        fn cookie(&self, s: SbSock) -> io::Result<u64> {
+            Ok(s as u64 + 1000)
+        }
+    }
+
+    fn tracker() -> Tracker {
+        let bypass = SelfBypass::new(Box::new(MemoryCookieMap::new(8)), Box::new(FdCookie));
+        Arc::new(SelfBypassHook::new(Arc::new(bypass)))
+    }
+
+    /// SetEBPFSelfBypass refuses a second tracker while one is held; the same one is accepted.
+    #[test]
+    fn set_refuses_a_second_tracker_until_the_first_is_cleared() {
+        let slot = NetworkSelfBypass::default();
+        let (a, b) = (tracker(), tracker());
+        slot.set(a.clone()).unwrap();
+        slot.set(a.clone()).unwrap();
+        let err = slot.set(b.clone()).unwrap_err();
+        assert_eq!(err, "eBPF self-bypass tracker is already configured");
+        // the listener's close_resources: ClearEBPFSelfBypass, then the next build's set succeeds
+        slot.clear(&a);
+        slot.set(b.clone()).unwrap();
+        assert!(slot.get().is_some_and(|t| Arc::ptr_eq(&t, &b)));
+    }
+
+    /// CloseUnclaimedEBPFSelfBypass closes and drops an unclaimed tracker (box.go:261-272, a New
+    /// that failed after PrepareEBPFSelfBypass), so a later set succeeds.
+    #[test]
+    fn close_unclaimed_releases_an_unclaimed_tracker() {
+        let slot = NetworkSelfBypass::default();
+        let (a, b) = (tracker(), tracker());
+        slot.set(a.clone()).unwrap();
+        slot.close_unclaimed().unwrap();
+        assert!(slot.get().is_none());
+        assert!(a.registry().is_closed());
+        slot.set(b).unwrap();
+    }
+
+    /// A claimed tracker belongs to its listener: CloseUnclaimed leaves it (box.go:603-609 runs it
+    /// at Close, after the inbound's own close cleared the slot).
+    #[test]
+    fn close_unclaimed_leaves_a_claimed_tracker() {
+        let slot = NetworkSelfBypass::default();
+        let a = tracker();
+        slot.set(a.clone()).unwrap();
+        assert!(slot.claim(&a));
+        slot.close_unclaimed().unwrap();
+        assert!(slot.get().is_some_and(|t| Arc::ptr_eq(&t, &a)));
+        assert!(!a.registry().is_closed());
+        // a stale tracker does not claim the slot
+        assert!(!slot.claim(&tracker()));
+    }
+}

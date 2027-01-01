@@ -305,6 +305,23 @@ local:
   并在面板展示（核心差异：sing-box 整箱启动失败）。两者对流量的结果相同：没有任何接管。
 - 关闭失败登记重试（`internal/ebpfcleanup`）与启动回收遗留、instance slot 归属证明照 sing-box /
   sing-ebpf；`box_ebpf_cleanup.go` 的进程退出清理挂在核心退出路径上（`standalone::run` 返回前）。
+- **self-bypass 槽的回收（⑦，审查 §240）**。
+  决定：不接 `NetworkSelfBypass::close_unclaimed`（保留该函数与其单测作为上游 `CloseUnclaimedEBPFSelfBypass`
+  的对照），核心现有路径已等价回收。
+  参考：sing-box e04d310 `box.go:261-272`（`PrepareEBPFSelfBypass` 之后 `New` 失败即 `CloseUnclaimed`）、
+  `box.go:603-609`（`Close` 末尾 `CloseUnclaimed` + 重试保留项）；本仓 `ext/src/factory.rs::prepare_self_bypass`
+  （`set` 失败即关自己的 tracker）、`ext/src/listener.rs` `EbpfListener::initialize` / `start` 失败都调 `close`
+  → `close_resources` → `network().clear`；concord 核心（补丁 0002）`crates/engine/src/ext.rs`：listener 只在
+  `ExtensionListeners::reconcile` 里构建，先 `close` 规格变了或被删的旧 listener，再 `start()` = `build` 后立即
+  `initialize`、`start`，任一步失败只记 `ServiceFault`、不回滚其他 listener；`crates/config` 只 `parse` 不 `build`。
+  理由：上游需要 `CloseUnclaimed` 是因为整箱 `New` 会在入站已建（tracker 已放进槽）之后、`Start` 之前失败，
+  且每个箱子有自己的 network manager。本仓没有「已 build 未 initialize」的窗口：同一配置里别的 listener 构建
+  失败不会让 kite-ebpf 处于已建未启，concordd 的「回退到上一份配置」也是一次 reconcile（规格相同则保留，不同
+  则先关旧的）。槽是进程级的，留下的唯一差异是关闭时 TC / cgroup 钩子卸不掉（`close_resources` 提前返回、
+  tracker 仍在槽内且已 claim）：此时下一次构建报 `eBPF self-bypass tracker is already configured`，直到
+  `ebpfcleanup` 重试成功；`close_unclaimed` 不碰已 claim 的 tracker，接上也不改变这一点（推断，仅卸载失败时）。
+  测试：`ext/src/socket_hook.rs` 的 `set_refuses_a_second_tracker_until_the_first_is_cleared`、
+  `close_unclaimed_releases_an_unclaimed_tracker`、`close_unclaimed_leaves_a_claimed_tracker`。
 - concordd 不做崩溃后清理：核心被 SIGKILL 后，遗留由下一次核心启动的回收（slot 归属证明）处理，与
   sing-box 相同。
 
