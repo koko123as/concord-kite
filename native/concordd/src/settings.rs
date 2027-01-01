@@ -403,8 +403,16 @@ pub fn fake6_ok(v: &str) -> bool {
 /// Whether gen writes `local.fake6`: IPV6_FAKE=1 and the local path on (gen.rs ebpf_listener writes
 /// local fields only for an enabled local path, so IPV6_FAKE=1 with EBPF_LOCAL_ENABLED=0 projects
 /// nothing). The status API (`fake6.projected`) and gen's warning share this one predicate.
+/// §261: both keys are read the way gen.rs `eb_spec` reads them (`gen_value`: an empty value takes
+/// settings.def's default, a missing key the environment), so `EBPF_LOCAL_ENABLED=` counts as on.
 pub fn fake6_projected(ini: &Ini) -> bool {
-    ini.get("IPV6_FAKE") == "1" && ini.get("EBPF_LOCAL_ENABLED") == "1"
+    gen_value(ini, "IPV6_FAKE") == "1" && gen_value(ini, "EBPF_LOCAL_ENABLED") == "1"
+}
+
+/// One key as gen.rs `eb_spec` reads it: `setting` with settings.def's default (so an empty value
+/// or a missing key falls back like `${KEY:-default}`).
+pub fn gen_value(ini: &Ini, k: &str) -> String {
+    setting(ini, k, &def_default(DEF, k).unwrap_or_default())
 }
 
 pub fn fake6_configured(ini: &Ini) -> String {

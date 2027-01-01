@@ -920,7 +920,8 @@ pub const FAKE6_NOT_PROJECTED: &str =
     "WARN: 假 IPv6（IPV6_FAKE=1）未生效：本机路径已关闭（EBPF_LOCAL_ENABLED=0），不写 local.fake6";
 
 fn fake6_not_projected_warning(ini: &Ini) -> Option<&'static str> {
-    (ini.get("IPV6_FAKE") == "1" && !crate::settings::fake6_projected(ini)).then_some(FAKE6_NOT_PROJECTED)
+    (crate::settings::gen_value(ini, "IPV6_FAKE") == "1" && !crate::settings::fake6_projected(ini))
+        .then_some(FAKE6_NOT_PROJECTED)
 }
 
 /// The checks NetProxy BuildWithResolver runs before it builds the inbound (dfa0788
@@ -1364,6 +1365,11 @@ mod tests {
         assert!(!crate::settings::fake6_projected(&ini));
         assert_eq!(fake6_not_projected_warning(&Ini::parse("IPV6_FAKE=1\n")), None);
         assert_eq!(fake6_not_projected_warning(&Ini::parse("IPV6_FAKE=0\nEBPF_LOCAL_ENABLED=0\n")), None);
+        // §261: an empty EBPF_LOCAL_ENABLED is settings.def's default (1) for eb_spec, so it is
+        // projected and there is no warning (the predicate reads what gen reads).
+        let empty = Ini::parse("IPV6_FAKE=1\nEBPF_LOCAL_ENABLED=\n");
+        assert!(crate::settings::fake6_projected(&empty));
+        assert_eq!(fake6_not_projected_warning(&empty), None);
         let d = std::env::temp_dir().join(format!("concordd-gen-f6off-{}", std::process::id()));
         let _ = fs::create_dir_all(&d);
         let lay = Layout::at(d.clone(), |_, v| PathBuf::from(v));
