@@ -4893,3 +4893,28 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 提醒（§255 已记）：合并后若新增 IPv6 + fake-ip 金样要补 `fake-ip-range6`。
 ### 结论
 - **0298fc0：可合**；**5c7cb32：可合**；**53a2c14：可合**（确认；各自含 build 的 run 已 GREEN）。合并时 size 行按上面取值，MIGRATION.md 补 c3 / f0900ae 两行（非阻断）。
+
+## §261 审查：Q8 concord6 挂本机 egress + entries 金样 + B4 fake6.projected（origin/fix/cgroup-mark-fallback 5683283..d4c62fd = e35be13 + 09ad9eb + d4c62fd）（非作者审）
+### e35be13（Q8）
+- 上游对照（确认，读码）：NetProxy dfa0788 与 sing-ebpf 57b271b 无 fake6 / concord6（Q6 kite 扩展，提交说明已写）；挂载方式对照 sing-ebpf `runtime/tc_dataplane.go:435-546` attachTCInterfaceWithLock：`:463` 链路 index 变化即失败 ↔ Rust `update_interface_attachment`（attach.rs:178-181）同检；`:474-491` 先试 TCX 再退 clsact ↔ kite TCX 未移植（attach.rs:187-190，用户既定），concord6 只用 clsact，与 kite 上行接口一致；`:492-496` ensureTCClsact ↔ `ensure_clsact`；`:497-520` local 角色挂 `LocalEgressProgramFD(framing)`，`ICMPEchoReplyEnabled()` 时再挂 local ICMP 过滤器 ↔ `InterfaceRole{local:true,shared:false}` + steps 表（attach.rs:195-210），失败逆序回滚（attach.rs:212-219，对应上游 cleanup）；优先级用 listener 的 tc-priority（上游 `priority` 参数同源）。分帧：dummy 为 ARPHRD_ETHER、MAC 6 字节，按 sing-ebpf `tc_netlink.go:314` ClassifyTCLinkFraming 也应是 Ethernet（推断：未在真机读 concord6 的 link 属性）。
+- 作用链（确认，读 sing-ebpf `native/tc.bpf.c:933-976` local_egress_mark）：本机出口程序只看 egress 包（`ingress_ifindex != 0` 放行），先查 SELF_BYPASS（:960-963），选中后 `redirect(delivery_ifindex)` 到投递对，sk_assign 在投递侧做——所以 concord6 上只需挂 egress，不需要 ingress 程序。回包回到 concord6 的效果（SB_TC_RETURN_ETHERNET 路径）仍待真机验（推断，交接已列）。
+- 槽 0 无实例锁（确认差异，可接受）：上游每接口 `acquireTCInterfaceLock` + `reclaimTCSlotFilters`（tc_netlink.go:24-35、:140）回收死持有者的同槽过滤器；kite concord6 固定 `FAKE6_SLOT = 0` 不取锁。残留由 `NetlinkTcOps::attach_filter`（netlink.rs:234-247 `plan_attach` 的 Replace：同名旧过滤器先删）兜住；concord6 由 Fake6 启动时沿用（fake6_runtime F3），上次崩溃留下的过滤器会被替换，不会 EEXIST。同机两个 kite 实例同开 fake6 会抢同一槽（推断，现无此部署）。
+- 启动失败语义（确认）：listener.rs:262-283 在 start_inbound 成功后建资源，`started_backend` 为空时报 `local.fake6: the TC data plane has no backend for concord6`，挂载失败报 `local.fake6: attach TC eBPF interface concord6: …`，都让整次启动失败并回收（§5 不静默关闭）；单测覆盖无链路、ICMP 过滤器失败回滚 local、程序 fd 不可用三种。
+- 切网（确认）：订阅回调先 `fake6.reconcile` 再 `refresh_fake6_egress`，仅在 concord6 ifindex 变了时重挂。
+- 问题清单（非阻断，可执行）：
+  1. **切网只比 ifindex，不查过滤器是否还在**。上游 `tc_reconcile.go:284-382` filtersAttached 按槽查 local / local ICMP 过滤器，缺了就 `clearStaleAttachments`（:384）后重挂。建议 `refresh_fake6_egress` 在 index 相同时用 `TcFilterQuery::filter_attached`（ProdReconcileNetlink 已有，dataplane_ops_prod.rs）查 `tc_slot_filter(FAKE6_SLOT,0,Local/LocalIcmp)`，缺失则 `close_filters` 后 `attach_fake6_egress`，补一条单测。
+  2. **关闭时摘过滤器失败就不删链路**（fake6.rs `Fake6State::close` 的 `?`）：concord6 与假默认路由会留到下次关闭重试，期间应用 IPv6 进 dummy 被丢。删链路本身会带走 clsact 与过滤器，建议摘过滤器失败后仍执行 `fake6.close`，两个错误 join 返回（保留 §247 的「拆不掉就保留」语义）。
+  3. 切网重挂失败只 `warn`：此时假路由在、程序不在，应用 IPv6 静默黑洞直到下次切网。可接受（运行期无「启动失败」可报），建议诊断 attachments 单列 `fake6` role 时一并显示（交接「未做」项）。
+  4. 与 §253 残留同类（推断）：socket_assign 下被放行的 IPv6（核心自身 SELF_BYPASS、排除 UID、bypass-private / kite-bypass 命中）走 concord6 后 TC 返回 UNSPEC，被 dummy 丢弃，表现为超时；Q8 之后这一路径从 cgroup 扩到 socket_assign。
+  5. Android 默认接口判定（确认读码，风险低）：`android_default_link`（probe default_iface.rs:565）取该网络表第一条路由，FAMILY_ALL 转储 IPv4 在前，fake6 只在已有 IPv4 默认路由的表里加 v6 默认路由，默认接口不会变成 concord6；真机切网后以 `status`/诊断的 default interface 复核（推断）。
+- CI（确认）：run 53190467720 除 build 外全绿；build 见下。
+### 09ad9eb（entries 金样）
+- 确认（本地 sha256sum）：09ad9eb / d4c62fd 树上 settings.def = `dce0292f0200`（6 行）、settings.ini = `7fd6920d8493`（同 batch76b，派生 4 行哈希亦同）；与 73b8c40 的差别只在 settings.def 6 行（本分支无 bypass-private 注释），正确。run 53193663344 build 中 entries 三个 shell 均 passed 22 / failed 0。合入 batch76b 时该 6 行冲突取 `a1b30a17cb9f`（见 §259）。
+### d4c62fd（B4）
+- 确认：`settings::fake6_projected` = `IPV6_FAKE=="1" && EBPF_LOCAL_ENABLED=="1"`；status `fake6` 末尾加 `projected`，6 份 API 金样只多 `"projected":false`（逐份替换比对一致）；gen 在 IPV6_FAKE=1 且本机路径关时出 WARN、listener 不含 fake6（单测断言）；panel api.ts 只加类型、面板未显示（非阻断）。无上游对应（NetProxy 无 fake6），单测注明。
+- 问题（非阻断，可执行）：「与 gen 同一判断」不完全成立。gen `eb_spec` 用 `settings::setting(ini,k,def)`（settings.rs:435：值为**空串**时取 settings.def 缺省，另有环境变量兜底），`fake6_projected` 用 `Ini::get`（settings.rs:477：键存在即用原值，空串不回落缺省）。`EBPF_LOCAL_ENABLED=`（空）时 gen 按缺省 1 写出 local.fake6，而 status 报 `projected:false` 且 gen 误打「本机路径已关闭」WARN。改法：`fake6_projected` 改用与 eb_spec 相同的 `setting(ini, k, &def_default(DEF,k))` 取两键（或让 eb_spec 反过来调用它），补单测 `IPV6_FAKE=1\nEBPF_LOCAL_ENABLED=\n` → projected true、无 WARN。
+- 语义提示（推断）：projected=true 仅表示配置写出，C5（EBPF_LOCAL_IPV6=0）时 gen 直接失败、运行期挂载失败时启动失败，面板若展示应称「已写入配置」而非「已生效」。
+### CI
+- run 53193663344（d4c62fd）：除 build 外全 success；build 红在 tests/service.rs「service revisions」size 期望 3279、实得 3160（确认，作业日志）——与 §259 同因（本分支含 6fe7be0，未同步 service 金样），cargo 在 service.rs 停止，其后 settings.rs / static_checks 未跑。api.rs（6 份 API 金样）、gen.rs、entries 在该 run 通过（确认）。
+### 结论
+- **e35be13：可合**（确认；问题 1–2 建议下一提交修，非阻断）。**09ad9eb：可合**（确认）。**d4c62fd：有条件**——需本分支补一行 tests/service/golden.txt 3279→3160（同 f0900ae）并有含 build 的 run GREEN；`fake6_projected` 空串分歧建议同批修（非阻断）。
