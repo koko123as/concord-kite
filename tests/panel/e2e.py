@@ -216,6 +216,49 @@ def main():
         # (the strict CN direct / global-mode checks went with cngate.rs and status cnDirect in b3:
         # kite-cn is a plain bypass rule set of each path, MIGRATION.md; its switches are below)
 
+        # ------------------------------------------------------------ narrow screen + long last error
+        # (fix/panel-overflow) a device screenshot (Android portrait, ~412dp) showed a long listener
+        # error widening the dashboard's single grid track past the screen: every card clipped on the
+        # right, the download block cut in half, the outbound mode's 全局 pushed out. At 360px the
+        # cards stay inside the viewport, the error wraps (folded, 展开全部 shows all of it) and a
+        # running core with a listener fault is not shown as 运行中.
+        long_err = (
+            "listener kite-ebpf is not started: cgroup bypass mark requires bpf_getsockopt(SO_MARK) on the selected "
+            "connect/sendmsg hooks /sys/fs/cgroup/uid_0/pid_1234/cgroup.procs,cgroup/connect4,cgroup/connect6,"
+            "cgroup/sendmsg4,cgroup/sendmsg6,cgroup/recvmsg4,cgroup/recvmsg6: attach cgroup SO_MARK probe: "
+            "Operation not permitted (os error 1)"
+        )
+        page.set_viewport_size({"width": 360, "height": 780})
+        with open(os.path.join(DATA, "run/last_error"), "w", encoding="utf-8") as f:
+            f.write(long_err + "\n")
+        check(wait_for(lambda: page.locator(".error-card", has_text="监听器没有启动").count() > 0), "narrow: long listener error shown in the error card (title 监听器没有启动)")
+        check(wait_for(lambda: page.locator(".status-card .chip", has_text="监听器故障").count() > 0), "narrow: running core with a listener fault badged 监听器故障, not 运行中")
+        check(page.locator(".status-card .chip", has_text="运行中").count() == 0, "narrow: no 运行中 badge while a listener is not started")
+        page.wait_for_timeout(400)
+        shot("02c-dashboard-narrow-error", full=True)
+        overflow = page.evaluate("""() => {
+            const vw = document.documentElement.clientWidth, bad = [];
+            const out = (el, name) => { const r = el.getBoundingClientRect(); if (r.left < -0.5 || r.right > vw + 0.5) bad.push(`${name} ${Math.round(r.left)}..${Math.round(r.right)} > ${vw}`); };
+            document.querySelectorAll('.dash > *').forEach((el, i) => out(el, `card${i}.${el.className}`));
+            document.querySelectorAll('.speed-block').forEach((el, i) => out(el, `speed-block${i}`));
+            document.querySelectorAll('.mode-card .seg').forEach((el) => out(el, `seg ${el.textContent}`));
+            const t = document.querySelector('.error-card .error-text');
+            if (!t) bad.push('no error text'); else if (t.scrollWidth > t.clientWidth + 1) bad.push(`error text scrollWidth ${t.scrollWidth} > ${t.clientWidth}`);
+            const d = document.querySelector('.dash');
+            if (d && d.scrollWidth > d.clientWidth + 1) bad.push(`dash scrollWidth ${d.scrollWidth} > ${d.clientWidth}`);
+            return bad;
+        }""")
+        check(not overflow, f"narrow: dashboard cards, speed blocks and mode buttons inside a 360px viewport, error text wraps ({overflow})")
+        check(page.locator(".error-card .error-text.folded").count() == 1, "narrow: long error starts folded")
+        folded_h = page.locator(".error-card .error-text").bounding_box()["height"]
+        page.locator(".error-card .error-toggle").click()
+        check(wait_for(lambda: page.locator(".error-card .error-text.folded").count() == 0), "narrow: 展开全部 unfolds the error")
+        check(page.locator(".error-card .error-text").bounding_box()["height"] > folded_h and "os error 1" in page.locator(".error-card .error-text").inner_text(), "narrow: unfolded error readable to its end")
+        shot("02d-dashboard-narrow-error-open", full=True)
+        os.remove(os.path.join(DATA, "run/last_error"))
+        check(wait_for(lambda: page.locator(".error-card").count() == 0 and page.locator(".status-card .chip", has_text="运行中").count() > 0), "narrow: error cleared -> card gone, 运行中 again")
+        page.set_viewport_size({"width": 390, "height": 844})
+
         # ------------------------------------------------------------ proxies
         tab("代理")
         page.wait_for_selector(".group-head >> text=PROXY")
