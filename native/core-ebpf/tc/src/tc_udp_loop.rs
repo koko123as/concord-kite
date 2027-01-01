@@ -109,6 +109,12 @@ impl UdpReceiver {
         Self::from_parts(Arc::new(fd), local, Arc::new(AtomicBool::new(false)))
     }
 
+    /// R26 ②a: the descriptor and shutdown mark a batch reader reads through
+    /// (`udpio.NewOOBPacketBatchReadWaiter(l.udpConn, ...)`, listener_udp.go:135 at 8fcc403).
+    pub(crate) fn batch_parts(&self) -> (Arc<OwnedFd>, Arc<AtomicBool>) {
+        (self.fd.clone(), self.shutdown.clone())
+    }
+
     /// L11u5: what the listener's close does: mark shut down, then wake the loop.
     pub fn shut_down(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
@@ -116,7 +122,7 @@ impl UdpReceiver {
     }
 }
 
-fn source_of(storage: &libc::sockaddr_storage) -> SocketAddr {
+pub(crate) fn source_of(storage: &libc::sockaddr_storage) -> SocketAddr {
     match storage.ss_family as i32 {
         libc::AF_INET6 => {
             // SAFETY: the kernel wrote a sockaddr_in6.
