@@ -4510,3 +4510,14 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - integrate ebb30b8 自身 run 53147511056 GREEN。批 67 96603cc（`merge: wip/feat/r28-c1c (23592ff) into batch67`，ebb30b8 后代）预跑 wip/ci/m-r28-10 run 53148314926 GREEN → 快进推 integrate ebb30b8 → 96603cc；integrate run 53150891115。
 - c1d 作者 run 53148656174 RED：build 作业 `tests/core_listener.rs` 三项失败。原因（确认，读日志 + 测试源码）：① `Bg::spawn` 把子进程 stdout/stderr 改到 /dev/null，测试读的 concord.log 恒为空；② 第二、三份 profile 放在核心 home 之外，控制器回 400 `open …/second.yaml: permission denied`，所以「PUT 回 204」这一前提在 CI 上**尚未被验证**。核对核心上游 concord-net/concord 7305c41：standalone.rs 以 eprintln 打印 `[LEVEL] text`（:259）且控制器先于 start 起（:109-124）；inbound lib.rs:83 `Start {label} server error: listen {addr}: {source}`；engine listeners.rs:48-80 hand_over 记 error 日志并把故障放进服务状态（确认）。
 - m 修（c1d-docs 项一并做，非作者审，需后续另线复核）：e6cd51f（N1：FAULT_EVIDENCE = 16 << 10）、79d965f（open-questions Q-G「更新」决定 + 参考 + 理由，MIGRATION 两行更正）、0083c68（core_listener 保留日志、等 `[INFO] started`、profile 放进 home）。预跑 wip/ci/m-r29-3 run 53151178289。若核心实际回非 2xx，79d965f 的「实测 204」须改写。
+
+## §223 审查：c3 musl 产物冒烟 job（origin/wip/feat/r28-c3e @c4cc239）（第二十九轮机动线，非作者审）
+范围：相对 ebb30b8 四个提交 1c700c5（tests/smoke/musl-smoke.sh）、c3188bb（release.yml `musl-smoke` job）、a8a07d4（docs/musl-smoke.md D-M1..D-M6）、c4cc239（M2 前把二进制路径转绝对）；3 文件 +263/−2。无依赖改动。上一次 run 53147325491 RED（M2 `cd` 后相对路径 not found，确认为脚本问题）；修后 run 53149853942（wip/ci/c3-r29-1，core、concordd、musl-smoke）GREEN（ck-cgi14，确认）。
+
+- job：`needs: [core, concordd]`，`!cancelled()` 且两者 success 才跑，快通道可单点；不进 build 的 needs，打包/发版路径不变（D-M4，确认）。push / PR 时也跑，即 integrate 上多一个作业。
+- 执行环境：ubuntu-24.04-arm 上 `docker run` digest 钉死的 alpine:3.21.3（arm64 原生），`--network none`、仓库只读挂载；checkout / download-artifact 在 runner 上做（D-M2：JS action 不支持 arm64 Alpine 容器，理由成立，确认）。产物先按 .sha256 校验（D-M6）。
+- 脚本 M1–M4：版本、`-t -c`、`run -c -d` 起核心（控制器 /version + 经 mixed 端口一次 DIRECT 请求）、`CONCORD_NO_SUPERVISE=1 concordd serve` 面板 API 带 token 200 / 不带 401；失败打印日志、退出 1；`trap` 清理后台进程（确认）。c4cc239 的 `abspath` 对相对 / 绝对路径都正确（确认）。
+- 规则：零 Go、无本机路径、无删测试（确认）。
+
+### 结论
+- **1c700c5 / c3188bb / a8a07d4 / c4cc239：过，无须修**（确认）→ 入批 69（与 c1d 一起，视 c1d CI）。merge-tree 对批 68 头 9bece8b 无冲突（确认）。
