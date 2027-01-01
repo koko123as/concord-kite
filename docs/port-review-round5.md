@@ -4631,3 +4631,15 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 注意（推断）：S1-19 真正判定要等 emulator.yml 在含本分支的头上复跑（不在 integrate run 内）。
 ### 结论
 - **83bcf18 / 6a37f21 / 385dd8d：过**（确认）→ 入批 72。
+
+## §235 审查：c3 reserved6 修复（origin/wip/feat/r29-c3-reserved6 @2f98e2a，基于 cb74707）（非作者审，挡发版 ②）
+- 依据复核 1（确认）：sing-ebpf 57b271b `internal/core/policy.go:169-171` compileCIDRPrefixes：`Is4In6() && Bits() >= 96` 时 `PrefixFrom(Unmap(), Bits()-96)`，`::ffff:0:0/96` → `0.0.0.0/0`；本仓 `config/src/policy.rs:435-450` + `prefix.rs:88-96 unmap_4in6` 逐行同。缺陷成立：kite-bypass 经 bypass-rule-set 编进目的直连表后 IPv4 全部绕过核心（local 与 shared 同路）。
+- 依据复核 2（确认）：sing-box e04d310 `protocol/ebpf/action_policy.go:102-116` eBPFPrivateDestinationPrefixes 共 13 项，无 `::ffff:0:0/96`、无 `64:ff9b::/96`（上游亦无 100::/64、2001:db8::/32，本仓保留二者属既有决定，非本分支范围，且二者非 4in6 不会被还原，推断无害）。
+- 依据复核 3（确认）：去掉 `64:ff9b::/96` 与本仓既有口径一致：CHANGELOG.md:257（快速拒绝链不再放行 DNS64 合成地址）、README.md:75（64:ff9b::/96 导入核心）、core-ebpf/ebpf/src/main.rs:394（「RESERVED6 minus 64:ff9b::/96，NAT64 answers ARE steered」）；RFC 6052 §2.1 知名前缀内嵌公网 IPv4，直连即绕过核心。c3 判断成立。
+- 升级路径（确认）：RESERVED6 是 settings.def `@list`，concordd 读编译时嵌入的副本（settings.def:6），不落 settings.ini，升级后无需迁移；`#!` 注释不拷入 settings.ini，tests/settings/*.out 不受影响。
+- golden（确认）：新 settings.def sha256 前 12 位 = c790c23248c8，旧 = 3b91966bdac8，golden.txt 6 处替换一致。
+- 测试（确认）：`gen_kite_bypass_has_every_reserved_range` 去掉两项；新增 `gen_kite_bypass_never_covers_public_ipv4`：逐行断言 IPv4 前缀 ≥/4、无 /80–/128 的 ::ffff 前缀、无 ≤/96 的 64:ff9b 前缀、无覆盖 ::/80 的短前缀，并字面断言两项不在。本地未复跑（重建沙箱离线 registry 缺 saphyr-parser），c3 报本地 gen_kite 5 条过；以批 72 integrate run 的 concordd 作业为准。
+- 非阻断建议（推断）：① 更强的测试是把 kite-bypass 体喂 core-ebpf config `compile_cidr_prefixes`，断言 v4 结果不含 0.0.0.0/0 且不覆盖 1.1.1.1/8.8.8.8（跨 crate，可放 core-ebpf config 测试或 concordd dev-dep）；② 包含检查漏了 `64::/16` 这类含 64:ff9b::/96 但首段非零的短前缀（当前列表无此项，不影响结论）。
+- 模拟器旁证：run 53160540862（wip/ci/c2-emu-9 @59f826b）审时仍 PENDING，由 c3 跟进，不卡合入（规则）。
+### 结论
+- **2f98e2a：过**（确认）→ 入批 72。建议①②可作后续小提交。
