@@ -178,7 +178,7 @@ fn pt_o1_kernel_objects_for_runtime_resources() {
     let cfg =
         ProcessTrackerConfig { enable_tcp: true, enable_udp: true, default: Decision::INTERCEPT, ..Default::default() };
     let t = ProcessTracker::attach(&k, &cfg, "linux").map_err(|(_, e)| e).unwrap();
-    let ids: Vec<i32> = k.programs.attached().iter().map(|a| 200 + a.id as i32).collect();
+    let ids: Vec<i32> = k.programs.attached().iter().map(|a| 1000 + a.id as i32).collect();
     assert_eq!(ids.len(), 3);
     let o = t.with_kernel_objects(|o| o.clone());
     assert_eq!(o.programs, ids, "release cleanup first, then the hooks in attach order");
@@ -208,7 +208,7 @@ fn pt_o1_kernel_objects_for_runtime_resources() {
     // a legacy attachment whose detach failed keeps its program (Go keeps `programs` then)
     let t = ProcessTracker::with_links(vec![Box::new(MemoryLink::retryable(1))], false);
     assert!(t.close().is_err());
-    assert_eq!(t.with_kernel_objects(|o| o.programs.clone()), [200]);
+    assert_eq!(t.with_kernel_objects(|o| o.programs.clone()), [1000]);
     t.close().unwrap();
     assert!(t.with_kernel_objects(|o| o.programs.is_empty()));
 }

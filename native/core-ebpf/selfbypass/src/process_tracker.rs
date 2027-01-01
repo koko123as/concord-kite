@@ -386,7 +386,7 @@ impl ProcessTracker {
     /// policy still names it.
     pub fn with_kernel_objects<R>(&self, f: impl FnOnce(&TrackerKernelObjects) -> R) -> R {
         let s = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let programs: Vec<i32> = s.links.iter().flatten().map(|l| l.program_fd()).filter(|fd| *fd >= 0).collect();
+        let programs: Vec<i32> = s.links.iter().flatten().filter_map(|l| l.program_fd()).collect();
         let maps = [
             ("owners", s.owners.as_ref().map(|m| m.fd())),
             ("stats", s.stats.as_ref().map(|m| m.fd())),
