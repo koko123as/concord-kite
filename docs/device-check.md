@@ -380,6 +380,31 @@ EOF
 期望：升级后、重启前所有 `CONCORD_EB_` 行数为 0，`run/ebpf.v6fwd` 不存在，FORWARD 里记录过的 REJECT 行已删；旧 kited 的
 bpffs pin（`/sys/fs/bpf/concord_kited`）**按定案 Q9 不清理**，重启后消失——只记录其存在与否，不算失败。
 
+## 8a. S1：面板按钮真机点按（`docs/interface-sweep.md` 中「需真机」的项）
+
+静态核对已确认这些控件的请求、参数与返回解析两端一致；真机只看「点了之后设备上真的发生了什么」。面板在手机浏览器打开
+`http://127.0.0.1:9091/`（或 KernelSU 页的按钮），每步记结果与 `concordd service` 日志（工具 → 模块日志 → 模块）。
+
+| # | 界面路径 → 控件 | 操作 | 期望 | 旁证命令（root 终端） |
+|---|---|---|---|---|
+| S1-1 | 仪表盘 / 状态卡 → 电源 | 停止→启动→停止 | 卡片「运行中/未运行」跟随；失败时卡内红字 + 重试 | `concordd service status`；`cat /data/adb/concord/run/last_error` |
+| S1-2 | 工具 → 关于 → 重启核心 | 点一次 | pid 变化，toast「核心已重启」 | `cat /data/adb/concord/run/concord.pid` 前后对比 |
+| S1-3 | 仪表盘 / 出站模式 | 规则→全局→直连→规则 | 分段与核心一致；直连时 DNS 模式投影为关闭 | `curl -s -H "Authorization: Bearer $(cat /data/adb/concord/token)" 127.0.0.1:9090/configs \| grep -o '"mode":"[a-z]*"'` |
+| S1-4 | 配置 → 添加（URL）/ 同步 / 全部更新 | 真实订阅链接 | toast「热重载/已添加/已更新」，流量用量显示 | `ls /data/adb/concord/profiles/*/` |
+| S1-5 | 代理 → 代理集合 → 更新（HTTP 集合） | 点更新 | toast「已更新」，节点数刷新 | 核心日志 |
+| S1-6 | 代理 → 组 → 闪电（组延迟） | 含可用与不可用节点的组；再拔网测一次 | 可用节点显示 ms；全部不通时全部显示「超时」且无红色报错（F3） | — |
+| S1-7 | 工具 → 网络 → 各开关 / 数据面 / DNS 模式 | 逐个切换再切回 | 每次 toast 含应用结果；`check-settings` 拒绝时显示原因且 settings.ini 不变 | `grep EBPF_ /data/adb/concord/settings.ini`；§2–§7 的接管验证 |
+| S1-8 | 工具 → 网络 → 绕过排除 / 端口 / 共享网卡 | 填值保存，再清空保存 | 清空后确定可点，settings.ini 对应键为空（F1） | `grep -E 'BYPASS_(EXCLUDE\|PORT)\|SHARED_INTERFACE' /data/adb/concord/settings.ini` |
+| S1-9 | 工具 → 访问控制 | 勾选一个用户应用（含工作资料芯片），保存 | 保存后该应用按名单走代理/直连 | `concordd apps`；§6 的 uid 验证 |
+| S1-10 | 工具 → 资源 → 更新国内网段 | 点一次 | toast「kite-cn 网段已更新（N 条）」 | `ls -l /data/adb/concord/run/kite-cn*` |
+| S1-11 | 工具 → 诊断 / eBPF 诊断 | 各跑一次 | 报告出现；eBPF 未通过时也显示报告全文 | `cat /sdcard/concord-diag.txt` |
+| S1-12 | 工具 → 更新 → 检查 / 升级 | 有新版时升级 | toast「重启手机后生效」 | `ksud module list` |
+| S1-13 | 工具 → 常规 → 开机自启 / 面板后台开机自启 | 各关一次并重启手机 | 对应进程不再自启；再打开恢复 | `pidof concordd concord` |
+| S1-14 | 策略组图标 | 含 `icon:` 的订阅 | 图标显示；地址失效时显示首字母 | `ls /data/adb/concord/run/groupicons` |
+| S1-15 | KernelSU 页 → 两个按钮 | 各点一次 | 浏览器打开并已登录 | — |
+| S1-16 | 模块管理器动作按钮（action.sh） | 运行时点、停止时点 | 停↔启切换，输出面板地址 | `concordd service status` |
+| S1-17 | 配置卡「更新」在应用失败时（F2） | 不专门制造；真机遇到应用失败时顺带看（e2e 已用桩覆盖） | 红色 toast 显示应用错误，不再显示成功 | `tail /data/adb/concord/service.log` |
+
 ## 9. 记录表（每台机一份，填完贴回 handoff / PR）
 
 | 项 | 机型 / Android / 内核 / root 方案 | 结果（通过 / 失败 / 不适用） | 关键输出或报错（含 avc） | 日志 |
@@ -393,5 +418,6 @@ bpffs pin（`/sys/fs/bpf/concord_kited`）**按定案 Q9 不清理**，重启后
 | ⑤ 多用户 / 工作资料 uid | | | 各 uid 是否被接管 | |
 | ⑥ DNS 三模式 | | | 三个 pcap 的摘要；Direct 模式结论 | `ck-dns-*.pcap` |
 | ⑦ r9 遗留清理 | | | 升级前后 `CONCORD_EB_` 计数 | |
+| 8a S1 面板点按（S1-1…S1-17） | | | 每项通过/失败与 toast 文字 | |
 
 收尾：`adb shell su -c 'rm -f /data/local/tmp/ck-*'`（保留已 pull 的 pcap 与主机侧 `$LOG`）。
