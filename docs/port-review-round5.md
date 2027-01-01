@@ -3985,3 +3985,4 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### 结论
 - **批 49 审查：过**（确认逐段读 diff 并对照上游）。b55890a 走生产 runtime reconcile/close 路径，E2E1–E2E8 覆盖并严于上游 UDP 段，netns/route_localnet 全在私有 netns 内、无残留；987a54e TS/CR 行为与上游一致，S1、S2 为诊断层须修项，不阻塞。合入顺序 b55890a → 987a54e，合入后预跑 jobs=all 全绿方可推 integrate/ebpf。
+- CI 与推送（确认）：合并 d559e48 → 0cb9a0d（merge b55890a，无冲突）→ 0815031（merge 987a54e，tc/src/lib.rs 自动合并无冲突），10 文件 +1218/−2；本地 fmt（concordd、core-ebpf、ext rustfmt --check）通过、零 Go、无本机路径。预跑 run 53066412756（wip/ci/m-r25-7 @0815031，jobs=all）七作业全绿，VERDICT: GREEN。**已推入** integrate/ebpf d559e48 → 0815031（只推一次）。编码1 的 79f6b4b（P1）、3bd4e96（R1）等不在本批。下一节 §199。
