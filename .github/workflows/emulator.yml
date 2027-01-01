@@ -1,0 +1,91 @@
+name: emulator
+
+# Near-device tests on an Android emulator (r28 item 0, docs/device-check.md §8b). Separate from
+# release.yml so its seven jobs stay as they are; runs only when dispatched.
+#   mode=probe: what the runners offer (KVM on the arm64 runner; on the x86_64 runner an AVD's
+#               kernel, SELinux, BPF config and whether it runs a static aarch64 executable
+#               through its ARM translation), the facts the test design rests on.
+# A workflow only dispatchable once it is on the default branch, so a push to a wip/ci/*-emu*
+# branch also runs it (mode probe) while it is being brought up.
+on:
+  push:
+    branches: ['wip/ci/*-emu*']
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'probe'
+        required: false
+        default: probe
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: emulator-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe-arm64-kvm:
+    if: ${{ (inputs.mode || 'probe') == 'probe' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - name: KVM on the arm64 runner
+        run: |
+          uname -a
+          lscpu | head -20
+          ls -l /dev/kvm || echo "NO /dev/kvm"
+          grep -o -w -m1 -E 'vmx|svm' /proc/cpuinfo || true
+          dmesg 2>/dev/null | grep -i kvm | head || true
+          sudo apt-get install -y -qq cpu-checker > /dev/null 2>&1 && sudo kvm-ok || true
+
+  probe-x86-avd:
+    if: ${{ (inputs.mode || 'probe') == 'probe' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [30, 34]
+    steps:
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: A static aarch64 executable (the pinned qjs of tools/bins.lock)
+        run: |
+          curl -fsSL --retry 3 -o qjs-arm64 https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/qjs-linux-aarch64
+          echo "c2169b136a273bd2663285eced4f6a192ed2d1786bc29e3e24b723dbd4ddbf12  qjs-arm64" | sha256sum -c -
+          file qjs-arm64
+          cat > probe.sh << 'EOF'
+          set -x
+          adb root; sleep 3; adb wait-for-device
+          adb shell getprop ro.build.fingerprint
+          adb shell getprop ro.product.cpu.abilist
+          adb shell getprop ro.dalvik.vm.native.bridge
+          adb shell uname -a
+          adb shell getenforce
+          adb shell id
+          adb shell 'ls /proc/sys/fs/binfmt_misc/ 2>&1; cat /proc/sys/fs/binfmt_misc/arm64* 2>&1 | head -5'
+          adb shell 'ls /system/bin/ndk_translation* /system/lib64/libndk_translation* 2>&1 | head'
+          adb shell 'zcat /proc/config.gz 2>/dev/null | grep -E "CONFIG_(BPF|BPF_SYSCALL|BPF_JIT|CGROUP_BPF|NET_CLS_BPF|NET_ACT_BPF|NET_SCH_INGRESS|NET_CLS_ACT|DEBUG_INFO_BTF|BPF_LSM|XDP_SOCKETS)="'
+          adb shell 'ls -l /sys/kernel/btf/vmlinux 2>&1; mount | grep -E "bpf|cgroup2" 2>&1'
+          adb shell 'ls /system/bin/tc /system/bin/ip /system/bin/bpfloader 2>&1'
+          adb shell 'ip -o link; ip route show table all | head -20; ip rule | head -20'
+          adb push qjs-arm64 /data/local/tmp/qjs
+          adb shell chmod 755 /data/local/tmp/qjs
+          adb shell '/data/local/tmp/qjs -e "print(\"aarch64 ran: \" + 6*7)"; echo "exit=$?"'
+          adb shell 'ls -d /data/adb 2>&1; ls /data/adb 2>&1'
+          true
+          EOF
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          script: sh probe.sh
