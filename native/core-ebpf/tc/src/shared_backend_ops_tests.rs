@@ -62,6 +62,8 @@ struct Flows {
     original: BTreeMap<(u32, u16), (OriginalKey, SharedTokenValue)>,
     token: BTreeMap<(u16, [u8; 16], u16), SharedOriginalValue>,
     deleted: Vec<u16>,
+    /// JB5: `shared_stats` summed per index; `None` is a runtime without the map.
+    stats: Option<[u64; 4]>,
 }
 
 fn tk(k: &SharedListenerKey) -> (u16, [u8; 16], u16) {
@@ -187,6 +189,12 @@ impl SharedFlowRuntime for Runtime {
     type Maps = Flows;
     fn flow_maps(&mut self) -> &mut Flows {
         &mut self.flows
+    }
+    fn shared_stat(&mut self, index: u32) -> Result<u64, TcError> {
+        let Some(stats) = self.flows.stats else {
+            return Err(TcError::closed().with_errno(Some(libc::EBADF)));
+        };
+        stats.get(index as usize).copied().ok_or_else(|| TcError::kernel(format!("shared stat {index} out of range")))
     }
 }
 
@@ -493,6 +501,46 @@ fn jb4_token_reservation_failures_without_the_map() {
     assert!(token_reservation_failures(&mut b).unwrap_err().is_errno(libc::EBADF));
     b.close().expect("close");
     assert!(token_reservation_failures(&mut b).unwrap_err().is_errno(libc::EBADF));
+}
+
+/// JB5 — sing-ebpf shared_network_flow.go:521-566 (`TokenReservationFailures`,
+/// `RewriteFailures`, `IngressFragmentPasses`, `EgressFragmentPasses` all `sharedStat(index)`):
+/// the listeners' view reads each `shared_stats` index of the runtime; a runtime without the map,
+/// a closed backend and a nil backend (the trait's default) are EBADF.
+#[test]
+fn jb5_shared_stat_reads_each_index_through_the_listener_view() {
+    use crate::shared_flow_sweep::{
+        STAT_EGRESS_FRAGMENT_PASS, STAT_INGRESS_FRAGMENT_PASS, STAT_REWRITE_FAILURE, STAT_TOKEN_RESERVATION_FAILURE,
+    };
+    let (b, _) = backend(Flows { stats: Some([1, 2, 3, 4]), ..Default::default() });
+    let shared = std::sync::Mutex::new(b);
+    let view: &dyn SharedFlowBackend = &shared;
+    assert_eq!(view.shared_stat(STAT_TOKEN_RESERVATION_FAILURE).unwrap(), 1);
+    assert_eq!(view.token_reservation_failures().unwrap(), 1);
+    assert_eq!(view.shared_stat(STAT_REWRITE_FAILURE).unwrap(), 2);
+    assert_eq!(view.shared_stat(STAT_INGRESS_FRAGMENT_PASS).unwrap(), 3);
+    assert_eq!(view.shared_stat(STAT_EGRESS_FRAGMENT_PASS).unwrap(), 4);
+    assert!(view.shared_stat(4).is_err());
+    shared.lock().unwrap().close().expect("close");
+    assert!(view.shared_stat(STAT_REWRITE_FAILURE).unwrap_err().is_errno(libc::EBADF));
+
+    let (b, _) = backend(Flows::default());
+    let shared = std::sync::Mutex::new(b);
+    assert!((&shared as &dyn SharedFlowBackend).shared_stat(STAT_REWRITE_FAILURE).unwrap_err().is_errno(libc::EBADF));
+
+    struct Nil;
+    impl SharedFlowBackend for Nil {
+        fn lookup_flow(
+            &self,
+            _: u8,
+            _: std::net::SocketAddr,
+            _: std::net::SocketAddr,
+        ) -> Result<(std::net::SocketAddr, Vec<u8>, FlowHandle), TcError> {
+            Err(TcError::closed())
+        }
+        fn release_flow(&self, _: &FlowHandle) {}
+    }
+    assert!(Nil.shared_stat(STAT_EGRESS_FRAGMENT_PASS).unwrap_err().is_errno(libc::EBADF));
 }
 
 /// BO10 — shared_network_flow.go:59-96; sing-ebpf api.go:588-590: the base / source checks come

@@ -1296,6 +1296,9 @@ mod tests {
             fn token_reservation_failures(&self) -> Result<u64, core_ebpf_tc::TcError> {
                 Ok(4)
             }
+            fn shared_stat(&self, index: u32) -> Result<u64, core_ebpf_tc::TcError> {
+                Ok(u64::from(index) * 10)
+            }
         }
         let flows: Arc<dyn core_ebpf_tc::shared_backend_ops::SharedFlowBackend> = Arc::new(Flows);
         let reads = read_counters(None, Some(&flows), None);
@@ -1309,8 +1312,14 @@ mod tests {
             RuntimeView { counters: reads, ..Default::default() },
         );
         assert_eq!(d.counters.token_reservation_failures, 4);
+        assert_eq!(d.counters.rewrite_failures, u64::from(core_ebpf_tc::shared_flow_sweep::STAT_REWRITE_FAILURE) * 10);
+        assert_eq!(
+            d.counters.shared_egress_fragment_passes,
+            u64::from(core_ebpf_tc::shared_flow_sweep::STAT_EGRESS_FRAGMENT_PASS) * 10
+        );
         assert_eq!(d.counter_samples.len(), 1);
         assert_eq!(d.counter_samples[0].source, "shared_rewrite");
+        assert!(d.counter_samples[0].available, "all four shared_stats read");
     }
 
     /// K5 (review §153) — counters.go:22-23, :49; interface_reconcile.go:147;

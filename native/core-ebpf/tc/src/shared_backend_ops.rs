@@ -364,6 +364,12 @@ pub trait SharedFlowBackend: Send + Sync {
     fn token_reservation_failures(&self) -> Result<u64, TcError> {
         Err(TcError::closed().with_errno(Some(libc::EBADF)))
     }
+    /// JB5: `sharedStat(index)` (shared_network_flow.go:544-566) for the diagnostics counters
+    /// `RewriteFailures` / `IngressFragmentPasses` / `EgressFragmentPasses` (:529-542; index
+    /// `crate::shared_flow_sweep::STAT_*`); a nil backend is EBADF.
+    fn shared_stat(&self, _index: u32) -> Result<u64, TcError> {
+        Err(TcError::closed().with_errno(Some(libc::EBADF)))
+    }
     /// PB1: `UpdateDestinationDecisions(policy)` (shared_network_policy_runtime.go:160-168).
     fn update_destination_decisions(
         &self,
@@ -433,6 +439,10 @@ where
     fn token_reservation_failures(&self) -> Result<u64, TcError> {
         let mut backend = self.lock().unwrap_or_else(|e| e.into_inner());
         crate::shared_flow_janitor::token_reservation_failures(&mut *backend)
+    }
+    fn shared_stat(&self, index: u32) -> Result<u64, TcError> {
+        let mut backend = self.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shared_flow_janitor::shared_stat(&mut *backend, index)
     }
     fn update_destination_decisions(
         &self,
