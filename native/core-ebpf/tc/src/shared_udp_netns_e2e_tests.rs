@@ -19,7 +19,9 @@
 //! sing-box reF1nd @8fcc403 `protocol/ebpf/shared_rewrite_connection.go::{handlePacket (74-116),
 //! WritePacket (178-189), reserveReplyBinding (234-266)}`.
 //!
-//! Behaviour list (one privileged test runs E2E1–E2E8 in order, once per checksum mode):
+//! Behaviour list (the UDP test runs E2E1–E2E8 in order, once per checksum mode; the TCP test runs
+//! E2E1, T1–T6, then E2E2–E2E8 on one plane with both listeners, as the Go test exchanges TCP then
+//! UDP):
 //!
 //! | # | behaviour | upstream |
 //! |---|---|---|
@@ -31,16 +33,27 @@
 //! | E2E6 | a reply from another destination (203.0.113.21:5353) reserves a reply token from the session's flow; egress rewrites it so the client receives it from that destination | shared_network_flow.go:59-183; shared_rewrite_connection.go:234-266 (no upstream traffic test) |
 //! | E2E7 | after the exchange the backend's rewrite failures and token reservation failures are 0; the sessions close with no cleanup warning | shared_network_flow.go:521-533; shared_rewrite_traffic_netns_test.go:100-113 |
 //! | E2E8 | the runtime's close detaches the classifiers and restores route_localnet ("0") | shared_rewrite_dataplane.go:562-609, 774-798 |
+//! | T1 | with TCP enabled the client connects to the original 203.0.113.20:443 and sees that peer: the SYN is rewritten by ingress to a token, the SYN-ACK back by egress | shared_network.bpf.c:150-247 (ingress_ipv4, initial_tcp_syn at :201), :249-301; shared_network_flow.h:175-199; shared_network_rewrite.h:35-75 (TCP checksum offset :49); shared_rewrite_traffic_netns_test.go:144-158 |
+//! | T2 | the shared TCP listener's accept loop accepts it from the client's address and port, its local address a token in 127.128.0.0/9 on the listener port | shared_rewrite_traffic_netns_test.go:159-167; sing-box 8fcc403 shared_rewrite_connection.go:23-45 |
+//! | T3 | the real backend's TCP `LookupFlow(client, token)` gives the original 203.0.113.20:443 and the router end's index | shared_network_flow.go:17-57; shared_rewrite_traffic_netns_test.go:168-174; shared_rewrite_connection.go:30-38 |
+//! | T4 | a 1 MiB payload written by the client is echoed back byte for byte through both rewrites (segmentation as well as small segments) | shared_rewrite_traffic_netns_test.go:176-202 |
+//! | T5 | the client's write shutdown ends the echo without error (FIN through ingress); the echo side's close reaches the client as end of stream (FIN through egress) | shared_rewrite_traffic_netns_test.go:203-212 |
+//! | T6 | the flow is released once the connection is done; rewrite and token reservation failures stay 0 (E2E7) | shared_rewrite_connection.go:159-170 (releaseFlow); shared_rewrite_traffic_netns_test.go:100-113 |
 //!
 //! Divergences (推断):
 //! - Go's "no checksum" case sends a raw frame from the client; here a socket with SO_NO_CHECK
 //!   (the kernel sends UDP checksum 0), which exercises the same ingress branch.
-//! - Not covered here: the TCP exchange (shared_rewrite_traffic_netns_test.go:144-213), the raw
-//!   frame whose headers sit in page fragments (:270-282, `sendPagedFrame`), and TCX (not done).
+//! - Not covered here: the raw frame whose headers sit in page fragments (:270-282,
+//!   `sendPagedFrame`), and TCX (not done).
+//! - TCP: the accepted connection is bound as ext `SharedConnDeps::route` binds it (the backend's
+//!   `lookup_flow(PROTOCOL_TCP, …)`, then `release_flow` when done), called here directly because
+//!   the tc crate cannot depend on ext; the payload is pseudo-random (xorshift) instead of
+//!   crypto/rand.
 //! - Under KITE_EBPF_PRIV=1 nothing is skipped: the object always exists (the built-in one or the
 //!   loader fixture), and the job checks clsact on a veth first; any failure panics.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -53,6 +66,7 @@ use core_ebpf_udp_nat::shared_packet::{
 };
 use core_ebpf_udp_nat::shared_udp_state::SharedUdpClientTable;
 
+use crate::cgroup_socket::PROTOCOL_TCP;
 use crate::delivery_hook_prod::tests::isolated;
 use crate::shared_backend_ops::{SharedFlowBackend, SharedFlowRuntime};
 use crate::shared_backend_prod::{privileged_shared_network_object, SharedRewriteConfig};
@@ -63,7 +77,9 @@ use crate::shared_network::FlowHandle;
 use crate::shared_rewrite::SharedKernelRuntime;
 use crate::shared_rewrite_prod::{new_prod_shared_runtime, prepare_prod_shared_backend, ProdSharedBackend};
 use crate::tc_conn::packet_destinations_from_oob;
-use crate::tc_listeners::{host_listen_address, InternalListenerSet, ListenerPlan, ProdListener};
+use crate::tc_listeners::{
+    host_listen_address, spawn_accept_loop, AcceptedConn, InternalListenerSet, ListenerPlan, ProdListener,
+};
 use crate::tc_udp_loop::spawn_udp_read_loop;
 
 const ROUTER: &str = "sbe2e0";
@@ -71,6 +87,10 @@ const CLIENT: &str = "sbe2e1";
 const ROUTER_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 253, 0, 1);
 const CLIENT_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 253, 0, 2);
 const ORIGINAL: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20)), 4433);
+/// `sharedRewriteTrafficTCPDestination` (shared_rewrite_traffic_netns_test.go:26)
+const ORIGINAL_TCP: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20)), 443);
+/// the Go test's TCP payload, `1<<20` (shared_rewrite_traffic_netns_test.go:177)
+const TCP_PAYLOAD: usize = 1 << 20;
 const OTHER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 21)), 5353);
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// `SO_NO_CHECK` (asm-generic/socket.h; the libc crate has it only for l4re)
@@ -79,6 +99,21 @@ const SO_NO_CHECK: libc::c_int = 11;
 /// 127.128.0.0/9, the token prefix of the Go test.
 fn is_token(address: IpAddr) -> bool {
     matches!(address, IpAddr::V4(v) if v.octets()[0] == 127 && v.octets()[1] >= 128)
+}
+
+/// Test support: `len` bytes of xorshift64 output from `seed` (nonzero), in place of the Go test's
+/// crypto/rand payload (shared_rewrite_traffic_netns_test.go:177-181).
+fn pseudo_random_payload(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
 }
 
 fn sh(args: &[&str]) -> String {
@@ -196,13 +231,14 @@ fn reply(client: &UdpSocket, what: &str) -> (Vec<u8>, SocketAddr) {
 /// The client namespace (run on a thread of its own): unshares the thread's network namespace,
 /// reports its thread id, waits for the router to move the client veth end in, configures it
 /// (10.253.0.2/24, default via 10.253.0.1) and hands back two UDP sockets made there (the second
-/// sends without UDP checksums); it stays until `done` closes so the namespace outlives the test.
+/// sends without UDP checksums); then it makes a TCP connection for each request (a socket's
+/// namespace is its creator's) until the request channel closes, so the namespace outlives the test.
 fn client_namespace(
     offload: bool,
     tid: mpsc::Sender<libc::c_long>,
     moved: mpsc::Receiver<()>,
     sockets: mpsc::Sender<(UdpSocket, UdpSocket)>,
-    done: mpsc::Receiver<()>,
+    connects: mpsc::Receiver<ConnectRequest>,
 ) {
     // SAFETY: unshare(2) of this thread's network namespace.
     assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0, "{}", std::io::Error::last_os_error());
@@ -234,11 +270,16 @@ fn client_namespace(
         socket.set_read_timeout(Some(TIMEOUT)).unwrap();
     }
     sockets.send((client, no_check)).unwrap();
-    let _ = done.recv();
+    while let Ok((destination, reply)) = connects.recv() {
+        let _ = reply.send(TcpStream::connect_timeout(&destination, TIMEOUT));
+    }
 }
 
-/// E2E1–E2E8 for one checksum mode.
-fn shared_udp_end_to_end(offload: bool) {
+/// A TCP connection the client namespace makes: the destination, where to send the stream.
+type ConnectRequest = (SocketAddr, mpsc::Sender<std::io::Result<TcpStream>>);
+
+/// E2E1–E2E8 for one checksum mode; with `tcp`, T1–T6 first on the same plane.
+fn shared_end_to_end(offload: bool, tcp: bool) {
     isolated(|| {
         sh(&["ip", "link", "set", "lo", "up"]);
         sh(&["ip", "link", "add", ROUTER, "type", "veth", "peer", "name", CLIENT]);
@@ -250,29 +291,92 @@ fn shared_udp_end_to_end(offload: bool) {
         let (tid_tx, tid_rx) = mpsc::channel();
         let (moved_tx, moved_rx) = mpsc::channel();
         let (sockets_tx, sockets_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let (connect_tx, connect_rx) = mpsc::channel::<ConnectRequest>();
         std::thread::scope(|s| {
-            let client_thread = s.spawn(move || client_namespace(offload, tid_tx, moved_rx, sockets_tx, done_rx));
+            let client_thread = s.spawn(move || client_namespace(offload, tid_tx, moved_rx, sockets_tx, connect_rx));
             let tid = tid_rx.recv_timeout(TIMEOUT).expect("the client namespace");
             let path = format!("/proc/{}/task/{tid}/ns/net", std::process::id());
             sh(&["ip", "link", "set", CLIENT, "netns", &path]);
             moved_tx.send(()).unwrap();
             let (client, no_check) = sockets_rx.recv_timeout(Duration::from_secs(10)).expect("the client sockets");
-            exchange(&client, &no_check);
-            drop(done_tx);
+            let connect = move |destination: SocketAddr| {
+                let (tx, rx) = mpsc::channel();
+                connect_tx.send((destination, tx)).unwrap();
+                rx.recv_timeout(Duration::from_secs(10))
+                    .expect("the client namespace")
+                    .unwrap_or_else(|e| panic!("connect to {destination}: {e}"))
+            };
+            exchange(&client, &no_check, tcp.then_some(&connect as &dyn Fn(SocketAddr) -> TcpStream));
+            drop(connect);
             client_thread.join().unwrap();
         });
     });
 }
 
-/// The router side of E2E1–E2E8.
-fn exchange(client: &UdpSocket, no_check: &UdpSocket) {
+/// T1–T6 for one connection the client made to [`ORIGINAL_TCP`]; returns after the flow is
+/// released.
+fn exchange_tcp(
+    conn: TcpStream,
+    accepted: &mpsc::Receiver<AcceptedConn>,
+    flows: &dyn SharedFlowBackend,
+    port: u16,
+    router_index: u32,
+) {
+    // T1: the client sees the original as its peer
+    assert_eq!(conn.peer_addr().unwrap(), ORIGINAL_TCP, "client remote address");
+    // T2: accepted on the shared TCP listener at a token
+    let accepted = accepted.recv_timeout(TIMEOUT).expect("accept the rewritten connection");
+    let token = accepted.origin_destination;
+    assert!(is_token(token.ip()) && token.port() == port, "accepted local address {token}, want a token on {port}");
+    assert_eq!(accepted.source, SocketAddr::new(IpAddr::V4(CLIENT_ADDRESS), conn.local_addr().unwrap().port()));
+    // T3: the real backend's TCP lookup
+    let (original, _source_mac, flow) =
+        flows.lookup_flow(PROTOCOL_TCP, accepted.source, token).expect("look up the rewritten flow");
+    assert_eq!(original, ORIGINAL_TCP, "original destination");
+    assert_eq!(flow.original_key.ifindex, router_index, "flow interface");
+    // T4: 1 MiB echoed through both rewrites
+    let payload = pseudo_random_payload(TCP_PAYLOAD, 0x5eed_0f_c0ffee);
+    let server = TcpStream::from(accepted.fd);
+    for stream in [&conn, &server] {
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    }
+    std::thread::scope(|s| {
+        let echo = s.spawn(move || {
+            let mut read = server.try_clone()?;
+            let mut write = server;
+            let copied = std::io::copy(&mut read, &mut write)?;
+            drop(write);
+            drop(read);
+            Ok::<u64, std::io::Error>(copied)
+        });
+        let mut writer = conn.try_clone().unwrap();
+        let payload_ref = &payload;
+        let write = s.spawn(move || writer.write_all(payload_ref));
+        let mut reply = vec![0u8; TCP_PAYLOAD];
+        (&conn).read_exact(&mut reply).expect("read the echoed stream");
+        write.join().unwrap().expect("write the stream");
+        assert!(reply == payload, "echoed stream differs from the payload");
+        // T5: FIN each way
+        conn.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(echo.join().unwrap().expect("echo the stream"), TCP_PAYLOAD as u64);
+        let mut rest = [0u8; 16];
+        assert_eq!((&conn).read(&mut rest).expect("the end of the echoed stream"), 0, "end of stream");
+    });
+    drop(conn);
+    // T6: release when the connection is done (SharedFlowRelease in ext)
+    flows.release_flow(&flow);
+}
+
+/// The router side of E2E1–E2E8 (and T1–T6 first when `connect` is given).
+fn exchange(client: &UdpSocket, no_check: &UdpSocket, connect: Option<&dyn Fn(SocketAddr) -> TcpStream>) {
+    let tcp = connect.is_some();
     let router_index = if_index(ROUTER);
     let client_ip = IpAddr::V4(CLIENT_ADDRESS);
 
     // the shared set's UDP listener, as the shared rewrite starts it (SE1)
     let listeners: Listeners = Arc::default();
-    let plan = ListenerPlan { enable_tcp: false, enable_udp: true, enable_ipv4: true, enable_ipv6: false };
+    let plan = ListenerPlan { enable_tcp: tcp, enable_udp: true, enable_ipv4: true, enable_ipv6: false };
     let mut new = |network, ipv6, port| ProdListener::open_at(network, ipv6, port, host_listen_address(ipv6));
     listeners.lock().unwrap().start(plan, &mut new, None).unwrap();
     let (port, receiver) = {
@@ -283,7 +387,7 @@ fn exchange(client: &UdpSocket, no_check: &UdpSocket) {
     // E2E1: the production runtime attaches the shared classifiers on the router end
     let config = SharedRewriteConfig {
         listener_port: port,
-        enable_tcp: false,
+        enable_tcp: tcp,
         enable_udp: true,
         redirect_ipv4: Some(Prefix::parse("127.128.0.0/9").unwrap()),
         redirect_ipv6: None,
@@ -319,6 +423,24 @@ fn exchange(client: &UdpSocket, no_check: &UdpSocket) {
         },
     )
     .unwrap();
+    // T1–T6: the shared TCP listener's accept loop, one connection
+    let (accepted_tx, accepted) = mpsc::channel::<AcceptedConn>();
+    let acceptor = tcp.then(|| listeners.lock().unwrap().tcp4.as_ref().expect("tcp4 listener").acceptor().unwrap());
+    let accept_loop = acceptor.map(|acceptor| {
+        let logs = logs.clone();
+        spawn_accept_loop(
+            acceptor,
+            move |line| logs.lock().unwrap().push(line),
+            move |conn| {
+                let _ = accepted_tx.send(conn);
+            },
+        )
+        .unwrap()
+    });
+    if let Some(connect) = connect {
+        exchange_tcp(connect(ORIGINAL_TCP), &accepted, &*flows, port, router_index);
+    }
+
     let backend = Arc::new(Flows(flows.clone()));
     let b = backend.clone();
     let source_fn: SharedUdpBackendSource<FlowHandle> =
@@ -401,6 +523,10 @@ fn exchange(client: &UdpSocket, no_check: &UdpSocket) {
     // E2E8: close detaches the classifiers and restores route_localnet
     listeners.lock().unwrap().close().unwrap();
     reader.join().unwrap();
+    if let Some(accept_loop) = accept_loop {
+        accept_loop.join().unwrap();
+    }
+    assert!(accepted.try_recv().is_err(), "an unexpected TCP connection");
     assert!(logs.lock().unwrap().is_empty(), "{:?}", logs.lock().unwrap());
     drop(flows);
     SharedKernelRuntime::close(&mut runtime).expect("close the runtime");
@@ -423,8 +549,34 @@ fn e2e_shared_udp_through_the_tc_rewrite_over_the_kernel() {
         eprintln!("skipped: set KITE_EBPF_PRIV=1 (needs root)");
         return;
     }
-    shared_udp_end_to_end(false);
-    shared_udp_end_to_end(true);
+    shared_end_to_end(false, false);
+    shared_end_to_end(true, false);
+}
+
+/// T1–T6 then E2E2–E2E8 on one plane with the TCP and UDP listeners, with transmit checksum
+/// offload disabled on both veth ends, then enabled (shared_rewrite_traffic_netns_test.go:36-114,
+/// the clsact cases).
+#[test]
+#[ignore]
+fn e2e_shared_tcp_through_the_tc_rewrite_over_the_kernel() {
+    if std::env::var("KITE_EBPF_PRIV").as_deref() != Ok("1") {
+        eprintln!("skipped: set KITE_EBPF_PRIV=1 (needs root)");
+        return;
+    }
+    shared_end_to_end(false, true);
+    shared_end_to_end(true, true);
+}
+
+/// Test support `pseudo_random_payload`: the length asked for, the same bytes for a seed, other
+/// bytes for another seed, and not a repeated byte.
+#[test]
+fn pseudo_random_payload_is_deterministic_and_varied() {
+    let a = pseudo_random_payload(1003, 7);
+    assert_eq!(a.len(), 1003);
+    assert_eq!(a, pseudo_random_payload(1003, 7));
+    assert_ne!(a, pseudo_random_payload(1003, 8));
+    assert!(a.iter().any(|&b| b != a[0]));
+    assert!(pseudo_random_payload(0, 7).is_empty());
 }
 
 /// Test support `is_token`: only 127.128.0.0/9 (the Go test's token prefix).
