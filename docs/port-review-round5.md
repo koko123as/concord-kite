@@ -4329,3 +4329,8 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 
 ### 结论
 - **347232b：过，无须修**（确认）→ 并入批 59（预跑 jobs=all）。
+
+### 批 59 合入（确认）
+- ck22-m d817060 → 6d0b7a7（`merge: wip/feat/r28-c3 (347232b) into batch59`，--no-ff，无冲突）。
+- 预跑 wip/ci/m-r28-2 @6d0b7a7，jobs=all，run 53125954717：七作业全 success，VERDICT: GREEN（第 1 轮）。
+- 推送：integrate/ebpf d817060 → 6d0b7a7（快进，只推一次）；integrate/ebpf 自身 run 53128269735（pull_request）。下一节 §211、批 60。
