@@ -440,3 +440,25 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - N1-b：方案③。决定：gen 生成时按 NetProxy inbound/ebpf.go:29-31 查 EBPF_LOCAL_CGROUP_PATH（非空须以 / 开头且本机数据平面为 cgroup，空数据平面按 :95-100 视为 socket_assign），报原文「本机 cgroup 路径必须为绝对路径且使用 cgroup 数据平面」；面板 API 不查（该键面板不能编辑）；不改 settings.def。实现 settings.rs `validate_ebpf_for_gen`，gen.rs `eb_check_settings`。
 - d6：决定：面板保存设置时，若改到 regen 键，先把写入套到候选 settings 文件、完整生成并跑核心 `concord -t --android`，失败不保存并返回错误。参考 NetProxy 保存流程 host/config.go:169-197（候选临时文件 → validateInboundTree = Prepare + `sing-box check`，config_validation.go:20-41、lifecycle_process.go:32-40 → 才 rename）。理由：单键合法的值仍可能让生成（Root/分应用冲突、cgroup 路径）或核心失败，以前会先保存再 apply 失败，settings.ini 与运行配置不一致。只改非 regen 键不检查（生成不读它们）。检查期间 gen 不改 run/mode.json、已存在的 kite-bypass.txt 不重写（推断无其他依赖 settings 的副作用）。
 - d7：决定：EBPF_LOCAL_INCLUDE_ANDROID_USER 每项 0..=42948（(2³²−2−99999)/100000，sing-box protocol/ebpf/config.go:181-185），超出报 `invalid include-android-user: <值>`（docs/ebpf-config.md:115）；非整数仍报 kite 文本；面板 API 与 gen 都查；应用名单「用户ID:包名」≤21473 不变（§109）。
+
+## F1b（第十三轮跟进）：非 fake-ip DNS 且 EBPF_FAKEIP_ICMP=reply 时 gen 是否提前报错：已定
+
+- 决定：gen（concordd）**不**提前报错，也不加 WARN；照常写 `fakeip-icmp: reply`，由核心报错。
+- NetProxy 引用：NetProxy dfa0788 宿主只查取值，`src/netproxyd/internal/inbound/ebpf.go`:21-23（非 off/reply 报
+  `ebpf.fakeip_icmp_invalid`「FakeIP ICMP 模式只能是 off 或 reply」，concordd `settings.rs` 已同文案）；是否有 FakeIP 段不在宿主判断，
+  交给核心：sing-box e04d310 `protocol/ebpf/inbound.go`:369-375 只从 DNS 真正运行的 FakeIP transport 取段，:379-383 →
+  `config.go`:240-241 无段即 `fakeip_icmp=reply requires a FakeIP range to be configured (dns fakeip transport)`。NetProxy 保存设置时
+  `host/config_validation.go`:20-41 跑 `sing-box check`（box.New 即构造入站），所以这个错误在保存时就出来，不靠宿主预查。
+- 理由：
+  1. 「核心缺省 v4 段」已在核心侧修掉（确认）：`native/core-patches/0002-listener-factory-engine-hooks.patch`
+     `listener_fake_ip_ranges`（6c6870e，已在 batch76b）只在 `dns.enable` 且 `enhanced-mode: fake-ip` 时把段交给扩展监听器，
+     redir-host / normal / DNS 关闭一律 `(None, None)`，不再因 `fake-ip-range` 有缺省值而放过；随后
+     `core-ebpf/config/src/factory.rs::parse_listener` → `inbound.rs`:241 `validate_fakeip_icmp`（`config.rs`:278-280）报
+     `fakeip-icmp=reply requires a FakeIP range to be configured (dns.fake-ip-range)`（单测 `factory.rs::profile_values_reach_new_inbound`）。
+  2. 报错时机与 NetProxy 对齐（推断 `concord -t` 走同一加载路径：patch 0002 把监听器解析放进 `load_raw`）：面板改 regen 键（含
+     `EBPF_FAKEIP_ICMP`、`SUB_DNS`）时 d6 `service check-settings` 先 gen 再 `concord -t -c … --android`，失败不保存、返回核心原文；
+     订阅自带 dns 块变成非 fake-ip 之类不经面板的变化，则在启动时由核心报同一句并记入 last_error。
+  3. gen 自己判断要复刻核心的 DNS 生效规则（`SUB_DNS=1` 用订阅 dns 块、`dns.enable`、`enhanced-mode` 缺省 redir-host、
+     `dns.ipv6` 决定 v6 段），两处判断会漂移；NetProxy 宿主同样不做。
+- 不改代码，无新单测（既有覆盖：核心 `factory.rs::profile_values_reach_new_inbound`、patch 0002
+  `listener_fake_ip_ranges_follow_the_running_pools`、`config.rs` validate_fakeip_icmp 表驱动用例）。
