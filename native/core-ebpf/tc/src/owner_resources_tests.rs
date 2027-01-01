@@ -339,3 +339,77 @@ fn cg3_cgroup_backend_is_a_kernel_runtime_owner() {
     let b: std::sync::Arc<dyn KernelRuntimeOwner> = std::sync::Arc::new(cgroup_backend(runtime_objects()));
     assert_eq!(ids(&b.runtime_resources()), (vec![1, 2], vec![10, 11, 12]));
 }
+
+// ---- SB: the self-bypass owner ----
+
+/// SB1 — runtime_resources.go:134-145 (`add` :34-36, 48-50 skips nil; :37-41 joins an info
+/// error); map_occupancy.go:123-127 `selfBypassMapMetadata`: the held programs, then `sockets`
+/// with `selfBypassMapMetadata` and `storage` as runtime; -1 (nil) skipped.
+#[test]
+fn sb1_self_bypass_programs_and_maps_with_their_metadata() {
+    use core_ebpf_selfbypass::self_bypass::SelfBypassRuntimeFds;
+    let fds = SelfBypassRuntimeFds { programs: vec![201, -1, 202, 203], sockets: 100, storage: 101 };
+    let program = |fd: i32| {
+        if fd == 203 {
+            Err("get program info: bad file descriptor".into())
+        } else {
+            Ok(Some(prog(fd as u32)))
+        }
+    };
+    let r = self_bypass_resources(&fds, program, |fd| map(fd as u32));
+    assert_eq!(ids(&r), (vec![201, 202], vec![100, 101]));
+    assert_eq!(metadata(&r), vec![MapMetadata::SELF_BYPASS, MapMetadata::RUNTIME]);
+    assert!(MapMetadata::SELF_BYPASS.admission_critical && MapMetadata::SELF_BYPASS.socket_metadata);
+    assert_eq!(r.errors, vec!["get program info: bad file descriptor"]);
+
+    // userspace mode: only the cookie map; unused: nothing
+    let fds = SelfBypassRuntimeFds { programs: vec![], sockets: 100, storage: -1 };
+    let r = self_bypass_resources(&fds, |_| unreachable!(), |fd| map(fd as u32));
+    assert_eq!((ids(&r), metadata(&r)), ((vec![], vec![100]), vec![MapMetadata::SELF_BYPASS]));
+    let none = SelfBypassRuntimeFds { programs: vec![], sockets: -1, storage: -1 };
+    assert_eq!(self_bypass_resources(&none, |_| unreachable!(), |_| unreachable!()), RuntimeResources::default());
+}
+
+/// SB2 — diagnostics_api.go:85, kernel_runtime_adapter.go:14-16: the self-bypass is a
+/// `kernelRuntimeOwner`; without kernel objects (an unused in-memory instance) it reports
+/// nothing, no error (runtime_resources.go:135-137 nil / empty).
+#[test]
+fn sb2_self_bypass_is_a_kernel_runtime_owner() {
+    use crate::runtime_resources::KernelRuntimeOwner;
+    use core_ebpf_selfbypass::memory::MemoryKernel;
+    use core_ebpf_selfbypass::procfs::SoCookie;
+    let b = core_ebpf_selfbypass::SelfBypass::with_kernel(
+        Box::new(MemoryKernel::default()),
+        Box::new(SoCookie),
+        Box::new(core_ebpf_selfbypass::procfs::ProcSelfFd),
+    );
+    let b: std::sync::Arc<dyn KernelRuntimeOwner> = std::sync::Arc::new(b);
+    assert_eq!(b.runtime_resources(), RuntimeResources::default());
+}
+
+/// SB3 — runtime_resources.go:134-145 over the kernel; self_bypass.go:1736-1766 (Close drops the
+/// maps): a userspace self-bypass around a created `sb_self_sockets` reports that map by its
+/// kernel id with `selfBypassMapMetadata` and no program; closed, nothing.
+#[test]
+#[ignore]
+fn sb3_self_bypass_map_over_the_kernel() {
+    use crate::runtime_resources::KernelRuntimeOwner;
+    use core_ebpf_selfbypass::kernel::SelfBypassKernel;
+    if std::env::var("KITE_EBPF_PRIV").as_deref() != Ok("1") {
+        eprintln!("skipped: set KITE_EBPF_PRIV=1 (needs CAP_BPF / root)");
+        return;
+    }
+    let map = core_ebpf_selfbypass::real::SysKernel::default().create_socket_map(64).unwrap();
+    let b = core_ebpf_selfbypass::SelfBypass::new(map, Box::new(core_ebpf_selfbypass::procfs::SoCookie));
+    let want = b.with_runtime_fds(|f| {
+        assert_eq!((f.programs.len(), f.storage), (0, -1));
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(f.sockets) };
+        crate::runtime_resources_prod::map_info_by_fd(fd).unwrap().expect("a created map has an id")
+    });
+    assert_eq!(want.1.name, "sb_self_sockets");
+    let r = b.runtime_resources();
+    assert_eq!((ids(&r), metadata(&r)), ((vec![], vec![want.0]), vec![MapMetadata::SELF_BYPASS]));
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    b.close().unwrap();
+    assert_eq!(b.runtime_resources(), RuntimeResources::default());
+}

@@ -173,6 +173,18 @@ pub struct SelfBypassDiagnostics {
     pub fallback_attempts: Vec<FallbackAttempt>,
 }
 
+/// What [`SelfBypass::with_runtime_fds`] hands over (runtime_resources.go:139-143): kernel FDs,
+/// `-1` where Go holds nil.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelfBypassRuntimeFds {
+    /// `b.programs`: one per held cgroup link.
+    pub programs: Vec<i32>,
+    /// `b.sockets` (`sb_self_sockets`).
+    pub sockets: i32,
+    /// `b.storage` (`sb_self_store`).
+    pub storage: i32,
+}
+
 #[derive(Default)]
 struct State {
     sockets: Option<Box<dyn CookieMap>>,
@@ -798,6 +810,22 @@ impl SelfBypass {
         } else {
             selected
         }
+    }
+
+    // ------------------------------------------------------------------ runtime resources
+
+    /// sing-ebpf @57b271b runtime_resources.go:134-145 `SelfBypass.RuntimeResources` up to
+    /// `r.add`: under `b.access.RLock()`, `b.programs` (here one per held link, the program it
+    /// keeps attached) and the maps `sockets` / `storage` as kernel FDs, `-1` for Go's nil. `f`
+    /// runs under the read lock so the descriptors stay open while their infos are read.
+    pub fn with_runtime_fds<T>(&self, f: impl FnOnce(&SelfBypassRuntimeFds) -> T) -> T {
+        let s = self.read();
+        let fds = SelfBypassRuntimeFds {
+            programs: s.links.iter().flatten().map(|l| l.program_fd().unwrap_or(-1)).collect(),
+            sockets: s.sockets.as_ref().map_or(-1, |m| m.fd()),
+            storage: s.storage.as_ref().map_or(-1, |m| m.fd()),
+        };
+        f(&fds)
     }
 
     // ------------------------------------------------------------------ diagnostics

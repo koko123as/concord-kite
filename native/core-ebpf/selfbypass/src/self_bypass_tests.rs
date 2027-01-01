@@ -567,3 +567,31 @@ fn open_socket_cookies_tracks_descriptors() {
     drop(sock);
     assert!(!procfs::ProcSelfFd.open_cookies().unwrap().contains(&cookie));
 }
+
+/// SB1 — sing-ebpf @57b271b internal/core/runtime_resources.go:134-145 (`b.programs`,
+/// `b.sockets`, `b.storage` under `b.access.RLock()`) with self_bypass.go:1038-1047 (the
+/// socket-create path keeps both programs) and :1736-1766 (a failed close keeps the programs, a
+/// completed one drops them and the maps): an unused instance holds nothing (-1 = Go's nil), an
+/// attached one its links' programs and both maps, a link whose close failed still its program,
+/// a closed one nothing.
+#[test]
+fn sb1_runtime_fds_follow_the_held_links_and_maps() {
+    let (b, _) = bypass_with(MemoryKernelConfig::default());
+    let none = SelfBypassRuntimeFds { programs: vec![], sockets: -1, storage: -1 };
+    assert_eq!(b.with_runtime_fds(Clone::clone), none);
+    b.attach_cgroup(SelfBypassCgroupConfig { enable_socket_storage: true, ..tcp_udp6() }).unwrap();
+    assert_eq!(b.mode(), SelfBypassMode::CgroupSocket);
+    assert_eq!(
+        b.with_runtime_fds(Clone::clone),
+        SelfBypassRuntimeFds { programs: vec![1001, 1002], sockets: 100, storage: 101 }
+    );
+    b.close().unwrap();
+    assert_eq!(b.with_runtime_fds(Clone::clone), none);
+
+    let b = bare();
+    b.test_state(|t| t.push_link(Box::new(MemoryLink::retryable(1))));
+    assert!(b.close().is_err());
+    assert_eq!(b.with_runtime_fds(|f| f.programs.clone()), vec![1000], "a link that failed to close keeps its program");
+    b.close().unwrap();
+    assert_eq!(b.with_runtime_fds(Clone::clone), none);
+}
