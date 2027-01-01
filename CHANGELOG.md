@@ -5,6 +5,9 @@
 ### 面板
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。
 
+### 启动
+- `service start` 等核心打出 `[INFO] started` 的上限由 10 秒改为 30 秒，自核心启动起算（照 NetProxy `lifecycle.go:23` `serviceReadyTimeout`）：慢机上晚于 10 秒才报出的监听器故障不再被当成启动成功。
+
 ## r10（2027-01-02）
 
 > 模块版本 v0.1.2（versionCode 1000）。本版经 CI 与 Android 模拟器（API 34）验证；真机点按清单见 `docs/device-check.md` §8a。

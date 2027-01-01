@@ -122,7 +122,7 @@ sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sin
       `cmd/sing-box/cmd_run.go:176-180, :203-205, :29-36` `start service` 错误 → `log.Fatal` 退出——inbound（含 eBPF
       入站）起不来时 sing-box 进程退出，NetProxy 启动失败。
     - 决定：`start_core` 在控制器端口起来后，等核心日志出现 `[INFO] started`（bins/desktop standalone.rs：控制器先于
-      引擎启动；至多 10 s，核心退出则不再等），再用与热重载相同的 `listener_faults`（FAULT_SETTLE 300 ms）读本次启动的
+      引擎启动；至多 30 s，自核心启动起算，核心退出则不再等；A7 见下），再用与热重载相同的 `listener_faults`（FAULT_SETTLE 300 ms）读本次启动的
       run/concord.log（启动前已清空）。有故障 → service.log 记 `ERROR: the core started but its listeners did not: …`、
       写 run/last_error `监听器没有启动：…`、不更新 profile.good.yaml、不存 start 修订；`start` 随后停核心、返回 1。
       不退回内置 DNS / 上一份可用配置（NetProxy 启动失败不换配置；那两个回退只针对核心拒绝配置）。
@@ -131,6 +131,13 @@ sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sin
     - 测试：tests/service.rs「start: a listener the core did not start fails the start」「start: listener fault: in
       run/last_error, core stopped, no revision, last good profile kept」「start: listeners started: running, last_error
       cleared」（替身核心 `core.listenfault`：`[INFO] started` 后 120 ms 再打故障行）。
+    - A7（ck32，2027-01-02）等 `[INFO] started` 的上限 START_FAULT_WAIT 由 10 s 改为 30 s，自核心启动起算。
+      决定：照 NetProxy。NetProxy 引用（确认打开）：dfa0788 `src/netproxyd/internal/host/lifecycle.go:23`
+      `serviceReadyTimeout = 30 * time.Second`，`:248` 在拉起 sing-box 后即调 `waitForServiceReady(..., serviceReadyTimeout, 0)`，
+      `lifecycle_process.go:97` 探测上下文 `context.WithTimeout(ctx, timeout)` 从那时起算（:103-111 等核心报告已启动）。
+      理由：10 s 到点并不判失败，只是提前读故障行；慢机上 10 s 后才打出的监听故障会被当成启动成功。30 s 与面板
+      `Limit::Start` 120 s 相比仍有余量（控制器端口最多约 16 s 加 30 s）。单测：service.rs
+      `start_fault_wait_is_netproxys_service_ready_timeout`（注 lifecycle.go:23、:248，lifecycle_process.go:97）。
 
 ## Q-D2（第四轮 d2fix）：默认接口查找里没法照搬 Go 的三处（只登记，不改行为）
 
