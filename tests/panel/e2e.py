@@ -472,6 +472,8 @@ def main():
         check(applies() > n0, "settings: EBPF_UDP_FRAGMENT regenerates the profile (regen)")
         toggle("网络", "UDP 分片", "EBPF_UDP_FRAGMENT")  # back to 0
         n0 = applies()
+        # (the 关闭 option's sub must not contain 本机回应: pick() clicks the first row with the text)
+        check(page.locator(".sheet .row", has_text="本机回应").count() == 0, "settings: FakeIP ICMP sheet closed before picking")
         pick("网络", "FakeIP ICMP", "本机回应", "EBPF_FAKEIP_ICMP", "reply")
         check(applies() > n0 and row("FakeIP ICMP").locator("text=本机回应").count() > 0, "settings: EBPF_FAKEIP_ICMP=reply shown and regenerates the profile")
         pick("网络", "FakeIP ICMP", "关闭", "EBPF_FAKEIP_ICMP", "off")

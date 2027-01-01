@@ -141,7 +141,7 @@ const DNS_OPTS = [
 // ebpf.go:21-23). reply: this build loads no TC ICMP echo object yet, so the core refuses the TC start
 // (core-ebpf tc prepare_prod.rs ICMP_ECHO_REPLY_UNAVAILABLE, shared_backend_prod.rs), said in its sub
 const FAKEIP_ICMP_OPTS = [
-  { value: 'off', label: '关闭（推荐）', sub: '对 FakeIP 地址的 ping 不在本机回应' },
+  { value: 'off', label: '关闭（推荐）', sub: '对 FakeIP 地址的 ping 照常交给核心，不在 eBPF 层应答' },
   { value: 'reply', label: '本机回应', sub: '在 eBPF 层直接回应对 FakeIP 地址的 ping。需要 TC 数据面（本机 socket_assign 或开启共享）和 FakeIP 网段；当前版本尚未加载 ICMP 回应程序，选此项 eBPF 入站会启动失败' },
 ];
 const LOCAL_PLANE_OPTS = [
