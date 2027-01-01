@@ -697,14 +697,35 @@ pub fn read_counters(
 
 /// LC8: the listener sets `udp.receive` reads (diagnostics_snapshot.go:326-327, :331 at 8fcc403):
 /// `i.listeners` (here the cgroup set), `i.tcListeners`, `shared.listeners`.
-#[derive(Clone, Default)]
-pub struct UdpReceiveListeners {
-    pub cgroup: Option<crate::cgroup_dataplane::CgroupListeners>,
-    pub socket_assign: Option<crate::tc_dataplane::TcListeners>,
-    pub packet_rewrite: Option<crate::shared_rewrite_prod::SharedListeners>,
+///
+/// Generic over the listener (M-204-1, review §204): the product sets hold `ProdListener`, the
+/// unprivileged LC8 test a fake `UdpReadDiagnosticsSource`, so ext's tests need no test-only
+/// `ProdListener` constructor (ext is tested as a non-member path dependency, which cargo will not
+/// test with dev-dependencies, so a dev-dependency `test-listener` feature on tc is not possible).
+pub struct UdpReceiveListeners<L = core_ebpf_tc::tc_listeners::ProdListener> {
+    pub cgroup: Option<Arc<Mutex<core_ebpf_tc::tc_listeners::InternalListenerSet<L>>>>,
+    pub socket_assign: Option<Arc<Mutex<core_ebpf_tc::tc_listeners::InternalListenerSet<L>>>>,
+    pub packet_rewrite: Option<Arc<Mutex<core_ebpf_tc::tc_listeners::InternalListenerSet<L>>>>,
 }
 
-impl UdpReceiveListeners {
+// Hand-written: the listener itself need not be Clone / Default (ProdListener is neither).
+impl<L> Clone for UdpReceiveListeners<L> {
+    fn clone(&self) -> Self {
+        Self {
+            cgroup: self.cgroup.clone(),
+            socket_assign: self.socket_assign.clone(),
+            packet_rewrite: self.packet_rewrite.clone(),
+        }
+    }
+}
+
+impl<L> Default for UdpReceiveListeners<L> {
+    fn default() -> Self {
+        Self { cgroup: None, socket_assign: None, packet_rewrite: None }
+    }
+}
+
+impl<L: core_ebpf_tc::tc_listeners::UdpReadDiagnosticsSource> UdpReceiveListeners<L> {
     /// LC8: `cgroup`, `socket_assign`, then `packet_rewrite`; each set's lock taken alone.
     pub fn read(&self) -> Vec<core_ebpf_config::runtime_diagnostics::EbpfUdpReceiveDiagnostics> {
         let mut receive = Vec::new();
@@ -1130,15 +1151,18 @@ mod tests {
         assert!(v.udp.nat.queue_byte_capacity > 0);
     }
 
-    /// A started UDP listener bound to loopback, its batch slot published (`published`) or not.
-    fn udp_listener(published: bool) -> core_ebpf_tc::tc_listeners::ProdListener {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let l = core_ebpf_tc::tc_listeners::ProdListener::udp_from_bound(socket).unwrap();
-        if published {
-            let slot = l.udp_receiver().unwrap().batch_slot();
-            *slot.lock().unwrap() = Some(Arc::new(core_ebpf_tc::udp_oob_batch::OobPacketBatchCounters::default()));
+    /// A UDP listener for LC8: `Some` counters once its batch reader is published, `None` while it
+    /// reads one datagram at a time (`ProdListener::udp_read_diagnostics`, LB7).
+    struct FakeUdpListener(Option<core_ebpf_tc::udp_oob_batch::OobPacketBatchReadDiagnostics>);
+
+    impl core_ebpf_tc::tc_listeners::UdpReadDiagnosticsSource for FakeUdpListener {
+        fn udp_read_diagnostics(&self) -> Option<core_ebpf_tc::udp_oob_batch::OobPacketBatchReadDiagnostics> {
+            self.0
         }
-        l
+    }
+
+    fn udp_listener(published: bool) -> FakeUdpListener {
+        FakeUdpListener(published.then(Default::default))
     }
 
     /// LC8 — sing-box 8fcc403 diagnostics_snapshot.go:326-327, :331: `udp.receive` lists the
@@ -1147,12 +1171,12 @@ mod tests {
     #[test]
     fn lc8_udp_receive_order_and_prefixes() {
         use core_ebpf_tc::tc_listeners::InternalListenerSet;
-        let set = |l: Option<core_ebpf_tc::tc_listeners::ProdListener>| {
+        let set = |l: Option<FakeUdpListener>| {
             let mut s = InternalListenerSet::default();
             s.udp4 = l;
             Arc::new(Mutex::new(s))
         };
-        assert!(UdpReceiveListeners::default().read().is_empty());
+        assert!(UdpReceiveListeners::<FakeUdpListener>::default().read().is_empty());
         let listeners = UdpReceiveListeners {
             cgroup: Some(set(Some(udp_listener(true)))),
             socket_assign: Some(set(Some(udp_listener(false)))),
@@ -1160,8 +1184,14 @@ mod tests {
         };
         let names: Vec<String> = listeners.read().into_iter().map(|e| e.listener).collect();
         assert_eq!(names, ["cgroup/udp4", "packet_rewrite/udp4"]);
+        // the snapshot carries what the sets read (ListenerRuntime::view, :791, and build_snapshot, :439)
         let listeners =
             UdpReceiveListeners { socket_assign: Some(set(Some(udp_listener(true)))), ..Default::default() };
+        let mut v = RuntimeView::default();
+        v.udp.receive = listeners.read();
+        assert_eq!(v.udp.receive.len(), 1);
+        assert_eq!(v.udp.receive[0].listener, "socket_assign/udp4");
+        // product sets with no started UDP listener list nothing
         let r = ListenerRuntime {
             interfaces: None,
             workers: Arc::new(Mutex::new(InboundWorkers::default())),
@@ -1175,11 +1205,12 @@ mod tests {
             shared_udp: Default::default(),
             cgroup: None,
             process_tracker: None,
-            receive: listeners,
+            receive: UdpReceiveListeners {
+                socket_assign: Some(Arc::new(Mutex::new(InternalListenerSet::default()))),
+                ..Default::default()
+            },
         };
-        let v = r.view();
-        assert_eq!(v.udp.receive.len(), 1);
-        assert_eq!(v.udp.receive[0].listener, "socket_assign/udp4");
+        assert!(r.view().udp.receive.is_empty());
         let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", v);
         assert_eq!(d.udp.receive.len(), 1);
         let json = serde_json::to_value(&d).unwrap();

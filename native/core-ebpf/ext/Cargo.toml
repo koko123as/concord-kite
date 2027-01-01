@@ -31,9 +31,3 @@ tokio = { version = "1.54.1", default-features = false, features = ["net", "rt"]
 # records would be dropped. Not `workspace = true`: kite/ is excluded from the core workspace;
 # same requirement as the core's workspace entry, so the core's Cargo.lock needs no new package.
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-
-[dev-dependencies]
-# the unprivileged udp.receive tests (diagnostics_snapshot LC8) build a listener over a bound socket
-# (ProdListener::udp_from_bound, test-only, M-204-1); dev-dependency features stay out of the core's
-# normal build (the concord workspace resolves with resolver = "3")
-core-ebpf-tc = { path = "../tc", features = ["test-listener"] }

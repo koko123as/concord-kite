@@ -452,12 +452,12 @@ impl ProdListener {
     ///
     /// Test-only (M-204-1, review §204): it skips every L7 option (IP(V6)_TRANSPARENT,
     /// IP(V6)_RECVORIGDSTADDR, IPV6_RECVPKTINFO, IPV6_V6ONLY), so a product listener made here would
-    /// drop every datagram for want of packet info; it has no upstream counterpart. Visible to this
-    /// crate's tests and, through feature `test-listener`, to ext's (its dev-dependency); no product
-    /// build enables the feature. Decision: the udp-nat `test-clock` precedent, since both
-    /// workspaces resolve features with resolver >= 2 (native/core-ebpf: root package edition 2021;
-    /// the concord core: resolver = "3"), so a dev-dependency feature stays out of normal builds.
-    #[cfg(any(test, feature = "test-listener"))]
+    /// drop every datagram for want of packet info; it has no upstream counterpart. Decision:
+    /// `#[cfg(test)]`, not a `test-listener` feature for ext's tests (the udp-nat `test-clock`
+    /// precedent): ext is tested as a path dependency outside the concord core workspace, and cargo
+    /// refuses to test a non-member with dev-dependencies (run 53104609915), so ext's LC8 test reads
+    /// a generic `UdpReceiveListeners` over a fake listener instead.
+    #[cfg(test)]
     pub fn udp_from_bound(socket: std::net::UdpSocket) -> std::io::Result<Self> {
         let local = socket.local_addr()?;
         Ok(Self {

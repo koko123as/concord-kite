@@ -145,7 +145,7 @@ impl UdpReceiver {
     /// LB7: the listener's batch slot (shared with the listener that made this receiver).
     /// Test-only, behind the same gate as `ProdListener::udp_from_bound` (M-204-1): product code
     /// publishes the slot through the batch read loop and reads it through `udp_read_diagnostics`.
-    #[cfg(any(test, feature = "test-listener"))]
+    #[cfg(test)]
     pub fn batch_slot(&self) -> UdpBatchSlot {
         self.batch.clone()
     }
