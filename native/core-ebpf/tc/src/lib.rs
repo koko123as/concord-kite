@@ -125,6 +125,9 @@ pub mod shared_flow;
 pub mod shared_flow_janitor;
 pub mod shared_flow_release;
 pub mod shared_flow_sweep;
+#[cfg(test)]
+#[path = "shared_netns_e2e_tests.rs"]
+mod shared_netns_e2e_tests;
 pub mod shared_network;
 pub mod shared_network_policy;
 pub mod shared_rewrite;
@@ -132,9 +135,6 @@ pub mod shared_rewrite_prod;
 #[cfg(test)]
 #[path = "shared_udp_e2e_tests.rs"]
 mod shared_udp_e2e_tests;
-#[cfg(test)]
-#[path = "shared_udp_netns_e2e_tests.rs"]
-mod shared_udp_netns_e2e_tests;
 pub mod socket_destroy;
 pub mod sweep_diagnostics;
 pub mod sweep_result;

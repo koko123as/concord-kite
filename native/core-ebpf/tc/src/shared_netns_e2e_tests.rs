@@ -1,4 +1,4 @@
-//! B6 M4 (E2E): shared packet-rewrite UDP end to end on the runner's kernel (privileged-tc job):
+//! B6 M4 (E2E): shared packet-rewrite UDP and TCP end to end on the runner's kernel (privileged-tc job):
 //! a veth pair between a router network namespace and a client one; the production shared
 //! runtime (`new_prod_shared_runtime`, the backend prepared by `prepare_prod_shared_backend` from
 //! [`privileged_shared_network_object`]) attaches the shared ingress / egress classifiers to the

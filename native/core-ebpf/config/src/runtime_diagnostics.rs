@@ -744,6 +744,13 @@ enum OwnerKey {
 /// restarted from 0. So [`SampleOwner::of`] keeps a `Weak` of the allocation: the backend itself
 /// is still dropped (and closed) as usual, but its allocation is not freed, so no other `Arc` can
 /// take its address while this identity is held.
+///
+/// The `Weak` is kept type-erased in an `Arc<dyn Any>`: the owners include unsized backends
+/// (`Arc<dyn SharedFlowBackend>`, the cgroup stat reader's `Arc<dyn Fn ..>`), whose `Weak<T>`
+/// cannot be coerced to `Weak<dyn Any>`, so it needs one box; an `Arc` box keeps `Clone` (every
+/// snapshot clones owners into the recorder and into pairs) a reference-count increment. A clone
+/// or a pair shares the same `Weak`, so it keeps the allocation on its own once the owner it was
+/// made from is dropped.
 #[derive(Clone, Default)]
 pub struct SampleOwner {
     keys: Vec<OwnerKey>,
@@ -1149,6 +1156,38 @@ mod tests {
         drop(backend);
         assert!(closed.load(std::sync::atomic::Ordering::SeqCst), "dropped although the owner is held");
         assert_ne!(owner, SampleOwner::id(0));
+    }
+
+    /// S2 — diagnostics_snapshot.go:486-507 (the map keeps the recorded owner, so its address is
+    /// never reused): a clone of an owner, and a pair built from it, keep the allocation after the
+    /// owner they were made from and the backend are dropped, and still equal the recorded identity.
+    #[test]
+    fn s2_cloned_and_paired_owners_keep_the_allocation() {
+        type Reader = Arc<dyn Fn(u32) -> u64 + Send + Sync>;
+        let seed = 1u64;
+        let backend: Reader = Arc::new(move |stat: u32| u64::from(stat) + seed);
+        let address = Arc::as_ptr(&backend) as *const () as usize;
+        let owner = SampleOwner::of(&backend);
+        let kept = owner.clone();
+        let pair = SampleOwner::pair(Some(&owner), None);
+        assert_eq!(kept, owner);
+        assert_eq!(pair, SampleOwner::pair(Some(&SampleOwner::of(&backend)), None));
+        drop(owner);
+        drop(backend);
+        // Same-sized replacements (the closures capture one u64 like the dropped one).
+        let replace = || -> Vec<Reader> {
+            (0..64u64).map(|n| Arc::new(move |stat: u32| u64::from(stat) + n) as Reader).collect()
+        };
+        let replacements = replace();
+        assert!(replacements.iter().all(|r| Arc::as_ptr(r) as *const () as usize != address));
+        assert!(replacements.iter().all(|r| SampleOwner::of(r) != kept));
+        assert!(replacements.iter().all(|r| SampleOwner::pair(Some(&SampleOwner::of(r)), None) != pair));
+        drop(replacements);
+        drop(kept);
+        // The pair alone still holds the allocation.
+        let replacements = replace();
+        assert!(replacements.iter().all(|r| Arc::as_ptr(r) as *const () as usize != address));
+        assert!(replacements.iter().all(|r| SampleOwner::pair(Some(&SampleOwner::of(r)), None) != pair));
     }
 
     /// S2 — diagnostics_snapshot.go:412-417: a pair is equal only slot by slot.

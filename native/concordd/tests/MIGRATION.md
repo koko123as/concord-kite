@@ -675,3 +675,9 @@ settings* 会多出失败），所以该步按设计只 grep `bench|passed`、�
 | 退役用例 | 原锁定的行为 | 去向 |
 |---|---|---|
 | `ext` `diagnostics_counters::tests::cr1_unexposed_shared_counters_read_as_failed` | 本移植的临时决定：监听器可达的 shared 后端只暴露 token reservation failures，rewrite failures / 入向、出向分片放行三项以 `SHARED_STAT_NOT_EXPOSED` 读失败（上游无此限制），shared_rewrite 样本恒不可用 | `SharedFlowBackend::shared_stat(index)`（sing-ebpf shared_network_flow.go:521-566 `sharedStat`）暴露，`FlowBackendCounters` 三项改为真读，常量删除；改为正向用例 `cr1_flow_backend_counters_read_the_shared_stats`（四项按索引读、单项失败只缺该项且带错误、nil 后端四项失败），tc `jb5_shared_stat_reads_each_index_through_the_listener_view` 锁定后端侧索引与 EBADF，`cr6_read_counters_from_the_running_owners` 断言样本可用 |
+
+## core-ebpf：shared 端到端测试模块改名（第二十六轮 c3，队列⑤ O1）
+
+| 原位置 | 新位置 | 说明 |
+|---|---|---|
+| `tc` `shared_udp_netns_e2e_tests`（文件 `tc/src/shared_udp_netns_e2e_tests.rs`）下全部用例 | `tc` `shared_netns_e2e_tests`（文件 `tc/src/shared_netns_e2e_tests.rs`），用例函数名不变 | 纯改名（git mv）：该模块自 97a64c5 起同时含 UDP 与 TCP 端到端（`e2e_shared_udp_through_the_tc_rewrite_over_the_kernel`、`e2e_shared_tcp_through_the_tc_rewrite_over_the_kernel`），模块名去掉 `udp`；无用例删除或跳过，测试路径前缀由 `shared_udp_netns_e2e_tests::` 变为 `shared_netns_e2e_tests::`（CI 未按该前缀过滤） |
