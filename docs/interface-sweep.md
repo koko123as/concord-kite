@@ -149,7 +149,7 @@ concordd 真二进制 + `tests/common/doubles.rs` MockController，CI build job 
 |---|---|---|
 | F1 | 可选列表文本键不能清空（前端校验拒空） | 已修 8a78dcc：空值放行，交后端校验；e2e 加清空用例 |
 | F2 | 仪表盘配置卡「更新」应用失败仍报成功 | 已修 cb86ce9：按 applyFailed 判定；桩加 `apply.fail` 旗标，e2e 用例 |
-| F3 | 组延迟全部超时（504）当错误 | 已修 4da8453：与单节点一致，记为超时不报错；MockController 的 FB 组回 504，e2e 用例 |
+| F3 | 组延迟全部超时（504）当错误 | 已修 4da8453：与单节点一致，记为超时不报错；MockController 的 AUTO 组回 504（469c054 修正用例），e2e 用例 |
 | F4 | 自定义规则 groups 读取失败时目标无法填写 | 已修 9610df9：选项为空时改用输入框手填；e2e 用 page.route 让 a=groups 返回非 JSON |
 | P1 | `DNS_UPSTREAMS` 前端拒空、后端放行 | 待定：空上游的生成语义未定（推断：NetProxy 出货核心无对应键），不改 |
 | P2 | `EBPF_UDP_FRAGMENT` / `EBPF_FAKEIP_ICMP` 无面板控件 | 待定：产品取舍 |
