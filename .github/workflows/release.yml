@@ -701,6 +701,11 @@ jobs:
           zip -qr -X "$name" META-INF README.md CHANGELOG.md action.sh customize.sh files module.prop service.sh uninstall.sh webroot
           sha256sum "$name" > "$name.sha256"
           echo "ZIP=$name" >> "$GITHUB_ENV"
+      # the zip as a module manager gets it (docs/prerelease-check.md): checksum, exact file list,
+      # modes, module.prop (= the repo's, = update.json), static aarch64 core / concordd, no
+      # build-host path; before the Release step, so a bad zip is never published
+      - name: Check the zip
+        run: sh tools/zip-check.sh "$ZIP" module.prop update.json
       - name: Release
         if: startsWith(github.ref, 'refs/tags/')
         env:
