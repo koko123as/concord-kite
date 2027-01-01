@@ -137,8 +137,8 @@ concordd 真二进制 + `tests/common/doubles.rs` MockController，CI build job 
 
 | 接口 | 说明 | 状态 | 备注 |
 |---|---|---|---|
-| GET `a=mode` | `{defaultMode,actualMode,available,coreMode}` | 未接（前端） | 确认：面板读核心 GET /configs 显示模式；默认模式 vs 实际模式（Wi-Fi 策略）只由 status.wifiPolicy 间接显示 |
-| GET `a=ebpf_diag&scope=&raw=1` | 范围选择与原始 JSON | 未接（前端） | 确认：面板只用默认 scope 的可读文本 |
+| GET `a=mode` | `{defaultMode,actualMode,available,coreMode}` | 不加（决定 D-S2a） | 决定：面板不读 GET `a=mode`。参考：NetProxy @dfa07887 管理端从不 GET `/api/v1/mode`（resources.go:50 有路由；管理端只 PUT，ServiceRepository.kt:49-52），仪表盘模式取自状态流的 outbound_mode / available（DashboardSnapshotReducer.kt:24-25），`configured_outbound_mode` 解码了也不显示（ServiceModels.kt:74）。理由：本面板已从核心 GET /configs 显示实际模式、从 status.wifiPolicy.defaultMode 显示默认模式，`available` 恒为规则/全局/直连三段（api.rs:1098）与分段控件一致，GET 不带来新信息；接口留给命令行/脚本。e2e「mode: the panel only POSTs a=mode, never GETs it」钉住（确认） |
+| GET `a=ebpf_diag&scope=&raw=1` | 范围选择与原始 JSON | 不加（决定 D-S2b） | 决定：面板只请求默认 scope（configured）的可读文本，不加范围选择与原始 JSON。参考：NetProxy @dfa07887 后端收 mode=configured/all/local/shared 与 raw（resources.go:123-141，host/ebpf.go:11-52），管理端唯一调用 `ebpfStatus(mode = "configured")` 不带 raw（ConfigRepository.kt:86-89，调用者 InboundRepository.kt:96 `diagnose()`）。理由：与出货面板一致；all/local/shared 与 raw 是排障用的命令行能力（`concordd`/核心 `tools ebpf status`），放进面板只增加无人读的 JSON。e2e「ebpf diag: default scope, readable text only, no scope / raw=1」用替身应答打开 工具→eBPF 诊断 钉住（确认） |
 | settings 键 `EBPF_UDP_FRAGMENT`、`EBPF_FAKEIP_ICMP` | settings.def 标 edit，面板无控件 | 未接（前端） | 确认（脚本核对 def 的 45 个 edit 键 vs 面板 43 个）；是否加控件属产品取舍，列待定 P2 |
 | 核心 `/ebpf`（补丁 0004 扩展诊断）、`/version` | clash.ts 有 `getEbpf` / `getVersion`，无页面调用 | — | 确认：e2e 断言 `/ebpf` 从不请求；死代码，不影响功能 |
 | 核心 `PATCH /rules/disable`、`/cache/*/flush`、`/dns/query`、`DELETE /proxies/{g}` | 面板无入口 | — | 确认；NetProxy 管理端同样没有（推断） |
