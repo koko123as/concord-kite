@@ -4435,3 +4435,14 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 
 ### 结论
 - **855b566：过，无须修**（确认）→ 入批 66（预跑 jobs=all）。
+
+## §217 审查：c3 ProcessTracker owner RuntimeResources（K8）（origin/wip/feat/r28-c3b @48d2f7f，经 67128ed 合 integrate edfe6b0）（第二十八轮机动线，非作者审）
+范围：对批 66 树（ebb30b8）的净改动 6 文件 +362/−5（selfbypass process_tracker.rs `with_kernel_objects` + pt_o1；tc 新 tracker_resources.rs PT1–PT5；ext kernel_owners process_tracker 分支 + K8）。上游（确认打开）：57b271b runtime_resources.go:146-162、map_occupancy.go:123-127、loader.go:289-293、process_tracker.go:74、:150-160、:403-407；e04d310 diagnostics_api.go:87-89。作者 run 53143879679（core-ebpf,ext,privileged-tc）GREEN（据 queue；批前预跑复验）。
+
+- 元数据 PT1（确认）：owners = `RUNTIME_CACHE`（= runtime + lru_safe_cache，loader.go:289-293 / plan.rs:584）、stats = runtime、policy = configured policy、metadata = `SELF_BYPASS`（与 SelfBypass owner 对同一 map 报相同语义，:156-158）。
+- 程序随 link、读锁内读 info、ext 取 Arc 后由扫描读：与 §215 SelfBypass 同一决定，参考 + 理由齐全，可接受（确认）。
+- **须修 M1（c3b）**：`with_kernel_objects` 把 `metadata_fd` 当作追踪器自有描述符交给 `BorrowedFd::borrow_raw`（tracker_resources.rs SAFETY 注释「the descriptors are the tracker's own」）。但 `metadata_fd` 是 attach 时从 config 拷来的裸 fd 号（process_tracker.rs:296-301），map 归 SelfBypass，追踪器不持有引用；且 PT5 明确「关闭后仍报告 metadata」。SelfBypass 先关后该 fd 号可能被复用，扫描会读到别的文件/别的 BPF 对象（误报一个不属于它的 map id + SELF_BYPASS 元数据），SAFETY 前提不成立。Go 侧 `t.metadata` 是共享的 `*Map`，SelfBypass 关闭后 `Info()` 报错（不会读到别的对象）。修法（二选一，须注上游行号与单测）：(a) attach 时记下 metadata map 的内核 id，读 info 时 id 不符（或 info 失败）按「map 已关闭」join 错误，对应 Go 关闭后 Info 报错；或 (b) 取 metadata 时经 SelfBypass 的锁拿其当前 fd（SelfBypass 已关则视为 nil/错误）。不建议 dup 出自有 fd（会延长内核 map 生命周期，偏离 Go）。同时改正 SAFETY 注释。
+- 合入注意（非须修）：ext diagnostics_snapshot.rs 顶部「Not wired yet」注释在 c1b（K7）+ c3b（K8）合并后应改为「全部 owner 已接线，K2 unwired 仅作防御」——m 合批时修。
+
+### 结论
+- **ba8c568 / 7a4516e / 48d2f7f：须修 M1，暂不合**（确认）。修后 c3 在 queue 登记新 SHA，m 复审后入批。
