@@ -4057,3 +4057,43 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 小建议（不须修）：`SampleOwner::of` 的 `_keep` 可直接存 `Weak<T>` 的类型擦除（现为多一层 `Arc` 包装），属微优化；`Debug` 打印地址仅用于诊断。
 - 合入：integrate/ebpf 177017d ← `merge --no-ff 154b858`，冲突按上文解，预跑 jobs=all 全绿后推。
 - CI 与推送（确认）：合并 177017d → 6129414（merge --no-ff 154b858，冲突按上文解），3 文件 +255/−58；本地 fmt（concordd、core-ebpf、ext rustfmt --check）通过、零 Go、无本机路径。预跑 run 53072257736（wip/ci/m-r25-9 @6129414，jobs=all）七作业全绿（panel、core-ebpf、concordd、core、core-ebpf-ext、core-ebpf-privileged-tc、build），VERDICT: GREEN，第 1 轮即绿。**已推入** integrate/ebpf 177017d → 6129414（只推一次）。编码1 e669215（M4a）/c37f840（T4）/4b45986（M4b）不在本批。下一节 §201。
+
+## §201 批 52 审查：编码1 M4a（e669215）/ T4（c37f840）/ M4b（4b45986）
+
+范围：origin/wip/feat/r19-b6-dataplane @4b45986，相对 177017d（已在 integrate/ebpf）的 3 个非合并提交；2 文件 +425/−22（.github/workflows/release.yml +8；native/core-ebpf/tc/src/shared_udp_netns_e2e_tests.rs）。审查者：机动线（非作者）。上游：sing-ebpf c897f17（runtime/shared_rewrite_traffic_netns_test.go、runtime/paged_frame_netns_test.go、.github/scripts/run-kernel-tests.sh）。
+快通道（ck-cgi14 确认）：M4a run 53072165096 @e669215、T4 run 53072241740 @c37f840、M4b run 53072652553 @4b45986，均 VERDICT: GREEN。
+
+### 1. TCP 用例在 tc 内直调后端（偏离生产 ext 路径）的合理性
+- 用例：同一 plane 开 TCP+UDP 监听器（new_prod_shared_runtime + reconcile、ProdListener、spawn_accept_loop 均为生产代码），accept 后直接 `flows.lookup_flow(PROTOCOL_TCP, accepted.source, token)`，回显完、两端关闭后 `flows.release_flow(&flow)`（确认读 diff）。
+- 生产 ext 路径 `SharedConnDeps::route`（ext/src/shared_rewrite_prod.rs:183-211）：`shared_tcp_decision` 对同一后端做同一 `lookup_flow(PROTOCOL_TCP, conn.source, conn.origin_destination)`（:117-132），成功后把 `SharedFlowRelease` 作为流的 guard，连接结束 drop 时 `release_flow`（:136-148）。对内核/后端而言两条路径发出的调用、参数与先后次序相同（lookup 在首字节前、release 在连接关闭后）（确认）。
+- 未被本用例覆盖的只是 ext 用户态胶水：ENOENT→`missing_shared_tcp_redirect` 告警、`shared_flow_meta`、tokio 注册与 handler 分发——这些已有 ext 单测（shared_rewrite_prod_tests.rs，假后端）覆盖（确认存在；覆盖面推断足够）。tc 不能依赖 ext（依赖方向 ext→tc），把用例放 ext 则需要特权 netns 支架迁移，代价不成比例。
+- **上游对照（确认）**：c897f17 shared_rewrite_traffic_netns_test.go:168-174 本身也是直接 `backend.LookupFlow(commonEBPF.ProtocolTCP, accepted.RemoteAddr, token)`，且上游连 sing-box 的连接处理都不经过、用裸 `net.ListenTCP`。本仓走生产监听器 + accept 循环，并额外做 release_flow（上游无）、检查回显端关闭后客户端读到 EOF（上游只等 echoErr）——严于上游。
+- 判定：偏离合理，等价性对数据面成立（确认），对 ext 胶水由单测兜底（推断）。
+- T1–T5 与上游 :144-213 逐条一致：目的 203.0.113.20:443、客户端 peer=original、accept 本地为 127.128.0.0/9 token 且端口=监听端口、1 MiB 回显逐字节（上游 crypto/rand，本仓 xorshift 确定性载荷，有单测 pseudo_random_payload_is_deterministic_and_varied）、CloseWrite 后回显结束。先 TCP 后 UDP 同上游 :95-96（确认）。
+- 小点（不须修）：accept 校验 `accepted.source == CLIENT_ADDRESS:conn.local_port`，比上游只校验 token 多一条；10 s 读写超时同上游 deadline。
+
+### 2. E2E9 对照上游页分片/无校验和原始帧（paged_frame_netns_test.go、traffic_netns_test.go:268-297）
+- 常量一致：MTU 9000（:22）、载荷 6000（:23）；两帧 = 「headers in page fragments」10.253.0.2:40001 6000B 带校验和、「no checksum」10.253.0.2:40002 512B 校验和 0；目的 203.0.113.20:4433；载荷全 'r'（确认）。
+- `build_ethernet_ipv4_udp` 与 Go `buildEthernetIPv4UDP`+`putEthernetIPv4Header`+`ipv4TransportChecksum`（:58-95、:113-123）逐字段一致：以太类型 0x0800、IHL 0x45、总长、TTL 64、proto 17、IP 头校验和（跳 :10）、UDP 长度、伪首部校验和跳 offset 12+6、计算得 0 则发 0xffff；不带校验和时字段为 0（确认）。`internet_checksum` 与 Go internetChecksum（跳指定字、奇数尾字节高位）一致，RFC 1071 例单测（确认）。
+- `send_raw_frame` = sendPagedFrame 的发送半（:47-54）：AF_PACKET SOCK_RAW、sockaddr_ll ifindex + halen 6 + 路由端 MAC；两端 MTU 9000 先设（路由端在主 ns、客户端在客户端 ns 的 job 内）（确认）。MAC 在移入 ns 前读取（veth 移 ns 不改 MAC，推断正确；CI 通过可证）。
+- 「只有以太头在线性区」的前提：与上游注释同一机制——packet_snd 在 帧长 > PAGE_SIZE 时 linear 只取 hard_header_len（14），veth 原样转交对端（推断，依内核源码行为；两边都未在用例内断言 skb 布局，上游亦然）。
+- 断言：负载逐字节、目的为 token、接收接口 = 路由端 index、源 = 帧源端口，对应上游 :289-296（上游不查接收接口，本仓更严）。原始帧不建会话不回复，同上游（确认）。
+- 次序偏离：E2E9 插在 E2E5 之后、E2E6 之前（上游在 UDP 交换末尾）；之后 E2E6/E2E7 在 MTU 9000 下进行。E2E6 回包 ≤ 数十字节，MTU 变大不影响语义；E2E7 失败计数 0 在 E2E9 之后仍检查，反而把原始帧纳入「rewrite failures = 0」（推断无害，CI 两模式均绿确认）。
+- E2E5（SO_NO_CHECK 会话）保留，与 E2E9 的原始无校验和帧互补（前者覆盖绑定+回复，后者同上游）——合理。
+
+### 3. ClientNamespace::run 改动对原 UDP 用例的影响
+- 旧：客户端线程 `done.recv()` 阻塞到结束；M4a 中间版为 ConnectRequest 通道；M4b 改为通用 job 通道 `ClientJob = Box<dyn FnOnce()+Send>`，`run` 发 job 后 `recv_timeout(10s)` 取结果（确认）。
+- UDP 用例（tcp=false）：前段 E2E1–E2E5 不经 job 通道，行为不变；新增的只有 E2E9 两次 job（设 MTU + 发帧）。线程生命周期：`drop(namespace)` 关通道 → 客户端循环退出 → `client_thread.join()`，与旧 `drop(done_tx)` 同义，netns 仍活到交换结束（确认）。
+- job 内 `sh(ip link set … mtu 9000)`：fork 出的子进程继承调用线程的 netns（nsproxy 按任务），故在客户端 ns 执行（推断，CI 成功确认结果）。job panic 时 tx 被丢弃，`recv_timeout` 得 Disconnected 立即 panic 带 what，不会挂 10 s 以上；随后 scope join 传播 panic（确认读码）。
+- 客户端 UDP socket 仍在客户端线程创建后交回（socket 属创建者 ns），不受 job 化影响（确认）。
+- UDP 用例断言集合只增不减：E2E1–E2E8 原断言未改（diff 确认），run 53072652553 两条 netns 用例均 ok、privileged-tc 54 passed（编码1 报告，日志确认）。
+
+### 4. T4 对照 run-kernel-tests.sh:38-39
+- 上游 :37-40：`4.19.*|5.4.*|5.10.*` → SING_EBPF_TEST_CGROUP_MARK=unsupported，其它 → required（确认）。本仓 c37f840 在 core-ebpf 作业「Workspace tests (privileged #[ignore], sudo, every member)」步无条件设 `KITE_EBPF_TEST_CGROUP_MARK: required`（sudo -E 保留），与 R1（3bd4e96，core-ebpf-privileged-tc 步）同形（确认）。
+- 无条件 required 的依据：GitHub runner 内核为 6.x，落在上游 `*)` 分支（推断；run 53072241740 日志 pk12、cgroup_bypass_mark_capability 走成功分支 ok，确认）。若将来换到 ≤5.10 内核会显式变红而非静默——与上游「Test rejection, not a generic helper-load skip」意图一致。读取此变量的只有 tc cgroup_prepare_prod_tests.rs:268（pk12）与 selfbypass cgroup_mark_integration_tests.rs:29（git grep 确认），无其它副作用。
+- 建议（可选，不须修）：若日后加旧内核矩阵，按 `uname -r` 分支设 unsupported，照抄上游 :37-40。
+
+### 结论
+- **批 52 审查：过**（确认）。无须修项。
+- 可选：O1 用例文件名 shared_udp_netns_e2e_tests.rs 现含 TCP，可在无关批次改名（需同步 MIGRATION/测试标识）；O2 T4 旧内核分支如上。
+- 合入：integrate/ebpf 6129414 ← `merge --no-ff 4b45986`，预跑 jobs=all（含 core、privileged-tc），在 privileged-tc 日志确认 e2e_shared_tcp_* 与 e2e_shared_udp_* ok 后推。
