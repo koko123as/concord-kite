@@ -12,26 +12,53 @@
 //! | L11u5 | `Close` marks the listener shut down and wakes a blocked read, which ends silently (L11u2) | listener.go:146-168 |
 //! | L11u6 | a 0-byte read is an empty datagram, handed on (only the shut-down mark ends the loop); EINTR and EAGAIN never reach the loop (`poll.FD.ReadMsg` reads again; not testable without signals) | internal/poll/fd_unix.go ReadMsg |
 //!
+//! R26 ②b: the batch branch of the same loop (sing-box 8fcc403 listener_udp.go:131-143,
+//! :221-251). One test each in `tc_udp_loop_tests.rs`:
+//!
+//! | # | behaviour | Go source |
+//! |---|---|---|
+//! | LB1 | a handler with the batch interface gets a batch reader over the listener's socket (oob size 1024, batch size 64); the reader is published for `UDPReadDiagnostics` before the first read | listener_udp.go:133-140; sing common/bufio/copy.go:19 |
+//! | LB2 | no batch interface, or no reader, falls back to the single-read loop (L11u1-L11u6) with the handler's `NewPacket` | listener_udp.go:134-135, :153-190 |
+//! | LB3 | each batch goes whole to `NewOOBPacketBatch`; after a full batch (at least the batch size, or the reader's full-batch count moved) the loop yields | listener_udp.go:231-250 |
+//! | LB4 | an error once shut down and of the closed class ends the loop silently | listener_udp.go:236-240 |
+//! | LB5 | any other error closes the socket, logs `UDP listener closed: <err>` (capital UDP, unlike L11u3) and ends the loop | listener_udp.go:241-243 |
+//! | LB6 | the error text: `raw read: recvmmsg: <errno>` / `EOF` as the reader gives them; a closed or timed-out wait is the `*net.OpError` of `rawConn.Read`: `raw-read <net> <local>: <cause>` | oob_batch_linux.go:221-224; net/rawconn.go Read, net.go:496-517 |
+//! | LB7 | `UDPReadDiagnostics`: the published reader's snapshot, or none when the listener reads one datagram at a time | listener_udp.go:221-229 |
+//!
 //! Decisions (推断): NetProxy builds sing-box without `with_low_memory`
 //! (.github/resources.json `singBox.buildTags`), so the buffer is 16 KiB; a datagram longer than
 //! it is truncated as Go's `ReadMsgUDPAddrPort` truncates it. Linux does not wake a blocked
 //! `recvmsg` when the descriptor is closed, so `Close` first `shutdown(SHUT_RDWR)`s the socket
 //! (recvmsg then returns 0), which reads as `net.ErrClosed` once shut down. Upstream's batch
-//! reader (`udpio.NewOOBPacketBatchReadWaiter`, recvmmsg + GRO, oob_batch_linux.go) is not
-//! ported: it is the fast path of the same loop (`loopUDPInOOBBatch`), and the single-read path
-//! here is what upstream uses whenever that reader is not created (listener_udp.go:110-120).
+//! reader (`udpio.NewOOBPacketBatchReadWaiter`, recvmmsg + GRO) is `crate::udp_oob_batch`
+//! (R26 ②a); [`spawn_udp_read_loop`] is the loop for handlers without the batch interface and
+//! [`spawn_udp_in_loop`] the one that picks (LB1/LB2).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::tc_listeners::unwrap_socket_addr;
+use crate::udp_oob_batch::{
+    BatchReadError, OobPacketBatch, OobPacketBatchCounters, OobPacketBatchReadDiagnostics, OobPacketBatchReader,
+    ReadWaitOptions, DEFAULT_PACKET_READ_BATCH_SIZE,
+};
 
 /// sing `buf.UDPBufferSize` (buffer_standard.go:7)
 pub const UDP_READ_BUFFER: usize = 16 * 1024;
 /// listener_udp.go:141 `make([]byte, 1024)`
 pub const UDP_OOB_BUFFER: usize = 1024;
+
+/// LB1/LB7: `Listener.udpBatchReader` behind `udpReadAccess` (listener.go:52-53), holding the
+/// reader's counters once the batch loop started.
+pub type UdpBatchSlot = Arc<Mutex<Option<Arc<OobPacketBatchCounters>>>>;
+
+/// LB7: listener_udp.go:221-229 `UDPReadDiagnostics`.
+pub fn udp_read_diagnostics(slot: &UdpBatchSlot) -> Option<OobPacketBatchReadDiagnostics> {
+    let counters = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    counters.map(|c| c.snapshot())
+}
 
 /// A failed read: `errno` `None` is `net.ErrClosed`; `text` the `*net.OpError` text (L11u4).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,16 +124,38 @@ pub struct UdpReceiver {
     fd: Arc<OwnedFd>,
     local: SocketAddr,
     shutdown: Arc<AtomicBool>,
+    batch: UdpBatchSlot,
 }
 
 impl UdpReceiver {
-    pub(crate) fn from_parts(fd: Arc<OwnedFd>, local: SocketAddr, shutdown: Arc<AtomicBool>) -> Self {
-        Self { fd, local, shutdown }
+    pub(crate) fn from_parts(
+        fd: Arc<OwnedFd>,
+        local: SocketAddr,
+        shutdown: Arc<AtomicBool>,
+        batch: UdpBatchSlot,
+    ) -> Self {
+        Self { fd, local, shutdown, batch }
     }
 
     /// Over a bound datagram socket (tests).
     pub fn new(fd: OwnedFd, local: SocketAddr) -> Self {
-        Self::from_parts(Arc::new(fd), local, Arc::new(AtomicBool::new(false)))
+        Self::from_parts(Arc::new(fd), local, Arc::new(AtomicBool::new(false)), UdpBatchSlot::default())
+    }
+
+    /// LB7: the listener's batch slot (shared with the listener that made this receiver).
+    pub fn batch_slot(&self) -> UdpBatchSlot {
+        self.batch.clone()
+    }
+
+    /// The bound address (LB6 error text).
+    pub fn local(&self) -> SocketAddr {
+        self.local
+    }
+
+    /// R26 ②a: the descriptor and shutdown mark a batch reader reads through
+    /// (`udpio.NewOOBPacketBatchReadWaiter(l.udpConn, ...)`, listener_udp.go:135 at 8fcc403).
+    pub(crate) fn batch_parts(&self) -> (Arc<OwnedFd>, Arc<AtomicBool>) {
+        (self.fd.clone(), self.shutdown.clone())
     }
 
     /// L11u5: what the listener's close does: mark shut down, then wake the loop.
@@ -116,7 +165,7 @@ impl UdpReceiver {
     }
 }
 
-fn source_of(storage: &libc::sockaddr_storage) -> SocketAddr {
+pub(crate) fn source_of(storage: &libc::sockaddr_storage) -> SocketAddr {
     match storage.ss_family as i32 {
         libc::AF_INET6 => {
             // SAFETY: the kernel wrote a sockaddr_in6.
@@ -181,6 +230,120 @@ pub fn spawn_udp_read_loop(
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name("tc-udp-read".into()).spawn(move || {
         udp_read_loop(&receiver, &mut log, &mut handle);
+    })
+}
+
+/// LB6: the `*net.OpError` network of `local` (as L11u4).
+fn op_network(local: SocketAddr) -> &'static str {
+    if local.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+        "udp4"
+    } else {
+        "udp"
+    }
+}
+
+/// LB6: the text `loopUDPInOOBBatch` logs for a failed wait.
+pub fn batch_failure_text(local: SocketAddr, e: BatchReadError) -> String {
+    match e {
+        BatchReadError::Closed | BatchReadError::Timeout => {
+            format!("raw-read {} {local}: {}", op_network(local), e.text())
+        }
+        other => other.text(),
+    }
+}
+
+/// The wait `loopUDPInOOBBatch` drives (`udpio.OOBPacketBatchReadWaiter`).
+pub trait OobBatchSource {
+    /// `WaitReadOOBPackets`
+    fn wait(&mut self) -> Result<OobPacketBatch, BatchReadError>;
+    /// `Diagnostics().FullBatches`
+    fn full_batches(&self) -> u64;
+}
+
+impl OobBatchSource for OobPacketBatchReader {
+    fn wait(&mut self) -> Result<OobPacketBatch, BatchReadError> {
+        self.wait_read_oob_packets()
+    }
+    fn full_batches(&self) -> u64 {
+        self.diagnostics().full_batches
+    }
+}
+
+/// LB3: listener_udp.go:245 — the batch filled the configured size, or the reader counted a full
+/// window while producing it.
+pub fn is_full_batch(len: usize, batch_size: usize, full_before: u64, full_after: u64) -> bool {
+    len >= batch_size || full_after > full_before
+}
+
+/// LB3-LB6: listener_udp.go:231-251 `loopUDPInOOBBatch`. `handle` is
+/// `NewOOBPacketBatch(buffers, oobs, sources)`; `yield_now` the `runtime.Gosched` after a full
+/// batch.
+pub fn udp_batch_read_loop(
+    source: &mut dyn OobBatchSource,
+    socket: &dyn OobReadSocket,
+    local: SocketAddr,
+    log: &mut dyn FnMut(String),
+    handle: &mut dyn FnMut(OobPacketBatch),
+    yield_now: &mut dyn FnMut(),
+) {
+    let batch_size = DEFAULT_PACKET_READ_BATCH_SIZE;
+    loop {
+        let before = source.full_batches();
+        match source.wait() {
+            Ok(batch) => {
+                let full = is_full_batch(batch.len(), batch_size, before, source.full_batches());
+                handle(batch);
+                if full {
+                    yield_now();
+                }
+            }
+            Err(e) => {
+                if socket.is_shut_down() && e.is_closed() {
+                    return;
+                }
+                socket.close();
+                log(format!("UDP listener closed: {}", batch_failure_text(local, e)));
+                return;
+            }
+        }
+    }
+}
+
+/// LB1/LB2: listener_udp.go:131-152 `loopUDPIn` over `receiver`. `batch` is the handler's
+/// `NewOOBPacketBatch` when it has the batch interface; `reader` the batch reader the caller
+/// made for it (`None`: not created). Without either, the single-read loop runs with `single`.
+pub fn udp_in_loop(
+    receiver: &UdpReceiver,
+    reader: Option<OobPacketBatchReader>,
+    log: &mut dyn FnMut(String),
+    single: &mut dyn FnMut(&[u8], &[u8], SocketAddr),
+    batch: Option<&mut dyn FnMut(OobPacketBatch)>,
+) {
+    if let (Some(handle), Some(mut reader)) = (batch, reader) {
+        reader.initialize_read_waiter(ReadWaitOptions { batch_size: DEFAULT_PACKET_READ_BATCH_SIZE, mtu: 0 });
+        *receiver.batch.lock().unwrap_or_else(|p| p.into_inner()) = Some(reader.counters());
+        udp_batch_read_loop(&mut reader, receiver, receiver.local, log, handle, &mut std::thread::yield_now);
+        return;
+    }
+    udp_read_loop(receiver, log, single);
+}
+
+/// LB1: `udpio.NewOOBPacketBatchReadWaiter(l.udpConn, 1024)` (listener_udp.go:135).
+pub fn new_listener_batch_reader(receiver: &UdpReceiver) -> Option<OobPacketBatchReader> {
+    OobPacketBatchReader::for_receiver(receiver, UDP_OOB_BUFFER)
+}
+
+/// LB1/LB2: `go l.loopUDPIn()` for a handler with the batch interface (`batch`, with `single` its
+/// `NewPacket` for the fallback), on its own thread.
+pub fn spawn_udp_in_loop(
+    receiver: UdpReceiver,
+    mut log: impl FnMut(String) + Send + 'static,
+    mut single: impl FnMut(&[u8], &[u8], SocketAddr) + Send + 'static,
+    mut batch: impl FnMut(OobPacketBatch) + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name("tc-udp-read".into()).spawn(move || {
+        let reader = new_listener_batch_reader(&receiver);
+        udp_in_loop(&receiver, reader, &mut log, &mut single, Some(&mut batch));
     })
 }
 
