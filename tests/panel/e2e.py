@@ -117,6 +117,9 @@ def main():
             # (the exit-address 502 and the strict CN direct GET /ebpf 404 went with exitip.rs and
             # cngate.rs in b3, MIGRATION.md: either is now an unexpected answer)
             # the time limit answers the hung-action tests provoke on purpose (counted below)
+            # S1 F3: the mock core's "all proxies timeout" for AUTO's group delay test, on purpose
+            if r.status == 504 and "/group/AUTO/delay" in u:
+                return
             if r.status == 504 and re.search(r"a=(diag|core)\b", u):
                 expected["504"].append(re.search(r"a=(\w+)", u).group(1))
                 return
