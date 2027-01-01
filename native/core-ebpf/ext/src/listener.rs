@@ -382,8 +382,14 @@ mod tests {
         };
         let timeout = std::time::Duration::from_secs(60);
         let (nat, table) = owned.start.local_udp.acquire(timeout);
+        // RW3/RW5 (crate::local_udp_nat): the same close (Close and the start failure's cleanup,
+        // lifecycle_close.go:23-41) stops the reply sweeper and closes the reply-socket pool
+        let sockets = owned.start.local_udp.reply_sockets();
+        owned.start.local_udp.start_reply_sweeper();
         close_local_udp(&owned);
         assert!(nat.is_closed());
+        assert!(sockets.get("127.0.0.1:0".parse().unwrap(), |_| Err(std::io::Error::other("unused"))).is_err());
+        assert!(!Arc::ptr_eq(&sockets, &owned.start.local_udp.reply_sockets()));
         let (nat2, table2) = owned.start.local_udp.acquire(timeout);
         assert!(!Arc::ptr_eq(&nat, &nat2) && !Arc::ptr_eq(&table, &table2));
         assert!(!nat2.is_closed());

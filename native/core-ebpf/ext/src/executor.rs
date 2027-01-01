@@ -628,7 +628,9 @@ impl EbpfExecutor<'_> {
             self_bypass: self.self_bypass.map(|t| t.registry().clone()),
             runtime,
             table,
-            sockets: Arc::new(core_ebpf_udp_nat::reply_socket_pool::UdpReplySocketPool::default()),
+            // RW2: the inbound's one reply-socket pool (inbound.go:82), swept by
+            // StartUdpReplySweeper and closed with the NAT (crate::local_udp_nat RW1, RW3)
+            sockets: self.state.local_udp.reply_sockets(),
             // warning_limiter.go:126-131: the inbound's `udpWarnings`, one set for every local path
             capacity_warning: self.state.conn_warnings.reply_socket_capacity.clone(),
             cleanup_warning: self.state.conn_warnings.cleanup.clone(),
@@ -1072,7 +1074,12 @@ impl StartExecutor for EbpfExecutor<'_> {
                 crate::cgroup_udp::start_release_reader(&self.state.cgroup_udp, recovery, sink)
             }
             StartSharedRewriteDataPlane => self.start_shared_rewrite_data_plane(cfg, resources),
-            StartUdpReplySweeper => Err(not_wired(stage)),
+            // RW1: lifecycle_start.go:258-260 (runtime-core `stage_applies` gates it on UDP with a
+            // socket_assign path and a TC data plane or shared rewrite)
+            StartUdpReplySweeper => {
+                self.state.local_udp.start_reply_sweeper();
+                Ok(())
+            }
             StartTcInterfaceMonitor => self.start_tc_interface_monitor(resources),
         }
     }

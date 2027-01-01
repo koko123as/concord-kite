@@ -39,7 +39,7 @@
 | AttachCgroupBackend / StartCgroupRecoveryScheduler / StartCgroupUdpReleaseReader | `CgroupBackend.Attach`、`cgroup_recovery.go::startCgroupRecoveryScheduler`、`lifecycle_start.go::startCgroupUDPReleaseReader` | B1c |
 | EnableTcBackend / StartTcAssignmentJanitor / StartTcInterfaceMonitor / WakePolicyUpdateIfDirty | `TCBackend.Enable`、`tc_maintenance.go::startTCAssignmentJanitor`、`interface_events.go::startTCInterfaceMonitor`、`inbound_policy.go::wakePolicyUpdateIfDirty` | B1b |
 | LogCgroupRuntime / LogTcRuntime / LogStartupSummary | `lifecycle_start.go::{logCgroupRuntime, startInbound 尾段, logStartupSummaryLocked}` | 公共（config `events.rs`） |
-| StartUdpReplySweeper | `udp_reply_socket_pool.go` | B1d |
+| StartUdpReplySweeper | `lifecycle_start.go:258-260` → `udp_reply_socket_pool.go::startSweeper` | B1d（已接：`ext/src/local_udp_nat.rs` RW1–RW6，池随 NAT 在 `closeUDPResources` 顺序关闭） |
 
 ## 1. B1b：TC（local socket_assign、shared socket_assign / packet_rewrite）、路由、接口事件
 
