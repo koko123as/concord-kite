@@ -333,6 +333,19 @@ pub trait PrefixSetMap {
     /// `BPF_NOEXIST` when `no_exist`, otherwise `BPF_ANY`.
     fn insert(&mut self, prefix: &Prefix, no_exist: bool) -> Result<(), PrefixMapError>;
     fn delete(&mut self, prefix: &Prefix) -> Result<(), PrefixMapError>;
+    /// sing-ebpf @57b271b `policy_runtime.go:246-266` `updateCIDRMapEntries`: write `prefixes` (one
+    /// family, value 1) through the map's batch command (`updateMapBatch`, map.go:270-340, falling
+    /// back per entry once the command is unsupported); returns how many were written, also on
+    /// error. `None`: this map has no batch command (test fakes), [`replace_cidr_policy_map`] then
+    /// writes entry by entry from the first, which is the outcome of a batch that stopped at once.
+    fn insert_batch(&mut self, _prefixes: &[Prefix], _no_exist: bool) -> Option<(u32, Result<(), PrefixMapError>)> {
+        None
+    }
+    /// sing-ebpf @57b271b `policy_runtime.go:268-284` `deleteCIDRMapEntries` (`deleteMapBatch`,
+    /// map.go:342-400); `None` as for [`PrefixSetMap::insert_batch`].
+    fn delete_batch(&mut self, _prefixes: &[Prefix]) -> Option<(u32, Result<(), PrefixMapError>)> {
+        None
+    }
 }
 
 /// sing-ebpf `internal/core/map.go::policyRollbackError` / `policyUpdateError`: the text is
@@ -383,18 +396,44 @@ impl std::fmt::Display for PolicyUpdateError {
     }
 }
 
-/// sing-ebpf `policy_runtime.go::deleteCIDRPolicyPrefixes` (per entry): missing keys are skipped and
-/// not reported as removed.
+/// How a CIDR policy map write stopped: a batch count out of range (`E.New`, no rollback) or a map
+/// error (rolled back by the caller).
+enum CidrWriteFailure {
+    Count(String),
+    Map(PrefixMapError),
+}
+
+/// sing-ebpf @57b271b `policy_runtime.go:222-242`: the removals through the batch delete
+/// (`deleteCIDRMapEntries`); what it processed counts as removed; from the first ENOENT the rest go
+/// per entry (`deleteCIDRMapEntry`), missing keys skipped and not reported as removed.
 fn delete_cidr_policy_prefixes<M: PrefixSetMap + ?Sized>(
     m: &mut M,
     removals: &[Prefix],
     removed: &mut Vec<Prefix>,
-) -> Result<(), PrefixMapError> {
-    for p in removals {
+) -> Result<(), CidrWriteFailure> {
+    // :268-271: an empty list issues no command
+    let batch = if removals.is_empty() { Some((0, Ok(()))) } else { m.delete_batch(removals) };
+    let rest = match batch {
+        None => removals,
+        Some((processed, result)) => {
+            // :224-226
+            if processed as usize > removals.len() {
+                return Err(CidrWriteFailure::Count(format!("invalid eBPF batch delete count: {processed}")));
+            }
+            removed.extend_from_slice(&removals[..processed as usize]);
+            match result {
+                Ok(()) => return Ok(()),
+                Err(PrefixMapError::NotExist) => &removals[processed as usize..],
+                // :229-231
+                Err(e) => return Err(CidrWriteFailure::Map(e)),
+            }
+        }
+    };
+    for p in rest {
         match m.delete(p) {
             Ok(()) => removed.push(*p),
             Err(PrefixMapError::NotExist) => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(CidrWriteFailure::Map(e)),
         }
     }
     Ok(())
@@ -442,8 +481,10 @@ fn rollback_cidr_policy_map<M: PrefixSetMap + ?Sized>(
 ///
 /// V2d-1 (review §130): no removal is deleted before the additions, whatever the capacity;
 /// `_capacity` is not read (kept so the callers' signature stays), as upstream has no capacity input
-/// here. The batch update / delete of upstream (`updateCIDRMapEntries` / `deleteCIDRMapEntries`,
-/// falling back per entry from the first EEXIST / ENOENT) has the per-entry outcome used here.
+/// here. The additions and the removals go through the map's batch command when it has one
+/// ([`PrefixSetMap::insert_batch`] / [`PrefixSetMap::delete_batch`], upstream `updateCIDRMapEntries`
+/// / `deleteCIDRMapEntries`), falling back per entry from the first EEXIST / ENOENT (c3 r28: the
+/// batch supports behind the `policy_cidr_*_batch` selections, selection.go:129-130).
 pub fn replace_cidr_policy_map_with_capacity<M: PrefixSetMap + ?Sized>(
     m: &mut M,
     current: &[Prefix],
@@ -465,10 +506,32 @@ pub fn replace_cidr_policy_map<M: PrefixSetMap + ?Sized>(
     if additions.is_empty() && removals.is_empty() {
         return Ok(());
     }
-    // :200-221: additions first; EEXIST is skipped, anything else (ENOSPC on a full map) rolls
-    // back what was added
+    // :200-221: additions first, through the batch update (`updateCIDRMapEntries`, BPF_NOEXIST);
+    // what it processed counts as added; from the first EEXIST the rest go per entry with EEXIST
+    // skipped; anything else (ENOSPC on a full map) rolls back what was added
     let mut added = Vec::with_capacity(additions.len());
-    for p in &additions {
+    // :246-249: an empty list issues no command
+    let batch = if additions.is_empty() { Some((0, Ok(()))) } else { m.insert_batch(&additions, true) };
+    let rest = match batch {
+        None => &additions[..],
+        Some((processed, result)) => {
+            // :203-205
+            if processed as usize > additions.len() {
+                return Err(PolicyUpdateError::single(format!("invalid eBPF batch update count: {processed}")));
+            }
+            added.extend_from_slice(&additions[..processed as usize]);
+            match result {
+                Ok(()) => &additions[additions.len()..],
+                Err(PrefixMapError::Exist) => &additions[processed as usize..],
+                Err(e) => {
+                    // :207-209
+                    let rb = rollback_cidr_policy_map(m, &added, &[]);
+                    return Err(PolicyUpdateError::new(e.to_string(), rb));
+                }
+            }
+        }
+    };
+    for p in rest {
         match m.insert(p, true) {
             Ok(()) => added.push(*p),
             Err(PrefixMapError::Exist) => {}
@@ -480,9 +543,13 @@ pub fn replace_cidr_policy_map<M: PrefixSetMap + ?Sized>(
     }
     // :222-242: then the removals; ENOENT is skipped, anything else rolls back both
     let mut removed = Vec::new();
-    if let Err(e) = delete_cidr_policy_prefixes(m, &removals, &mut removed) {
-        let rb = rollback_cidr_policy_map(m, &added, &removed);
-        return Err(PolicyUpdateError::new(e.to_string(), rb));
+    match delete_cidr_policy_prefixes(m, &removals, &mut removed) {
+        Ok(()) => {}
+        Err(CidrWriteFailure::Count(e)) => return Err(PolicyUpdateError::single(e)),
+        Err(CidrWriteFailure::Map(e)) => {
+            let rb = rollback_cidr_policy_map(m, &added, &removed);
+            return Err(PolicyUpdateError::new(e.to_string(), rb));
+        }
     }
     Ok(())
 }
@@ -1215,5 +1282,163 @@ mod tests {
             check_destination_cidr_capacity(BypassBackendKind::SharedNetwork, &over).unwrap_err().0,
             "shared-network bypass CIDR policy exceeds eBPF map capacity"
         );
+    }
+
+    /// RB: a [`FakeSet`] with a batch command that writes in order and stops at the first error (the
+    /// kernel's `generic_map_update_batch` / `generic_map_delete_batch`), or reports `count`.
+    #[derive(Default)]
+    struct BatchSet {
+        inner: FakeSet,
+        count: Option<u32>,
+    }
+    impl PrefixSetMap for BatchSet {
+        fn capacity(&self) -> u32 {
+            self.inner.cap
+        }
+        fn insert(&mut self, p: &Prefix, no_exist: bool) -> std::result::Result<(), PrefixMapError> {
+            self.inner.insert(p, no_exist)
+        }
+        fn delete(&mut self, p: &Prefix) -> std::result::Result<(), PrefixMapError> {
+            self.inner.delete(p)
+        }
+        fn insert_batch(
+            &mut self,
+            ps: &[Prefix],
+            no_exist: bool,
+        ) -> Option<(u32, std::result::Result<(), PrefixMapError>)> {
+            self.inner.log.push(format!("batch ins {}", ps.len()));
+            if let Some(n) = self.count {
+                return Some((n, Ok(())));
+            }
+            for (i, p) in ps.iter().enumerate() {
+                let len = self.inner.log.len();
+                let r = self.inner.insert(p, no_exist);
+                self.inner.log.truncate(len);
+                if let Err(e) = r {
+                    let e = match e {
+                        PrefixMapError::Other(t) => PrefixMapError::Other(format!("batch update: {t}")),
+                        e => e,
+                    };
+                    return Some((i as u32, Err(e)));
+                }
+            }
+            Some((ps.len() as u32, Ok(())))
+        }
+        fn delete_batch(&mut self, ps: &[Prefix]) -> Option<(u32, std::result::Result<(), PrefixMapError>)> {
+            self.inner.log.push(format!("batch del {}", ps.len()));
+            if let Some(n) = self.count {
+                return Some((n, Ok(())));
+            }
+            for (i, p) in ps.iter().enumerate() {
+                let len = self.inner.log.len();
+                let r = self.inner.delete(p);
+                self.inner.log.truncate(len);
+                if let Err(e) = r {
+                    let e = match e {
+                        PrefixMapError::Other(t) => PrefixMapError::Other(format!("batch delete: {t}")),
+                        e => e,
+                    };
+                    return Some((i as u32, Err(e)));
+                }
+            }
+            Some((ps.len() as u32, Ok(())))
+        }
+    }
+
+    fn batch_set(v: &[&str]) -> BatchSet {
+        let mut m = BatchSet::default();
+        m.inner.set = pfx(v).into_iter().collect();
+        m
+    }
+
+    // RB1 (c3 r28): sing-ebpf 57b271b policy_runtime.go:200-202, :222-223 — a map with a batch
+    // command takes the additions and then the removals as one batch each, no entry written alone.
+    #[test]
+    fn rb1_replace_cidr_policy_map_goes_through_the_batch_command() {
+        let mut m = batch_set(&["10.0.0.0/8", "192.0.2.0/24"]);
+        let cur = pfx(&["10.0.0.0/8", "192.0.2.0/24"]);
+        let next = pfx(&["10.0.0.0/8", "198.51.100.0/24", "203.0.113.0/24"]);
+        replace_cidr_policy_map(&mut m, &cur, &next).unwrap();
+        assert_eq!(m.inner.log, ["batch ins 2", "batch del 1"]);
+        assert_eq!(m.inner.set, next.iter().copied().collect());
+    }
+
+    // RB2: policy_runtime.go:206-218 — a batch stopped by EEXIST keeps what it processed as added and
+    // writes the rest per entry (BPF_NOEXIST), skipping existing keys; a later failure rolls back only
+    // what this update added (the key that already existed stays).
+    #[test]
+    fn rb2_batch_eexist_falls_back_per_entry_and_rolls_back_only_the_added() {
+        let mut m = batch_set(&["192.0.2.0/24"]);
+        let next = pfx(&["10.0.0.0/8", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"]);
+        m.inner.fail_insert = Some(Prefix::must("203.0.113.0/24"));
+        let e = replace_cidr_policy_map(&mut m, &[], &next).unwrap_err();
+        assert_eq!(
+            m.inner.log,
+            [
+                "batch ins 4",
+                "ins 192.0.2.0/24",
+                "ins 198.51.100.0/24",
+                "ins 203.0.113.0/24",
+                "del 10.0.0.0/8",
+                "del 198.51.100.0/24",
+            ]
+        );
+        assert_eq!(e.message, "insert 203.0.113.0/24 refused");
+        assert!(!e.rollback_failed);
+        assert_eq!(m.inner.set, pfx(&["192.0.2.0/24"]).into_iter().collect());
+    }
+
+    // RB3: policy_runtime.go:207-209 — any other batch error rolls back what the batch processed and
+    // keeps the batch command's text (`batch update: <err>`, cilium map.go:1434).
+    #[test]
+    fn rb3_batch_error_rolls_back_the_processed_prefix() {
+        let mut m = batch_set(&[]);
+        m.inner.fail_insert = Some(Prefix::must("192.0.2.0/24"));
+        let e = replace_cidr_policy_map(&mut m, &[], &pfx(&["10.0.0.0/8", "192.0.2.0/24"])).unwrap_err();
+        assert_eq!(m.inner.log, ["batch ins 2", "del 10.0.0.0/8"]);
+        assert_eq!(e.message, "batch update: insert 192.0.2.0/24 refused");
+        assert!(m.inner.set.is_empty());
+    }
+
+    // RB4: policy_runtime.go:203-205, :224-226 — a batch reporting more than it was given is an
+    // error of its own, without a rollback.
+    #[test]
+    fn rb4_batch_count_beyond_the_request_is_refused() {
+        let mut m = batch_set(&["192.0.2.0/24"]);
+        m.count = Some(3);
+        let e = replace_cidr_policy_map(&mut m, &[], &pfx(&["10.0.0.0/8", "198.51.100.0/24"])).unwrap_err();
+        assert_eq!((e.message.as_str(), e.rollback_failed), ("invalid eBPF batch update count: 3", false));
+        assert_eq!(m.inner.log, ["batch ins 2"]);
+        let mut m = batch_set(&["192.0.2.0/24"]);
+        m.count = Some(2);
+        let e = replace_cidr_policy_map(&mut m, &pfx(&["192.0.2.0/24"]), &[]).unwrap_err();
+        assert_eq!(e.message, "invalid eBPF batch delete count: 2");
+        assert_eq!(m.inner.log, ["batch del 1"]);
+    }
+
+    // RB5: policy_runtime.go:227-242 — a batch delete stopped by ENOENT keeps what it processed as
+    // removed and deletes the rest per entry (missing keys skipped); a later failure puts back the
+    // removed keys and deletes the added ones (rollbackCIDRPolicyMap, :286-301).
+    #[test]
+    fn rb5_batch_delete_enoent_falls_back_and_a_failure_rolls_both_back() {
+        let mut m = batch_set(&["10.0.0.0/8", "198.51.100.0/24", "203.0.113.0/24"]);
+        let cur = pfx(&["10.0.0.0/8", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"]);
+        m.inner.fail_delete = Some(Prefix::must("203.0.113.0/24"));
+        let e = replace_cidr_policy_map(&mut m, &cur, &pfx(&["100.64.0.0/10"])).unwrap_err();
+        assert_eq!(
+            m.inner.log,
+            [
+                "batch ins 1",
+                "batch del 4",
+                "del 192.0.2.0/24",
+                "del 198.51.100.0/24",
+                "del 203.0.113.0/24",
+                "ins 10.0.0.0/8",
+                "ins 198.51.100.0/24",
+                "del 100.64.0.0/10",
+            ]
+        );
+        assert_eq!(e.message, "delete 203.0.113.0/24 refused");
+        assert_eq!(m.inner.set, pfx(&["10.0.0.0/8", "198.51.100.0/24", "203.0.113.0/24"]).into_iter().collect());
     }
 }

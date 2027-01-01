@@ -44,7 +44,11 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
   - 后端只有 `UpdateSharedDestinationDecisions`（TC shared）、`UpdateLocalDestinationDecisions`（TC local）、
     cgroup / packet_rewrite 的 `UpdateDestinationDecisions`（:49-69）。动作策略（端口、源 CIDR/MAC、force、UID）启动后不变。
 - 决定：按钉住版。运行时只做 bypass 目的 CIDR 更新；PolicyUpdater 的编译策略候选/fingerprint/coalesce 路径与
-  tc `UpdatePolicy` 不再接线（是否删除代码及其测试按 MIGRATION.md 退役流程登记，由审查定）。`config/src/ruleset.rs`
+  tc `UpdatePolicy` 不再接线（是否删除代码及其测试按 MIGRATION.md 退役流程登记，由审查定）。
+  **r28-c3（交审查）**：删。`tc/src/policy_update.rs`（`update_tc_policy` 等）+ `policy_update_goref.rs`、`tc::error::policy_error`、
+  `config::ruleset_retry::{PolicyError, PolicyErrorKind}`、`config::tc_flags::tc_dynamic_policy_flags`、`abi::TC_DYNAMIC_POLICY_FLAGS`
+  退役；依据：全仓无生产调用者（`git grep` 确认，仅各自测试），钉住 sing-ebpf 57b271b 无 `UpdatePolicy`/`policy_update.go`/三个错误类、
+  e04d310 只调 `UpdateLocal/SharedDestinationDecisions`。`TcCidrMap`/`TcPortMap`/`TcMacMap` 移到 `tc::populate`。登记见 MIGRATION.md。`config/src/ruleset.rs`
   已有 `applyRuleSetPolicyToBackends` / `revertBypassCIDRBackends` 的移植，但其模块注释仍引旧版
   `staticRouteRuleSetPrefixes` / `prepareScopeSubscriptionPlan`（钉住版没有，grep 确认），需按 :242-266 复核。
   参考：钉住 inbound_policy.go 全文。理由：定案 1、2。
@@ -162,7 +166,7 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
   - 钉住版 TCBackend 没有 `enableLocal/enableShared/*Cap/policy/policyOps` 字段（旧 :230-237, :462-472），
     `Close` 不清 `b.policy`（旧 :1508）；`UpdateLocal/SharedDestinationDecisions` 不回写 `policy.*InitialBypass`（旧 :1174-1217）。
 - 同一模式也在 cgroup 与 shared 后端（确认，B1c/B1d 移植时照钉住版）：`cgroup_maps.go:80` `cgroup_bypass_port` = `max(len,1)`（旧 `max(len, TCPolicyPortCapacity)`）、`:109` `addForceMapOverrides`（旧 Dynamic 版）；`shared_network_backend.go` `shared_{include,exclude}_source_mac` 无 NO_PREALLOC、`shared_bypass_port` = `max(len,1)`。`TC_POLICY_PORT_CAPACITY`（4096）在钉住版仍是配置期上限校验（config.rs:393），只是不再用来预留图容量。
-- 现状：`loader/src/plan.rs`（注明 c897f17）、`tc/src/policy_update.rs`；b1b 下一步 PrepareTC 的 mapOverrides 纯函数。
+- 现状：`loader/src/plan.rs`（注明 c897f17）、`tc/src/policy_update.rs`（r28-c3 已退役，见 B1）；b1b 下一步 PrepareTC 的 mapOverrides 纯函数。
 - 决定：按钉住版容量与标志（`max(len,1)`；MAC 表不带 NO_PREALLOC）。单测逐表断言 (type, max_entries, flags)。归属：b1b。
 - 另：sing-ebpf `api.go` 钉住版没有 `MaxSourceCIDRPolicyEntries` / `MaxSourceMACPolicyEntries` /
   `MaxDestinationCIDRPolicyEntries`、`ErrImmutablePolicy` / `ErrPolicyCapacity` / `ErrUnsupportedPolicy`、两个 `UpdatePolicy`

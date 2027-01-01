@@ -5,7 +5,7 @@
 //! sing-ebpf @57b271b `internal/core/policy_runtime.go:77-146` (with `populateUIDPolicyMap`
 //! 41-51, `populatePortPolicyMap` 22-32, `replaceCIDRPolicyMap` 192, `populateSourceMACPolicy`
 //! 321-333) and the TC targets of `tc.go:460-479` (scope `"TC eBPF"`). The CIDR maps are the
-//! [`TcCidrMap`]s of `policy_update` over [`PrefixSetMap`]; the UID, port and MAC writes are
+//! [`TcCidrMap`]s over [`PrefixSetMap`]; the UID, port and MAC writes are
 //! [`PolicyPopulateMaps`]' (a missing map is `None`, as a nil `*Map` target).
 //!
 //! Behaviour list (one test each, in `populate_tests.rs`):
@@ -24,8 +24,38 @@ use core_ebpf_config::policy::{CompiledPolicy, CompiledPortDecision, MacAddress,
 use core_ebpf_config::prefix::Prefix;
 use core_ebpf_config::ruleset::{replace_cidr_policy_map_with_capacity, PrefixSetMap};
 
-use crate::policy_update::{TcCidrMap, TcMacMap, TcPortMap};
 use crate::{LpmCheck, TcError, TcErrorKind};
+
+/// `policyMapTargets`' CIDR maps (tc.go:462-478, cgroup / shared-network targets by the same names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcCidrMap {
+    LocalForce4,
+    LocalForce6,
+    SharedForce4,
+    SharedForce6,
+    IncludeSource4,
+    IncludeSource6,
+    ExcludeSource4,
+    ExcludeSource6,
+    LocalBypass4,
+    LocalBypass6,
+    SharedBypass4,
+    SharedBypass6,
+}
+
+/// `policyMapTargets`' port maps (tc.go:466-467).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcPortMap {
+    Local,
+    Shared,
+}
+
+/// `policyMapTargets`' MAC maps (tc.go:476-477).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcMacMap {
+    Include,
+    Exclude,
+}
 
 /// tc.go:461: the TC targets' scope.
 pub const TC_POLICY_SCOPE: &str = "TC eBPF";
