@@ -819,12 +819,12 @@ pub fn read_counters(
 ) -> crate::diagnostics_counters::CounterReads {
     use crate::diagnostics_counters as dc;
     let not_loaded = dc::IcmpEchoReplyNotLoaded;
-    let tc_owner = tc.map(dc::owner_of);
     let shared_owner = shared.map(dc::owner_of);
     dc::CounterReads {
         shared_rewrite: shared.map(|b| dc::read_shared_rewrite(dc::owner_of(b), &dc::FlowBackendCounters(&**b))),
         fakeip_icmp: dc::read_fakeip_icmp(
-            tc_owner.and_then(|o| dc::icmp_source(o, &not_loaded)),
+            // CR2: the TC backend's own responder (tc_icmp_echo_reply.go:19-26, 77-91)
+            tc.and_then(|b| dc::icmp_source(dc::owner_of(b), &**b)),
             shared_owner.and_then(|o| dc::icmp_source(o, &not_loaded)),
         ),
         tc: tc.map(|b| dc::read_tc(dc::owner_of(b), b.stats().map_err(|e| e.to_string()))),

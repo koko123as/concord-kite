@@ -582,6 +582,21 @@ impl TcBackend {
         self.lock().icmp_echo_reply.as_ref().ok_or_else(TcError::closed)?.stat(index)
     }
 
+    /// IT4: tc_icmp_echo_reply.go:81-83 `ICMPEchoReplyCount`.
+    pub fn icmp_echo_reply_count(&self) -> Result<u64, TcError> {
+        self.icmp_echo_stat(core_ebpf_abi::icmp::STAT_REPLY)
+    }
+
+    /// IT4: tc_icmp_echo_reply.go:85-87 `ICMPEchoPassThroughCount`.
+    pub fn icmp_echo_pass_through_count(&self) -> Result<u64, TcError> {
+        self.icmp_echo_stat(core_ebpf_abi::icmp::STAT_PASS_THROUGH)
+    }
+
+    /// IT4: tc_icmp_echo_reply.go:89-91 `ICMPEchoRewriteFailureCount`.
+    pub fn icmp_echo_rewrite_failure_count(&self) -> Result<u64, TcError> {
+        self.icmp_echo_stat(core_ebpf_abi::icmp::STAT_REWRITE_FAILURE)
+    }
+
     /// tc.go `programsExposed`: a program descriptor was handed out (read by tc.go:824, 955 and
     /// `tc_transport_integration.go:13`; exposed here for the attach tests and diagnostics).
     pub fn programs_exposed(&self) -> bool {

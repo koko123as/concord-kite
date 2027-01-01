@@ -30,9 +30,9 @@
 //!   [`SharedFlowBackend`] ([`FlowBackendCounters`]: `token_reservation_failures` and
 //!   `shared_stat(index)`, sing-ebpf shared_network_flow.go:521-566). The `shared_rewrite.`
 //!   selections (:384) are not reachable from the listener and stay absent.
-//! - ICMP echo reply is not yet wired into this listener's counter reads (shared BO5; the TC
-//!   backend holds it since icmp-reply step 3), so in production `fakeip_icmp` is never recorded,
-//!   as upstream for backends without it.
+//! - `fakeip_icmp` reads the TC backend itself (its `ICMPEchoReplyEnabled` and responder
+//!   counts, icmp-reply); the shared backend's source is [`IcmpEchoReplyNotLoaded`] until the
+//!   shared packet-rewrite backend holds a responder (shared BO5).
 
 use core_ebpf_config::runtime_diagnostics::{CounterSampleRecorder, EbpfCounters, EbpfRuntimeDiagnostics, SampleOwner};
 use core_ebpf_selfbypass::process_tracker::ProcessTrackerStats;
@@ -144,8 +144,8 @@ pub trait FakeIpIcmpCounterSource {
     fn icmp_echo_rewrite_failure_count(&self) -> Result<u64, String>;
 }
 
-/// CR2 for this port's backends: ICMP echo reply is never loaded, so the counts are
-/// `errBackendClosed` (tc_icmp_echo_reply.go:77-91 with a nil `icmpEchoReply`) and never read.
+/// CR2 for a backend without ICMP echo reply (the shared backend until it loads one): the counts
+/// are `errBackendClosed` (tc_icmp_echo_reply.go:77-91 with a nil `icmpEchoReply`) and never read.
 pub struct IcmpEchoReplyNotLoaded;
 
 impl FakeIpIcmpCounterSource for IcmpEchoReplyNotLoaded {
@@ -160,6 +160,23 @@ impl FakeIpIcmpCounterSource for IcmpEchoReplyNotLoaded {
     }
     fn icmp_echo_rewrite_failure_count(&self) -> Result<u64, String> {
         Err(core_ebpf_tc::TcError::closed().to_string())
+    }
+}
+
+/// CR2 for the TC backend: tc_icmp_echo_reply.go:19-26, 77-91 (`ICMPEchoReplyEnabled` and the
+/// three counts the responder keeps; `errBackendClosed` without it).
+impl FakeIpIcmpCounterSource for core_ebpf_tc::backend::TcBackend {
+    fn icmp_echo_reply_enabled(&self) -> bool {
+        core_ebpf_tc::backend::TcBackend::icmp_echo_reply_enabled(self)
+    }
+    fn icmp_echo_reply_count(&self) -> Result<u64, String> {
+        core_ebpf_tc::backend::TcBackend::icmp_echo_reply_count(self).map_err(|e| e.to_string())
+    }
+    fn icmp_echo_pass_through_count(&self) -> Result<u64, String> {
+        core_ebpf_tc::backend::TcBackend::icmp_echo_pass_through_count(self).map_err(|e| e.to_string())
+    }
+    fn icmp_echo_rewrite_failure_count(&self) -> Result<u64, String> {
+        core_ebpf_tc::backend::TcBackend::icmp_echo_rewrite_failure_count(self).map_err(|e| e.to_string())
     }
 }
 
@@ -440,10 +457,7 @@ mod tests {
         let off = Icmp { enabled: false, counts: [Ok(100), Ok(100), Ok(100)] };
         assert!(read_fakeip_icmp(icmp_source(1u64, &off), icmp_source(2u64, &off)).is_none());
         assert!(read_fakeip_icmp(None, None).is_none());
-        assert!(
-            read_fakeip_icmp(icmp_source(1u64, &IcmpEchoReplyNotLoaded), None).is_none(),
-            "not loaded in this port"
-        );
+        assert!(read_fakeip_icmp(icmp_source(1u64, &IcmpEchoReplyNotLoaded), None).is_none(), "not loaded");
 
         let tc = Icmp { enabled: true, counts: [Ok(1), Ok(2), Ok(3)] };
         let shared = Icmp { enabled: true, counts: [Ok(10), Err("pass".into()), Ok(30)] };
