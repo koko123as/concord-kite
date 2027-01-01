@@ -406,6 +406,9 @@ bpffs pin（`/sys/fs/bpf/concord_kited`）**按定案 Q9 不清理**，重启后
 | S1-17 | 配置卡「更新」在应用失败时（F2） | 不专门制造；真机遇到应用失败时顺带看（e2e 已用桩覆盖） | 红色 toast 显示应用错误，不再显示成功 | `tail /data/adb/concord/service.log` |
 | S1-18 | 工具 → 网络 → 上游 DNS 地址（P1） | 清空保存；再填 `256.1.1.1` | 清空后确定可点、应用成功，settings.ini `DNS_UPSTREAMS=""`，`run/providers/kite-bypass.txt` 只剩保留网段（无 /32）；核心 DNS 仍能解析（打开网页）；`256.1.1.1` 确定禁用 | `grep DNS_UPSTREAMS /data/adb/concord/settings.ini`；`grep -c /32 /data/adb/concord/run/providers/kite-bypass.txt` |
 | S1-19 | 工具 → 网络 → 数据面（本机与共享共用）→ UDP 分片 / FakeIP ICMP（P2） | UDP 分片开→关；FakeIP ICMP 选「本机回应」再改回「关闭」 | 每次 toast 含应用结果；UDP 分片开时生成配置有 udp-fragment 为 true；FakeIP ICMP=reply 本构建预期 eBPF 入站启动失败（`TC eBPF ICMP echo reply is not available in this build`），改回关闭后恢复 | `grep -E 'udp-fragment\|fakeip-icmp' /data/adb/concord/run/profile.gen.yaml`；核心日志 |
+| S1-20 | 代理页 → 启动（核心未运行时的空状态按钮） | 先在状态卡停止核心，进代理页点「启动」 | 与 S1-1 相同（同一 `a=core&op=start`）：空状态「核心没有运行」消失，策略组列表出现；失败时 toast 显示原因 | `concordd service status`；`cat /data/adb/concord/run/concord.pid` |
+| S1-21 | 工具 → 网络 → 只读状态行（本机 cgroup 接管状态、虚拟 IPv6 状态、Wi-Fi 策略「状态」） | ① `EBPF_LOCAL_DATA_PLANE` 切到 cgroup 并应用；② 开 `EBPF_LOCAL_IPV6` 与虚拟 IPv6；③ 开 Wi-Fi 策略，连上名单内 Wi-Fi 再断开。各看一次后切回 | 每行文字与 `a=status` 的 `localPlane` / `fake6` / `wifiPolicy` 一致：cgroup 生效时「已生效：本机流量由 cgroup 套接字钩子接管」，挂载失败时写原因且不回退；Wi-Fi 行写明名单、当前 Wi-Fi 与实际模式 | `curl -s -H "X-Token: $(cat /data/adb/concord/token)" '127.0.0.1:9091/cgi-bin/api?a=status'` |
+| S1-22 | 工具 → 更新 → 自动更新订阅（`SUB_AUTO_UPDATE`） | 给一个 URL 配置设更新间隔 1 小时，打开开关；等一个周期，再关掉开关等一个周期 | 打开时到期后该配置的更新时间刷新、`a=status` 的 `updater` 为 running；关掉后不再按间隔下载（国内网段开着时 updater 仍 running，只是不更新订阅） | `grep updated /data/adb/concord/profiles/*/meta`；`tail /data/adb/concord/service.log` |
 
 ## 8b. CI 模拟器近真机测试（`.github/workflows/emulator.yml`，r28 第 0 项）
 
@@ -452,6 +455,6 @@ dmesg / avc、`tc filter`、`/sys/fs/bpf`、模块日志、生成配置（secret
 | ⑤ 多用户 / 工作资料 uid | | | 各 uid 是否被接管 | |
 | ⑥ DNS 三模式 | | | 三个 pcap 的摘要；Direct 模式结论 | `ck-dns-*.pcap` |
 | ⑦ r9 遗留清理 | | | 升级前后 `CONCORD_EB_` 计数 | |
-| 8a S1 面板点按（S1-1…S1-19） | | | 每项通过/失败与 toast 文字 | |
+| 8a S1 面板点按（S1-1…S1-22） | | | 每项通过/失败与 toast 文字 | |
 
 收尾：`adb shell su -c 'rm -f /data/local/tmp/ck-*'`（保留已 pull 的 pcap 与主机侧 `$LOG`）。
