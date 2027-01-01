@@ -195,9 +195,11 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
 - 原 Rust 偏离：`tc/src/udp_oob_batch.rs` 模块头 D5「writer 不移植 batch_offload_linux.go，即 disableGSO 路径」。
 - 决定：按 e04d310 移植（G1-G11，见 udp_oob_batch.rs 模块头），D5 退役；`gso_disabled`（gso.go）一并移植。
   参考 batch_offload_linux.go:26-138、oob_batch_linux.go:393-424/:486-490、gso.go:9-13。理由：定案 1（行为按 NetProxy 出货核心）。
-- 遗留：Rust 的 TC 回写（udp-nat `tc_packet_writer.rs`，`ReplySend::send_to` 逐包）与 shared 回写（ext `shared_udp.rs`，
-  逐包 sendmsg，review §193 / SH9 已登记）尚未接到批量 writer 上，故 GSO 分组目前只在 `OobPacketBatchWriter` 生效；
-  接线属另一项（跨 udp-nat / ext）。
+- 遗留（已解决，批 58，review §209）：原 TC 回写（udp-nat `tc_packet_writer.rs` 逐包 `send_to`）与 shared/cgroup 回写
+  （ext `shared_udp.rs` 逐包 sendmsg，review §193 / SH9）未接批量 writer。7c4369f 让 TC 池化回写套接字带
+  `UdpReplyBatchSocket`（udp_reply_socket_pool.go:81、:108-116），每个目的地组一次 `WritePacketBatch`（tc_connection.go:310）；
+  9b24c4c 让 UDP 监听器带 `udp4Batch`/`udp6Batch`（listener.go:161-169），shared 与 cgroup 回写按族一次
+  `WriteOOBPacketBatch`（`writeGroup` :372-397）。GSO 分组现在对三条回写路径都生效。
 
 ## 基线切换：sing-tun 302c492 → 6aa3075、sing 36ef201 → 12cf03d（verify 第六轮，fix/baseline-6aa3075）
 
