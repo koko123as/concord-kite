@@ -320,6 +320,15 @@ local:
   则先关旧的）。槽是进程级的，留下的唯一差异是关闭时 TC / cgroup 钩子卸不掉（`close_resources` 提前返回、
   tracker 仍在槽内且已 claim）：此时下一次构建报 `eBPF self-bypass tracker is already configured`，直到
   `ebpfcleanup` 重试成功；`close_unclaimed` 不碰已 claim 的 tracker，接上也不改变这一点（推断，仅卸载失败时）。
+  **更新（fix/audit-selfbypass-slot，审计）**：上句「直到重试成功」不成立（确认，代码）——保留项只在下一个 listener 的
+  `initialize`（`System::retry_retained`）里重试，而下一个 listener 在 `build` 的 `prepare_self_bypass` → `set` 就失败，
+  走不到 `initialize`，kite-ebpf 要到核心重启才会再起来。决定：`close_resources`（`close_owned`）在钩子卸不掉而保留时，
+  self-bypass 仍留在实例上等下次关闭，但从槽里 `clear` 掉。参考：sing-box e04d310 槽在每个箱子的 network manager 上
+  （route/network_ebpf.go），重载即新箱子（cmd/sing-box/cmd_run.go:202-206），新箱子的 `PrepareEBPFSelfBypass`
+  （common/dialer/ebpf_self_bypass_linux.go:350-395）在空槽上放自己的 tracker，保留项由新入站 initialize 的
+  `retryRetainedInbounds` 重试；NetProxy dfa0788 出货的就是这个核心（host/lifecycle.go reloadPreparedService 发 SIGHUP）。
+  理由：进程级槽要等价于「每箱一个槽」，保留项就不能占着槽。测试：`ext/src/listener.rs`
+  `retained_close_lets_the_slot_go_for_the_next_listener`。
   测试：`ext/src/socket_hook.rs` 的 `set_refuses_a_second_tracker_until_the_first_is_cleared`、
   `close_unclaimed_releases_an_unclaimed_tracker`、`close_unclaimed_leaves_a_claimed_tracker`。
 - concordd 不做崩溃后清理：核心被 SIGKILL 后，遗留由下一次核心启动的回收（slot 归属证明）处理，与
