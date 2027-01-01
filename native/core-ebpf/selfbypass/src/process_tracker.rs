@@ -223,6 +223,14 @@ struct TrackerState {
     release_cleanup: bool,
 }
 
+/// The descriptors [`ProcessTracker::with_kernel_objects`] hands out: program fds, and map fds by
+/// the names runtime_resources.go:152 gives them (`owners`, `stats`, `policy`, `metadata`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackerKernelObjects {
+    pub programs: Vec<i32>,
+    pub maps: Vec<(&'static str, i32)>,
+}
+
 /// sing-ebpf `ProcessTracker`.
 #[derive(Default)]
 pub struct ProcessTracker {
@@ -366,6 +374,30 @@ impl ProcessTracker {
     /// process_tracker.go::metadataFD
     pub fn metadata_fd(&self) -> i32 {
         self.state.read().ok().and_then(|s| s.metadata_fd).unwrap_or(-1)
+    }
+
+    /// runtime_resources.go:146-162 `ProcessTracker.RuntimeResources` under `t.access.RLock()`:
+    /// `f` sees the descriptors of what the tracker holds while its lock is held (so none can be
+    /// closed and reused under it). Go's `t.programs` are the programs its links keep attached
+    /// (release cleanup first, then the hooks, process_tracker.go:161-171, :229) plus any loaded
+    /// one not attached; its maps are `owners`, `stats`, `policy` (`policyUID`) and `metadata`, a
+    /// nil one (or, here, one with no descriptor) absent. `Close` never clears `metadata`
+    /// (process_tracker.go:457-494: the map is the SelfBypass's), so a closed tracker with a UID
+    /// policy still names it.
+    pub fn with_kernel_objects<R>(&self, f: impl FnOnce(&TrackerKernelObjects) -> R) -> R {
+        let s = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut programs: Vec<i32> = s.links.iter().flatten().filter_map(|l| l.program_fd()).collect();
+        programs.extend(s.programs.iter().flatten().filter_map(|p| p.fd()));
+        let maps = [
+            ("owners", s.owners.as_ref().map(|m| m.fd())),
+            ("stats", s.stats.as_ref().map(|m| m.fd())),
+            ("policy", s.policy_uid.as_ref().map(|m| m.fd())),
+            ("metadata", s.metadata_fd),
+        ]
+        .into_iter()
+        .filter_map(|(name, fd)| fd.filter(|fd| *fd >= 0).map(|fd| (name, fd)))
+        .collect();
+        f(&TrackerKernelObjects { programs, maps })
     }
 
     /// process_tracker.go::LookupOwner

@@ -124,6 +124,9 @@ impl CgroupLink for RawCgroupLink {
     fn mechanism(&self) -> &'static str {
         "bpf_link"
     }
+    fn program_fd(&self) -> Option<i32> {
+        self.program
+    }
 }
 
 /// cgroup_attachment.go::legacyCgroupProgramLink — keeps the cgroup open, and after a failed
@@ -164,6 +167,9 @@ impl CgroupLink for LegacyCgroupLink {
     }
     fn legacy_fallback_error(&self) -> Option<String> {
         Some(self.fallback_err.clone())
+    }
+    fn program_fd(&self) -> Option<i32> {
+        self.program
     }
 }
 

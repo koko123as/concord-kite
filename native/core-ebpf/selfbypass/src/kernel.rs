@@ -100,6 +100,10 @@ pub trait LoadedProgram: Send + Sync {
     fn close(self: Box<Self>) -> io::Result<()>;
     /// Lets a kernel implementation get its own type back in [`CgroupPrograms::attach`].
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
+    /// runtime_resources.go:33-45 `program.Info()`: the program's descriptor (`None`: none to read).
+    fn fd(&self) -> Option<i32> {
+        None
+    }
 }
 
 /// sing-ebpf `cgroupProgramLink` together with the program it keeps attached.
@@ -114,6 +118,11 @@ pub trait CgroupLink: Send + Sync {
     fn mechanism(&self) -> &'static str;
     /// `legacyCgroupProgramLink.fallbackErr`: why BPF_LINK_CREATE was not used.
     fn legacy_fallback_error(&self) -> Option<String> {
+        None
+    }
+    /// runtime_resources.go:33-45: the descriptor of the program the link keeps attached (Go keeps
+    /// it in the owner's `programs`); `None` once the link closed it.
+    fn program_fd(&self) -> Option<i32> {
         None
     }
 }
