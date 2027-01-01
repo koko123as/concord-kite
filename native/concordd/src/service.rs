@@ -1211,7 +1211,9 @@ fn exit_reason(log: &str) -> String {
         }
         (l.starts_with("panic: ") || l.starts_with("fatal")).then(|| l.to_string())
     };
-    let error = |l: &str| l.strip_prefix("[ERROR] ").or_else(|| l.strip_prefix("ERROR ")).map(str::trim);
+    fn error(l: &str) -> Option<&str> {
+        l.strip_prefix("[ERROR] ").or_else(|| l.strip_prefix("ERROR ")).map(str::trim)
+    }
     if let Some(m) = log.lines().map(str::trim).find_map(fatal) {
         return m;
     }
