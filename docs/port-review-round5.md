@@ -4181,3 +4181,27 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
   - **M-204-1（须修，确认）**：`ProdListener::udp_from_bound` 为只供测试的无条件 `pub` 生产构造函数，跳过 L7 全部套接字选项（含 RECVORIGDSTADDR/RECVPKTINFO），误用即静默丢包；按 test-clock 先例放到 `#[cfg(any(test, feature = "test-listener"))]` 后，ext 以 dev-dependency 开该 feature（或改 ext 测试不依赖它）。`UdpReceiver::batch_slot` 建议同批处理。
 - 其余 LC1–LC9 行为与上游一致，无须修（确认读码；正确性由作者 run GREEN 佐证）。
 - integrate/ebpf 保持 db19f3b，未推（确认）。修好并 GREEN 后由机动线复审 M-204-1 增量、合为批 55（合前 jobs=all 预跑）。下一节 §205。
+
+## §205 批 55 复审：M-204-1 增量（e2f33b7 / 0428635）——无须修（第二十六轮机动线）
+- 分支头：origin/wip/feat/r19-cgroup-backend = 0428635（确认）。只审 §204（00854bb）之后的增量 e2f33b7（feature 方案，CI RED 已弃）与 0428635（备选方案，最终）；净 diff 00854bb..0428635 仅 3 文件：ext/src/diagnostics_snapshot.rs、tc/src/tc_listeners.rs、tc/src/tc_udp_loop.rs，+63/−20（确认）。
+- 作者快通道：0428635 run 53104948623（wip/ci/c2-r26-7）core-ebpf、core-ebpf-ext、core-ebpf-privileged-tc 全 success，VERDICT: GREEN（确认，ck-cgi14 复查）。e2f33b7 run 53104609915 RED 原因为 ext 非工作区成员不能带 dev-dependencies 测试，与决定理由一致（确认，c2.md 记录）。
+
+### 1. cfg(test) 门控
+- `ProdListener::udp_from_bound`（tc_listeners.rs:461）与 `UdpReceiver::batch_slot`（tc_udp_loop.rs:149）均为 `#[cfg(test)]`（确认读码）。全仓调用者只剩 tc_listeners_tests.rs（:721、:726）与 tc_udp_loop_tests.rs（:265、:329、:355），两者分别由 tc_listeners.rs:865、tc_udp_loop.rs:353 的 `#[cfg(test)]` 模块引入；无生产调用、ext 不再引用（确认 git grep）。注释写明决定与理由（M-204-1、run 53104609915）（确认）。
+
+### 2. feature 与 dev-dependency 撤净
+- 00854bb..0428635 净 diff 不含 tc/Cargo.toml、ext/Cargo.toml、Cargo.lock（确认）；全仓 `test-listener`/`test_listener` 仅余两处解释性注释（diagnostics_snapshot.rs:704、tc_listeners.rs:456），无 `[features]` 项、无 cfg(feature) 引用（确认 git grep）。
+
+### 3. UdpReceiveListeners 泛型化
+- `UdpReceiveListeners<L = ProdListener>` 三字段为 `Option<Arc<Mutex<InternalListenerSet<L>>>>`；ext 的 `CgroupListeners`（cgroup_dataplane.rs:55）、`TcListeners`（tc_dataplane.rs:40）、`SharedListeners`（shared_rewrite_prod.rs:223）均是 `Arc<Mutex<InternalListenerSet<ProdListener>>>` 别名，故 L=ProdListener 时字段类型与原先逐字相同（确认）。`ListenerRuntime.receive: UdpReceiveListeners`（:767）取默认参数，listener.rs:161 的生产构造不变（确认）。
+- `read()` 体未改：cgroup → socket_assign → packet_rewrite，各自单独加锁、poison 取 inner、调用 `InternalListenerSet::udp_read_diagnostics(prefix)`；约束 `L: UdpReadDiagnosticsSource`，ProdListener 已实现（tc_listeners.rs:531）——产品行为不变（确认读码）。`view()` 仍为 `parts.udp.receive = self.receive.read()`（:812）（确认）。
+- 手写 Clone/Default：Clone 只克隆三个 `Option<Arc<..>>`（共享同一 set，与原 derive 语义一致），Default 三个 None；均不对 L 加约束，正确（确认）。原 derive 在 L 无约束时本就会要求 `L: Clone/Default`，ProdListener 两者皆无，手写是必要的（确认）。
+
+### 4. lc8 测试覆盖
+- `FakeUdpListener(Option<OobPacketBatchReadDiagnostics>)` 实现 `UdpReadDiagnosticsSource`，`Some` = 已发布批 reader、`None` = 单包读（对应 LB7 语义）（确认）。
+- 仍覆盖：空集合不出条目（`default().read().is_empty()`）；顺序与前缀（cgroup 已发布、socket_assign 未发布、packet_rewrite 已发布 → `["cgroup/udp4","packet_rewrite/udp4"]`，顺序 + 跳过未发布）；socket_assign 前缀（单独一组 → `socket_assign/udp4`）；build_snapshot 与 JSON `udp.receive[0].listener`（确认）。
+- 变化（推断，不须修）：ext 不再经真套接字验证「已发布的 ProdListener 经 `ListenerRuntime::view` 出条目」；现为产品集合（无已启动 UDP 监听器）经 view 不出条目 + `read()` 结果直接喂 RuntimeView。ProdListener 侧由 tc `lc7_prod_set_reports_only_published_batch_readers` 覆盖，view 侧只是 `self.receive.read()` 一行委托，风险低。
+- 无删测试：`#[test]` 总数 00854bb 与 0428635 同为 2458；diff 无删除的 `#[test]`/测试函数（确认）。
+
+### 结论
+- **M-204-1 已修，无须修项**（确认）。可选：无。批 c 五个提交（194d907、937a370、00854bb、e2f33b7、0428635）以分支头 0428635 合为批 55（jobs=all 预跑七绿后推 integrate/ebpf）。
