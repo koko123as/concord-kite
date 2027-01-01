@@ -669,3 +669,9 @@ settings* 会多出失败），所以该步按设计只 grep `bench|passed`、�
 | 退役用例 | 原锁定的行为 | 去向 |
 |---|---|---|
 | `tc` `cgroup_prepare_prod::tests::pk12_bypass_marks_without_the_mark_probe` | 本移植的临时决定：生产 `ProdCgroupPrepareProbes` 对非空 mark 策略以 `MARK_PROBE_NOT_PORTED` 拒绝（上游无此拒绝） | 生产探测改跑 `core_ebpf_selfbypass::real::SysMarkProbe`（sing-ebpf cgroup_mark_probe.go:22-110），常量删除；`pk12_bypass_marks_probe_only_a_non_empty_policy` 以假探测锁定 cgroup_mark.go:13-47（先 normalize、空策略不探测、非空探测一次、失败带 E.Cause 前缀），特权用例 `pk12_privileged_mark_probe_on_this_kernel` 在真内核上跑 |
+
+## core-ebpf：shared_rewrite 诊断计数真读（wip/feat/r19-b6-dataplane，第二十五轮编码 1，应编码 2 请求）
+
+| 退役用例 | 原锁定的行为 | 去向 |
+|---|---|---|
+| `ext` `diagnostics_counters::tests::cr1_unexposed_shared_counters_read_as_failed` | 本移植的临时决定：监听器可达的 shared 后端只暴露 token reservation failures，rewrite failures / 入向、出向分片放行三项以 `SHARED_STAT_NOT_EXPOSED` 读失败（上游无此限制），shared_rewrite 样本恒不可用 | `SharedFlowBackend::shared_stat(index)`（sing-ebpf shared_network_flow.go:521-566 `sharedStat`）暴露，`FlowBackendCounters` 三项改为真读，常量删除；改为正向用例 `cr1_flow_backend_counters_read_the_shared_stats`（四项按索引读、单项失败只缺该项且带错误、nil 后端四项失败），tc `jb5_shared_stat_reads_each_index_through_the_listener_view` 锁定后端侧索引与 EBADF，`cr6_read_counters_from_the_running_owners` 断言样本可用 |

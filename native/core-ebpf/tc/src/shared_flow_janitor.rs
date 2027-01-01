@@ -131,9 +131,20 @@ pub fn token_reservation_failures<R>(backend: &mut SharedRewriteBackend<R>) -> R
 where
     R: SharedLoadedRuntime + SharedFlowRuntime,
 {
+    shared_stat(backend, STAT_TOKEN_RESERVATION_FAILURE)
+}
+
+/// JB5: shared_network_flow.go:544-566 `sharedStat(index)`, the reader behind
+/// `TokenReservationFailures` / `RewriteFailures` / `IngressFragmentPasses` /
+/// `EgressFragmentPasses` (:521-542): a closed backend (no runtime) is EBADF, otherwise the
+/// runtime's per-CPU sum of `shared_stats[index]`.
+pub fn shared_stat<R>(backend: &mut SharedRewriteBackend<R>, index: u32) -> Result<u64, TcError>
+where
+    R: SharedLoadedRuntime + SharedFlowRuntime,
+{
     match backend.runtime.as_mut() {
         None => Err(closed()),
-        Some(runtime) => runtime.shared_stat(STAT_TOKEN_RESERVATION_FAILURE),
+        Some(runtime) => runtime.shared_stat(index),
     }
 }
 

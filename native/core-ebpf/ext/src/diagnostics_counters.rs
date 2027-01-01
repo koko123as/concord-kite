@@ -25,11 +25,10 @@
 //! - the owner of a source is the address of its backend's allocation (Go compares the backend
 //!   pointers); the `fakeip_icmp` owner is both addresses mixed into one value (Go compares the
 //!   pair).
-//! - `shared_rewrite`: of the four `shared_stats` counters only token reservation failures are
-//!   reachable from the listener ([`FlowBackendCounters`]); the other
-//!   three read as failed ([`SHARED_STAT_NOT_EXPOSED`]) until the shared backend exposes them, so
-//!   the counters read as unknown rather than a made-up zero. The `shared_rewrite.` selections
-//!   (:384) are not reachable either and stay absent.
+//! - `shared_rewrite`: the four `shared_stats` counters are read through the listener's
+//!   [`SharedFlowBackend`] ([`FlowBackendCounters`]: `token_reservation_failures` and
+//!   `shared_stat(index)`, sing-ebpf shared_network_flow.go:521-566). The `shared_rewrite.`
+//!   selections (:384) are not reachable from the listener and stay absent.
 //! - ICMP echo reply is not loaded by this port's TC or shared backends
 //!   ([`core_ebpf_tc::dataplane_ops_prod::ICMP_ECHO_REPLY_ENABLED`], shared BO5), so in production
 //!   `fakeip_icmp` is never recorded, as upstream for backends without it.
@@ -37,10 +36,8 @@
 use core_ebpf_config::runtime_diagnostics::{CounterSampleRecorder, EbpfCounters, EbpfRuntimeDiagnostics};
 use core_ebpf_selfbypass::process_tracker::ProcessTrackerStats;
 use core_ebpf_tc::shared_backend_ops::SharedFlowBackend;
+use core_ebpf_tc::shared_flow_sweep::{STAT_EGRESS_FRAGMENT_PASS, STAT_INGRESS_FRAGMENT_PASS, STAT_REWRITE_FAILURE};
 use core_ebpf_tc::tc_stats::TcStats;
-
-/// CR1: what a counter the shared backend does not expose to the listener reads as.
-pub const SHARED_STAT_NOT_EXPOSED: &str = "shared packet-rewrite counter is not exposed by the shared backend";
 
 /// One source's read: its owner identity, what was read and the joined error of the failed reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -103,7 +100,9 @@ pub trait SharedRewriteCounterSource {
     fn egress_fragment_passes(&self) -> Result<u64, String>;
 }
 
-/// CR1 over the shared backend the listener reaches (see the decisions).
+/// CR1 over the shared backend the listener reaches: sing-ebpf shared_network_flow.go:521-542
+/// (`TokenReservationFailures`, `RewriteFailures`, `IngressFragmentPasses`,
+/// `EgressFragmentPasses`, each `sharedStat(index)`).
 pub struct FlowBackendCounters<'a>(pub &'a dyn SharedFlowBackend);
 
 impl SharedRewriteCounterSource for FlowBackendCounters<'_> {
@@ -111,13 +110,13 @@ impl SharedRewriteCounterSource for FlowBackendCounters<'_> {
         self.0.token_reservation_failures().map_err(|e| e.to_string())
     }
     fn rewrite_failures(&self) -> Result<u64, String> {
-        Err(SHARED_STAT_NOT_EXPOSED.into())
+        self.0.shared_stat(STAT_REWRITE_FAILURE).map_err(|e| e.to_string())
     }
     fn ingress_fragment_passes(&self) -> Result<u64, String> {
-        Err(SHARED_STAT_NOT_EXPOSED.into())
+        self.0.shared_stat(STAT_INGRESS_FRAGMENT_PASS).map_err(|e| e.to_string())
     }
     fn egress_fragment_passes(&self) -> Result<u64, String> {
-        Err(SHARED_STAT_NOT_EXPOSED.into())
+        self.0.shared_stat(STAT_EGRESS_FRAGMENT_PASS).map_err(|e| e.to_string())
     }
 }
 
@@ -348,27 +347,66 @@ mod tests {
         assert!(d.available_counters().is_none());
     }
 
-    /// CR1 decision: the listener's shared backend exposes only token reservation failures.
+    /// CR1 over a listener's shared backend — sing-ebpf shared_network_flow.go:521-542: each
+    /// counter is its `shared_stats` index (token reservation failures through
+    /// `TokenReservationFailures`), a failed read keeps its errno text; a nil backend (the
+    /// trait's defaults) reads all four as failed.
     #[test]
-    fn cr1_unexposed_shared_counters_read_as_failed() {
-        struct Tokens;
-        impl SharedRewriteCounterSource for Tokens {
-            fn token_reservation_failures(&self) -> Result<u64, String> {
-                Ok(3)
+    fn cr1_flow_backend_counters_read_the_shared_stats() {
+        use core_ebpf_tc::shared_network::FlowHandle;
+        use core_ebpf_tc::TcError;
+        struct Stats(bool);
+        impl SharedFlowBackend for Stats {
+            fn lookup_flow(
+                &self,
+                _: u8,
+                _: std::net::SocketAddr,
+                _: std::net::SocketAddr,
+            ) -> Result<(std::net::SocketAddr, Vec<u8>, FlowHandle), TcError> {
+                Err(TcError::kernel("unused"))
             }
-            fn rewrite_failures(&self) -> Result<u64, String> {
-                Err(SHARED_STAT_NOT_EXPOSED.into())
+            fn release_flow(&self, _: &FlowHandle) {}
+            fn token_reservation_failures(&self) -> Result<u64, TcError> {
+                self.shared_stat(core_ebpf_tc::shared_flow_sweep::STAT_TOKEN_RESERVATION_FAILURE)
             }
-            fn ingress_fragment_passes(&self) -> Result<u64, String> {
-                Err(SHARED_STAT_NOT_EXPOSED.into())
-            }
-            fn egress_fragment_passes(&self) -> Result<u64, String> {
-                Err(SHARED_STAT_NOT_EXPOSED.into())
+            fn shared_stat(&self, index: u32) -> Result<u64, TcError> {
+                if self.0 && index == STAT_INGRESS_FRAGMENT_PASS {
+                    return Err(TcError::kernel("read shared_stats").with_errno(Some(libc::EPERM)));
+                }
+                Ok(10 + u64::from(index))
             }
         }
-        let r = read_shared_rewrite(1, &Tokens);
-        assert_eq!(r.value.token_reservation_failures, Some(3));
-        assert_eq!(r.error.unwrap().lines().count(), 3);
+        let r = read_shared_rewrite(1, &FlowBackendCounters(&Stats(false)));
+        assert_eq!(r.error, None);
+        assert_eq!(
+            r.value,
+            SharedRewriteCounters {
+                token_reservation_failures: Some(10),
+                rewrite_failures: Some(11),
+                ingress_fragment_passes: Some(12),
+                egress_fragment_passes: Some(13),
+            }
+        );
+        let r = read_shared_rewrite(1, &FlowBackendCounters(&Stats(true)));
+        assert_eq!(r.value.ingress_fragment_passes, None);
+        assert_eq!((r.value.rewrite_failures, r.value.egress_fragment_passes), (Some(11), Some(13)));
+        assert_eq!(r.error.as_deref().map(|e| e.lines().count()), Some(1));
+
+        struct Nil;
+        impl SharedFlowBackend for Nil {
+            fn lookup_flow(
+                &self,
+                _: u8,
+                _: std::net::SocketAddr,
+                _: std::net::SocketAddr,
+            ) -> Result<(std::net::SocketAddr, Vec<u8>, FlowHandle), TcError> {
+                Err(TcError::kernel("unused"))
+            }
+            fn release_flow(&self, _: &FlowHandle) {}
+        }
+        let r = read_shared_rewrite(1, &FlowBackendCounters(&Nil));
+        assert_eq!(r.value, SharedRewriteCounters::default());
+        assert_eq!(r.error.unwrap().lines().count(), 4);
     }
 
     struct Icmp {
