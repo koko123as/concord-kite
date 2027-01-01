@@ -1056,7 +1056,9 @@ impl OobPacketBatchWriter {
     }
 
     /// Whether the offload is off now (`disableGSO`, or the kernel refused UDP_SEGMENT).
-    pub fn offload_disabled(&self) -> bool {
+    /// Test-only (M-206-1): no upstream accessor; the tests read the offload state.
+    #[cfg(test)]
+    pub(crate) fn offload_disabled(&self) -> bool {
         self.offload_disabled.load(Ordering::Relaxed)
     }
 
