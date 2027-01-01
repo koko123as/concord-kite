@@ -356,7 +356,7 @@ def main():
     c, r = api("groupicon", {"u": f"http://127.0.0.1:{SUB_PORT}/icon.png"})
     record("S1-14 策略组图标", "PASS" if c == 200 else "FAIL", f"{c} {str(r)[:100]}")
 
-    # ---------------------------------------------------------------- S1-7 / S1-8 / N1-N3 settings (N*: emulator-only checks of the panel's newer keys, not §8a items)
+    # ---------------------------------------------------------------- S1-7 / S1-8 / S1-18 / S1-19 settings
     def setting(kv, want_ok=True):
         c, r = api("settings", {}, kv)
         good = (c == 200) == want_ok
@@ -374,7 +374,7 @@ def main():
         items = [setting("EBPF_UDP_FRAGMENT=1")]
         gen = sh(f"grep -c udp-fragment {DIR}/run/profile.gen.yaml")[1]
         items.append(setting("EBPF_UDP_FRAGMENT=0"))
-        record("N2 UDP 分片 开→关（生成配置含 udp-fragment）", "PASS" if all(g for g, _ in items) and gen.strip() not in ("", "0") else "FAIL", f"gen count={gen}; " + "; ".join(d for _, d in items))
+        record("S1-19 UDP 分片 开→关（生成配置含 udp-fragment）", "PASS" if all(g for g, _ in items) and gen.strip() not in ("", "0") else "FAIL", f"gen count={gen}; " + "; ".join(d for _, d in items))
         # the setting is saved and applied (200); this build loads no TC ICMP echo object, so the
         # core refuses the eBPF listener's start (tc prepare_prod.rs ICMP_ECHO_REPLY_UNAVAILABLE),
         # which the option's text says; the refusal is in the core's log
@@ -382,8 +382,8 @@ def main():
         ilog = core_log("concord-fakeip-reply.log", ["ICMP echo reply"], 15)
         hit = [l for l in ilog.splitlines() if "ICMP echo reply" in l]
         setting("EBPF_FAKEIP_ICMP=off")
-        record("N3 FakeIP ICMP=reply 被拒（本构建无 ICMP 回应程序）", "PASS" if g and hit else "FAIL", f"{d}; core log: {hit[0] if hit else 'no ICMP echo reply refusal'}")
-    # N1 is on wip/feat/r28-s2 (empty DNS_UPSTREAMS); run it when this build takes an empty value
+        record("S1-19 FakeIP ICMP=reply 被拒（本构建无 ICMP 回应程序）", "PASS" if g and hit else "FAIL", f"{d}; core log: {hit[0] if hit else 'no ICMP echo reply refusal'}")
+    # S1-18 is on wip/feat/r28-s2 (empty DNS_UPSTREAMS); run it when this build takes an empty value
     ups = ["223.5.5.5", "119.29.29.29", "1.12.12.12"]
     kb_path = sh(f"ls {DIR}/run/providers/kite-bypass* 2>/dev/null | head -1")[1].strip()
     before = [u for u in ups if u in sh(f"cat {kb_path}")[1]]
@@ -392,9 +392,9 @@ def main():
     after = [u for u in ups if u in kb]
     if g:
         # the rule set is still generated (reserved ranges only) and no longer names the upstreams
-        record("N1 上游 DNS 清空（P1）", "PASS" if before and not after and kb.strip() else "FAIL", f"{d}; {kb_path}: upstreams before={before} after={after} lines={len(kb.splitlines())}")
+        record("S1-18 上游 DNS 清空（P1）", "PASS" if before and not after and kb.strip() else "FAIL", f"{d}; {kb_path}: upstreams before={before} after={after} lines={len(kb.splitlines())}")
     else:
-        record("N1 上游 DNS 清空（P1）", "SKIP", f"this build refuses it (P1 not merged): {d}")
+        record("S1-18 上游 DNS 清空（P1）", "SKIP", f"this build refuses it (P1 not merged): {d}")
     setting("DNS_UPSTREAMS=223.5.5.5 119.29.29.29 1.12.12.12")
 
     # ---------------------------------------------------------------- S1-9 access control
