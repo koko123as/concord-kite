@@ -84,6 +84,11 @@ pub trait TcObjects: Send {
     ) -> Result<crate::destination_backend::DestinationTrieMaps, TcError> {
         Ok(Default::default())
     }
+    /// TS3: tc.go:1057-1072 `b.runtime.maps["tc_stats"]` read at `index`, summed over the CPUs
+    /// ([`crate::tc_stats`]); an object without the map is `errBackendClosed` (the default).
+    fn tc_stat(&self, _index: u32) -> Result<u64, TcError> {
+        Err(TcError::closed())
+    }
 }
 
 /// What the object load handed over (tc.go:365-371, 414-450).
@@ -231,6 +236,14 @@ impl TcBackend {
     /// The janitor's view (tc_maintenance.go:126-145).
     pub fn sweeper(&self) -> StoreSweeper {
         StoreSweeper(self.store.clone())
+    }
+
+    /// TS1–TS3: tc.go:1047-1110 `Stats`: under `access`, a closed backend (no runtime) is
+    /// `errBackendClosed`; otherwise the counters of [`crate::tc_stats::read_tc_stats`].
+    pub fn stats(&self) -> Result<crate::tc_stats::TcStats, TcError> {
+        let g = self.lock();
+        let objects = g.objects.as_ref().ok_or_else(TcError::closed)?;
+        crate::tc_stats::read_tc_stats(|index| objects.tc_stat(index))
     }
 
     /// tc.go:660-673 `IsClosed`

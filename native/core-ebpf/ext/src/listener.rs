@@ -155,6 +155,8 @@ impl Inner {
                     owned.start.cgroup_udp.prod.clone(),
                 )
             }),
+            // CR4: diagnostics_snapshot.go:438 `i.processTracker`
+            process_tracker: Some(owned.start.process_tracker.clone()),
         }
     }
 
