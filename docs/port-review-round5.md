@@ -4579,3 +4579,12 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 ## 批 70（大批）合入（第二十九轮机动线接任者，确认）
 - 509f9e7 → 0071990：3db55db ④ wip/feat/r29-c2-qg-start ce79d68 → b006341 emu 5cf753e → 0071990 ⑤ wip/feat/r29-c3-devcheck bb12e94（device-check 相邻行冲突手工解）。零 Go；无 Cargo 依赖改动；改动 .rs（service.rs、tests/service.rs、tests/common/stub.rs）rustfmt --check 通过。integrate run 53155284816（唯一 CI）。
 - 未含：icmp-reply（c1 local TC 路径 + c2 shared 后端，仍在做，未送审）。
+
+## §230 审查：c3 ⑥ 发版准备草稿（origin/wip/feat/r29-c3-release @7a62553）（非作者审）
+范围：CHANGELOG.md +27、docs/release-prep.md 新文件 +31；未动 module.prop / update.json（确认）。现值核对：module.prop `version=v0.1.1+3-r9-fix3`、`versionCode=903`，update.json 四字段、release.yml:5 `tags: ['r*']`、:761 `--notes-file CHANGELOG.md` 均与清单一致（确认）。
+- 需修 N1（确认过时）：CHANGELOG 草稿说明块与 release-prep §1 都写「挡发版项（默认 TCP+UDP + socket_assign 下 eBPF 入站的 UDP NAT / reply sweeper）待解决」——② 已随批 69 合入（509f9e7，run 53153034261 GREEN），应改为「已修，待模拟器 / 真机确认」。
+- 需修 N2（确认遗漏）：CHANGELOG 未写已合入的行为变化：Q-G（apply / reload / rollback 在核心回 2xx 后读日志，listener 没起按 REJECTED / ERROR 报、放回运行中的配置；`service start` 时 listener 没起按启动失败、停核心，批 69/70）；② reply sweeper 接线；device-check S1-18..S1-22。icmp-reply 合入后再补一行。
+- 需修 N3（确认）：release-prep §1「`docs/prerelease-check.md`（c3f 分支合入后）」——c3f 已合（批 69），文件在 integrate 上，去掉括注。
+- 其余：版本号格式、versionCode 须 > 903、update.json 须在 zip 发布后随 main 生效的提醒正确（推断，与 module.prop `updateJson` 指向 main 一致）。
+### 结论
+- **7a62553：需修 N1–N3 后再审**（纯文档，无需 CI；不含版本号，合入不等于发版）。交 c3（或空闲线）在同分支加一提交。
