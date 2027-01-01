@@ -371,3 +371,40 @@ fn sp8_a_failed_prepare_publishes_nothing() {
     assert_eq!(e.message, "no object");
     assert!(slot.lock().unwrap().is_none());
 }
+
+// SW1 — diagnostics_test.go:655-665 TestDiagnosticsLastErrorIncludesSharedRewriteWarnings (the
+// shared half), diagnostics_snapshot.go:187-196: every shared limiter can be the newest; without
+// a UDP path only TCP and janitor count; a tie keeps the earlier limiter.
+#[test]
+fn sw1_shared_newest_warning() {
+    let (tcp, janitor, info, orig, cleanup) = (
+        WarningLimiter::default(),
+        WarningLimiter::default(),
+        WarningLimiter::default(),
+        WarningLimiter::default(),
+        WarningLimiter::default(),
+    );
+    let now = std::time::Instant::now();
+    assert_eq!(shared_newest_warning(&tcp, &janitor, Some([&info, &orig, &cleanup])), None);
+    tcp.record(now - std::time::Duration::from_secs(3), "tcp");
+    janitor.record(now - std::time::Duration::from_secs(2), "janitor");
+    orig.record(now, "newer: shared UDP issue");
+    assert_eq!(
+        shared_newest_warning(&tcp, &janitor, Some([&info, &orig, &cleanup])),
+        Some(("newer: shared UDP issue".into(), now))
+    );
+    assert_eq!(shared_newest_warning(&tcp, &janitor, None).map(|w| w.0), Some("janitor".into()));
+    cleanup.record(now, "tie");
+    assert_eq!(
+        shared_newest_warning(&tcp, &janitor, Some([&info, &orig, &cleanup])).unwrap().0,
+        "newer: shared UDP issue"
+    );
+}
+
+// SW2 — diagnostics_snapshot.go:187 `if shared := runtime.sharedRewrite; shared != nil`: no owned
+// shared rewrite, no shared warning.
+#[test]
+fn sw2_no_owned_shared_rewrite_no_warning() {
+    let owner: crate::shared_rewrite::SharedRewriteOwner<ProdSharedParts> = Arc::default();
+    assert_eq!(owned_shared_newest_warning(&owner), None);
+}

@@ -178,9 +178,11 @@ pub struct TcUdpDeps {
     /// `i.udpClientTable`, `i.udpReplySockets`
     pub table: Arc<Table>,
     pub sockets: Arc<UdpReplySocketPool<UdpSocket>>,
-    /// `udpWarnings.replySocketCapacity`, `udpWarnings.cleanup`
+    /// `udpWarnings.replySocketCapacity`, `udpWarnings.cleanup`: the listener's ones
+    /// (`TcConnWarnings`), shared with the cgroup path and read for `Recovery.LastError`
+    /// (diagnostics_snapshot.go:184-185, e04d310)
     pub capacity_warning: Arc<WarningLimiter>,
-    pub cleanup_warning: WarningLimiter,
+    pub cleanup_warning: Arc<WarningLimiter>,
     /// `lookupProcessInfo` (FlowMeta F8), the same cache as the TCP path's.
     pub owners: Arc<FlowOwners>,
 }

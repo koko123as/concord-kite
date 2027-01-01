@@ -28,6 +28,8 @@
 //! | SP8 | a backend the factory prepared is the shared rule sets' current `packet_rewrite` target (PB2); a failed prepare publishes nothing | inbound_policy.go:55-59; shared_rewrite.go:98-127 |
 //! | SP9 | with UDP enabled, each started UDP listener's read loop hands its datagrams to the shared UDP path (`NewPacket`, [`crate::shared_udp`]); Close closes the shared UDP NAT (`udpNat.Close()`) | shared_rewrite.go @e04d310:64-66, 151-160, 185 (@8fcc403:63-65, 178-191, 212); listener.go (loopUDPIn) |
 //! | SP7 | the flow janitor: started once (Start, ready), stopped and waited for by Close; it reads the published plane's backend and enabled flag each round, its warnings through `janitorWarnings` (shared with the purge warnings of the hooks), its pressure events at their level | shared_rewrite_maintenance.go:13-39, 88-201; shared_runtime.go:24-26 |
+//! | SW1 | the shared limiters' newest record for `Recovery.LastError`: TCP, janitor, then the UDP path's packet info / original destination / cleanup | diagnostics_snapshot.go:187-196 (e04d310) |
+//! | SW2 | only an owned shared rewrite contributes | diagnostics_snapshot.go:187 |
 //!
 //! Decisions (推断):
 //! - SC6: the source MAC (`metadata.SourceMACAddress = original.SourceMAC`, :47) is read and not
@@ -407,6 +409,36 @@ impl SharedRewriteParts for ProdSharedParts {
     fn debug(&mut self, event: &str, fields: Vec<(&'static str, String)>) {
         tracing::debug!("{}", shared_debug_line(event, fields));
     }
+}
+
+/// SW1: diagnostics_snapshot.go:187-196 (e04d310): the shared packet-rewrite limiters in the order
+/// `Recovery.LastError` walks them: `tcpWarnings`, `janitorWarnings`, then `udpWarnings.{packetInfo,
+/// originalDestination, cleanup}` when the UDP path exists. `udpWarnings.replySocketCapacity` is
+/// left out (decision: nothing on the shared path warns on it in e04d310 —
+/// shared_rewrite_connection.go:81, :93, :168 use only the other three — so Go's copy never
+/// records and cannot win).
+pub fn shared_newest_warning(
+    tcp: &WarningLimiter,
+    janitor: &WarningLimiter,
+    udp: Option<[&WarningLimiter; 3]>,
+) -> core_ebpf_config::warning_limiter::RecordedWarning {
+    let mut limiters = vec![tcp, janitor];
+    limiters.extend(udp.into_iter().flatten());
+    core_ebpf_config::warning_limiter::newest_warning(limiters)
+}
+
+/// SW2: `runtime.sharedRewrite` (diagnostics_snapshot.go:187): the running shared rewrite's
+/// newest warning, nothing while none is owned (closed or never started).
+pub fn owned_shared_newest_warning(
+    owner: &crate::shared_rewrite::SharedRewriteOwner<ProdSharedParts>,
+) -> core_ebpf_config::warning_limiter::RecordedWarning {
+    let owner = owner.lock().unwrap_or_else(|e| e.into_inner());
+    let parts = &owner.as_ref()?.parts;
+    let udp = parts
+        .udp
+        .as_ref()
+        .map(|u| [&u.deps.packet_info_warning, &u.deps.original_destination_warning, &*u.deps.cleanup_warning]);
+    shared_newest_warning(&parts.conn.warnings, &parts.janitor_warnings, udp)
 }
 
 #[cfg(test)]

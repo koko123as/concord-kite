@@ -133,8 +133,18 @@
 //!   backend's `Stats()` are read with their owners; ICMP echo reply is not loaded here, so no
 //!   `fakeip_icmp`.
 //!
+//! The last error (R27 A, sing-box e04d310 diagnostics_snapshot.go:170-206):
+//! - LE1 `recovery.last_error` / `last_error_at` are the newest record of the listener's limiters
+//!   in Go's order (interface loop ×7, policy, TCP, UDP ×4) then the shared rewrite's, a later one
+//!   winning only when strictly newer; nothing recorded leaves both unset
+//!   (`core_ebpf_config::warning_limiter::{newest_warning, newer_warning, apply_last_error}`).
+//! - LE2 the shared rewrite's limiters count only while it is owned (`runtime.sharedRewrite`,
+//!   `crate::shared_rewrite_prod` SW1/SW2).
+//! - LE3 the cgroup TCP / UDP paths warn through the same `tcpWarnings` / `udpWarnings` as the TC
+//!   paths (inbound_connection.go:78, :128-152; tc_connection.go:216, :325, :368), one
+//!   [`TcConnWarnings`] per listener.
+//!
 //! Not wired yet (left at their zero value until their owners report them):
-//! - the last error from the warning limiters (:170-204);
 //! - the kernel-runtime owners (S10, [`OWNERS_NOT_WIRED`]).
 
 use std::sync::{Arc, Mutex};
@@ -165,7 +175,12 @@ use crate::tc_udp::{TcUdpStats, UdpStatsView};
 use core_ebpf_config::udp_recovery::{
     apply_cgroup_admission_stats, apply_cgroup_recovery_diagnostics, CgroupRecoveryOverflow, UdpRecoveryDiagnostics,
 };
+use core_ebpf_config::warning_limiter::{
+    apply_last_error, newer_warning, newest_warning, RecordedWarning, WarningLimiter,
+};
 use core_ebpf_tc::cgroup_diagnostics::CgroupDiagnostics;
+use core_ebpf_tc::interfaces::InterfaceWarnings;
+use core_ebpf_tc::tc_conn::TcConnWarnings;
 
 /// S10: the kernel-runtime error while no owner is handed in.
 pub const OWNERS_NOT_WIRED: &str = "kernel runtime owners not wired";
@@ -233,6 +248,8 @@ pub struct RuntimeView {
     /// SH1: `sharedRewriteBackend.Selections()` (None: no running shared packet-rewrite backend,
     /// Go's nil) (:383-384; `core_ebpf_tc::selection_registry` SR7).
     pub shared_rewrite_selections: Option<core_ebpf_selfbypass::selection::BackendSelections>,
+    /// LE1: the newest warning-limiter record (diagnostics_snapshot.go:171-203).
+    pub last_error: RecordedWarning,
 }
 
 impl Default for RuntimeView {
@@ -255,6 +272,7 @@ impl Default for RuntimeView {
             cgroup: None,
             counters: Default::default(),
             shared_rewrite_selections: None,
+            last_error: None,
         }
     }
 }
@@ -457,6 +475,8 @@ pub fn build_snapshot_sampled(
     if let Some(state) = &view.cgroup_recovery {
         apply_cgroup_recovery_diagnostics(&mut d.recovery, state);
     }
+    // LE1: diagnostics_snapshot.go:171-206
+    apply_last_error(&mut d.recovery, view.last_error.take());
     // N11: :364-374; CS1-CS3: the sample error goes to `recordCounterSample` (:375)
     if let Some(read) = &view.cgroup_stats {
         let sample_error = apply_cgroup_admission_stats(&mut d.udp.nat, |stat| (read.0)(stat));
@@ -644,6 +664,8 @@ pub struct RuntimeParts {
     pub cgroup_backend: bool,
     /// CR1–CR5
     pub counters: crate::diagnostics_counters::CounterReads,
+    /// LE1
+    pub last_error: RecordedWarning,
 }
 
 /// S13: diagnostics_snapshot.go:125, 152-156 (attachments of the TC and shared data planes, TC
@@ -689,6 +711,7 @@ pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socke
             parts.shared_rewrite_backend,
             core_ebpf_tc::selection_registry::PolicyBatchModes::current(),
         ),
+        last_error: parts.last_error,
     }
 }
 
@@ -783,8 +806,52 @@ pub struct ListenerRuntime {
     pub cgroup: Option<crate::cgroup_dataplane::CgroupDiagnosticsReader>,
     /// CR4: `i.processTracker` (None: the listener keeps no slot).
     pub process_tracker: Option<crate::tc_dataplane::SharedTracker>,
+    /// LE1: the listener's and the shared rewrite's warning limiters.
+    pub warnings: ListenerWarnings,
     /// LC8: the listener sets whose batch readers `udp.receive` lists.
     pub receive: UdpReceiveListeners,
+}
+
+/// LE2: reads the running shared packet-rewrite's newest warning (`runtime.sharedRewrite`,
+/// `crate::shared_rewrite_prod` SW2).
+pub type SharedWarningReader = Arc<dyn Fn() -> RecordedWarning + Send + Sync>;
+
+/// LE1: the warning limiters `Recovery.LastError` is picked from (diagnostics_snapshot.go:171-203):
+/// the interface loop's (read from the interface state), `policyWarnings`, `tcpWarnings`,
+/// `udpWarnings` and the running shared rewrite's.
+#[derive(Clone, Default)]
+pub struct ListenerWarnings {
+    /// `i.policyWarnings` (the rule sets' worker and the interface loop share it)
+    pub policy: Arc<WarningLimiter>,
+    /// `i.tcpWarnings`, `i.udpWarnings`
+    pub conn: Arc<TcConnWarnings>,
+    /// LE2 (None: the listener has no shared rewrite owner)
+    pub shared: Option<SharedWarningReader>,
+}
+
+impl ListenerWarnings {
+    /// LE1: diagnostics_snapshot.go:172-203 in Go's order — `interfaceWarnings.{inventory,
+    /// defaultInterface, topology, infrastructure, hostPolicy, reconcile, fakeIPICMPRoute}`,
+    /// `policyWarnings`, `tcpWarnings`, `udpWarnings.{packetInfo, originalDestination, cleanup,
+    /// replySocketCapacity}`, then the shared rewrite's; a later record wins only when strictly
+    /// newer. `interface` is None without an interface state (its limiters never recorded).
+    pub fn newest(&self, interface: Option<&InterfaceWarnings>) -> RecordedWarning {
+        let mut limiters: Vec<&WarningLimiter> = Vec::new();
+        if let Some(i) = interface {
+            limiters.extend([
+                &i.inventory,
+                &i.default_interface,
+                &i.topology,
+                &i.infrastructure,
+                &i.host_policy,
+                &i.reconcile,
+                &i.fakeip_icmp_route,
+            ]);
+        }
+        limiters.push(&self.policy);
+        limiters.extend(self.conn.limiters());
+        newer_warning(newest_warning(limiters), self.shared.as_ref().and_then(|read| read()))
+    }
 }
 
 impl ListenerRuntime {
@@ -795,6 +862,7 @@ impl ListenerRuntime {
             ..Default::default()
         };
         let mut cgroup_recovery = None;
+        let mut interface_warnings = None;
         let (mut tc_backend, mut shared_flow) = (None, None);
         if let Some(interfaces) = &self.interfaces {
             let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
@@ -818,6 +886,8 @@ impl ListenerRuntime {
             parts.tc_extra.network_generation = i.state.generation.current();
             // K5: counters.go:49 (the counter is the listener's, kept across starts like Go's)
             parts.shared_reconcile_failures = i.shared_reconcile_failures.load(std::sync::atomic::Ordering::Relaxed);
+            // LE1: the limiters carry their own locks (read after this lock is released)
+            interface_warnings = Some(i.state.warnings.clone());
         }
         parts.tc_extra.sweep = self.sweep.clone();
         let bypass = {
@@ -841,6 +911,8 @@ impl ListenerRuntime {
         let tracker =
             self.process_tracker.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone());
         parts.counters = read_counters(tc_backend.as_ref(), shared_flow.as_ref(), tracker.as_ref());
+        // LE1/LE2: the shared owner's lock taken alone, last
+        parts.last_error = self.warnings.newest(interface_warnings.as_deref());
         runtime_view(parts, self.local_socket_assign, self.shared_socket_assign)
     }
 }
@@ -1079,6 +1151,53 @@ mod tests {
     }
 
     /// S9 — diagnostics_api.go:17-28
+    /// LE1 — diagnostics_test.go:643-652 TestDiagnosticsLastErrorPicksTheMostRecentAcrossCategories
+    /// (diagnostics_snapshot.go:171-206): an older topology warning loses to a newer policy one,
+    /// and the pick reaches `recovery.last_error` / `last_error_at`.
+    #[test]
+    fn le1_last_error_picks_the_most_recent_across_categories() {
+        let (interface, warnings) = (InterfaceWarnings::default(), ListenerWarnings::default());
+        let now = Instant::now();
+        interface.topology.record(now - std::time::Duration::from_secs(60), "older: topology issue");
+        warnings.policy.record(now, "newer: policy issue");
+        let view = RuntimeView { last_error: warnings.newest(Some(&interface)), ..Default::default() };
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", view);
+        assert!(d.recovery.last_error.contains("newer: policy issue"), "{:?}", d.recovery.last_error);
+        assert!(d.recovery.last_error_at.is_some());
+        // the UDP limiters are walked too (reply socket capacity last of the listener's own)
+        warnings.conn.reply_socket_capacity.record(now + std::time::Duration::from_secs(1), "capacity");
+        assert_eq!(warnings.newest(Some(&interface)).unwrap().0, "capacity");
+    }
+
+    /// LE2 — diagnostics_test.go:655-665 TestDiagnosticsLastErrorIncludesSharedRewriteWarnings: a
+    /// newer shared packet-rewrite warning is the last error, exactly.
+    #[test]
+    fn le2_last_error_includes_shared_rewrite_warnings() {
+        let now = Instant::now();
+        let mut warnings = ListenerWarnings::default();
+        warnings.policy.record(now - std::time::Duration::from_secs(60), "older: policy issue");
+        let shared_udp = Arc::new(WarningLimiter::default());
+        shared_udp.record(now, "newer: shared UDP issue");
+        let read = shared_udp.clone();
+        warnings.shared = Some(Arc::new(move || read.recorded()));
+        let view = RuntimeView { last_error: warnings.newest(None), ..Default::default() };
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::PacketRewrite), "", view);
+        assert_eq!(d.recovery.last_error, "newer: shared UDP issue");
+        // an older shared record does not replace the listener's newer one
+        warnings.policy.record(now + std::time::Duration::from_secs(1), "newest: policy");
+        assert_eq!(warnings.newest(None).unwrap().0, "newest: policy");
+    }
+
+    /// LE1 — diagnostics_snapshot.go:204: nothing recorded leaves LastError empty and LastErrorAt
+    /// unset (Go's nil), so the text render prints no "Last error" line.
+    #[test]
+    fn le1_no_record_no_last_error() {
+        let warnings = ListenerWarnings::default();
+        assert_eq!(warnings.newest(Some(&InterfaceWarnings::default())), None);
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", RuntimeView::default());
+        assert_eq!((d.recovery.last_error.as_str(), d.recovery.last_error_at.is_none()), ("", true));
+    }
+
     #[test]
     fn s9_api_answer_is_cached() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1178,6 +1297,7 @@ mod tests {
             shared_udp: Default::default(),
             cgroup: None,
             process_tracker: None,
+            warnings: Default::default(),
             receive: Default::default(),
         };
         let v = r.view();
@@ -1217,6 +1337,7 @@ mod tests {
             shared_udp: shared,
             cgroup: None,
             process_tracker: None,
+            warnings: Default::default(),
             receive: Default::default(),
         };
         let v = r.view();
@@ -1279,6 +1400,7 @@ mod tests {
             shared_udp: Default::default(),
             cgroup: None,
             process_tracker: None,
+            warnings: Default::default(),
             receive: UdpReceiveListeners {
                 socket_assign: Some(Arc::new(Mutex::new(InternalListenerSet::default()))),
                 ..Default::default()
@@ -1374,6 +1496,7 @@ mod tests {
             shared_udp: Default::default(),
             cgroup: None,
             process_tracker: None,
+            warnings: Default::default(),
             receive: Default::default(),
         };
         assert!(r.view().cgroup_recovery.is_none());
@@ -1580,6 +1703,7 @@ mod tests {
             shared_udp: Default::default(),
             cgroup: None,
             process_tracker: None,
+            warnings: Default::default(),
             receive: Default::default(),
         };
         let view = r.view();
