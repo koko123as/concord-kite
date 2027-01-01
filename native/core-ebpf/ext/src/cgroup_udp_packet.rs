@@ -133,10 +133,11 @@ pub struct CgroupUdpDeps {
     pub table: Arc<Table>,
     /// `requestCgroupRecoveryExpirySweep`
     pub recovery: Arc<CgroupRecoverySlot>,
-    /// `udpWarnings.{packetInfo, originalDestination, cleanup}`
-    pub packet_info_warning: WarningLimiter,
-    pub original_destination_warning: WarningLimiter,
-    pub cleanup_warning: WarningLimiter,
+    /// `udpWarnings.{packetInfo, originalDestination, cleanup}`: the inbound's limiters
+    /// (`TcConnWarnings`), shared with the TC path (warning_limiter.go:126-131)
+    pub packet_info_warning: Arc<WarningLimiter>,
+    pub original_destination_warning: Arc<WarningLimiter>,
+    pub cleanup_warning: Arc<WarningLimiter>,
     pub owners: Arc<FlowOwners>,
     pub runtime: tokio::runtime::Handle,
 }

@@ -535,3 +535,20 @@ fn lc1_oob_batch_datagrams_checks_lengths() {
     assert_eq!(oob_batch_datagrams(short_sources), None);
     assert_eq!(oob_batch_datagrams(OobPacketBatch::default()), Some(vec![]));
 }
+
+// diagnostics_snapshot.go:181-185 (e04d310): the listener's TCP and UDP limiters in the order
+// `Recovery.LastError` walks them; a clone of one `Arc` is the same limiter (the cgroup path's).
+#[test]
+fn conn_warnings_limiters_in_last_error_order() {
+    let w = TcConnWarnings::default();
+    let now = std::time::Instant::now();
+    let names = ["tcp", "packet_info", "original_destination", "cleanup", "reply_socket_capacity"];
+    for (limiter, name) in w.limiters().into_iter().zip(names) {
+        limiter.record(now, name);
+    }
+    let got: Vec<String> = w.limiters().iter().map(|l| l.last().0).collect();
+    assert_eq!(got, names);
+    let cgroup_cleanup = w.cleanup.clone();
+    cgroup_cleanup.record(now, "delete cgroup eBPF UDP redirect: x");
+    assert_eq!(w.cleanup.last().0, "delete cgroup eBPF UDP redirect: x");
+}

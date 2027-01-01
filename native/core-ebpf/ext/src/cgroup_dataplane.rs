@@ -218,6 +218,8 @@ pub struct CgroupConnDeps {
     pub inbound: InboundInfo,
     pub backend: CurrentCgroupBackend,
     pub redirect: RedirectPrefixes,
+    /// `i.tcpWarnings` (inbound_connection.go:78 `errorContext`), the TC path's limiter
+    pub tcp_warning: Arc<core_ebpf_config::warning_limiter::WarningLimiter>,
     pub runtime: tokio::runtime::Handle,
 }
 
@@ -236,8 +238,9 @@ impl CgroupConnDeps {
         let original = match decision {
             CgroupConnDecision::Route(o) => o,
             CgroupConnDecision::Close(line) => {
+                // inbound_connection.go:78: `i.tcpWarnings.errorContext(...)`
                 if let Some(line) = line {
-                    tracing::error!("{line}");
+                    self.tcp_warning.error_context(&line, |l| tracing::error!("{l}"));
                 }
                 return;
             }

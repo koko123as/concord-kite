@@ -629,8 +629,9 @@ impl EbpfExecutor<'_> {
             runtime,
             table,
             sockets: Arc::new(core_ebpf_udp_nat::reply_socket_pool::UdpReplySocketPool::default()),
-            capacity_warning: Arc::default(),
-            cleanup_warning: Default::default(),
+            // warning_limiter.go:126-131: the inbound's `udpWarnings`, one set for every local path
+            capacity_warning: self.state.conn_warnings.reply_socket_capacity.clone(),
+            cleanup_warning: self.state.conn_warnings.cleanup.clone(),
             owners,
         });
         // LN3: the TC scopes of the NAT go to this path
@@ -749,6 +750,7 @@ impl EbpfExecutor<'_> {
             inbound: crate::tc_conn::TcConnDeps::inbound_info(&self.state.listener_name),
             backend: self.state.cgroup_backend.clone(),
             redirect,
+            tcp_warning: self.state.conn_warnings.tcp.clone(),
             runtime,
         });
         // A3 CU: the UDP path (crate::cgroup_udp_packet) on the inbound's one NAT (LN1), reached
@@ -766,9 +768,11 @@ impl EbpfExecutor<'_> {
                 listeners: self.state.cgroup_listeners.clone(),
                 table,
                 recovery,
-                packet_info_warning: Default::default(),
-                original_destination_warning: Default::default(),
-                cleanup_warning: Default::default(),
+                // inbound_connection.go:128-152, tc_connection.go:368: the inbound's `udpWarnings`,
+                // the same limiters as the TC path's (read for `Recovery.LastError`)
+                packet_info_warning: self.state.conn_warnings.packet_info.clone(),
+                original_destination_warning: self.state.conn_warnings.original_destination.clone(),
+                cleanup_warning: self.state.conn_warnings.cleanup.clone(),
                 owners: Arc::new(crate::process_owner::FlowOwners::new(
                     self.state.process_tracker.clone(),
                     core_ebpf_probe::default_iface::is_android(),

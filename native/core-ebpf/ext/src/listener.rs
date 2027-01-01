@@ -157,6 +157,17 @@ impl Inner {
             }),
             // CR4: diagnostics_snapshot.go:438 `i.processTracker`
             process_tracker: Some(owned.start.process_tracker.clone()),
+            // LE1/LE2: diagnostics_snapshot.go:171-203 (e04d310)
+            warnings: crate::diagnostics_snapshot::ListenerWarnings {
+                policy: owned.start.policy_warnings.clone(),
+                conn: owned.start.conn_warnings.clone(),
+                shared: Some({
+                    let owner = owned.start.shared_rewrite.clone();
+                    let read: crate::diagnostics_snapshot::SharedWarningReader =
+                        Arc::new(move || crate::shared_rewrite_prod::owned_shared_newest_warning(&owner));
+                    read
+                }),
+            },
             // LC8: diagnostics_snapshot.go:326-327, :331 (8fcc403)
             receive: crate::diagnostics_snapshot::UdpReceiveListeners {
                 cgroup: Some(owned.start.cgroup_listeners.clone()),
