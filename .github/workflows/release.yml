@@ -106,7 +106,7 @@ jobs:
           echo "CORE_EBPF_BPF_OBJ=$obj" >> "$GITHUB_ENV"
 
       # N3: the TC objects core-ebpf-tc embeds (tc/build.rs reads CORE_EBPF_TC_OBJ_DIR): tc,
-      # tc_storage (tc with tc-storage), private_lookup and shared_network from ebpf-progs, for the
+      # tc_storage (tc with tc-storage), private_lookup, shared_network and icmp_echo_reply from ebpf-progs, for the
       # core's arch, and (A3 CO) the eight cgroup variants
       - name: TC eBPF objects (ebpf-progs, aarch64)
         working-directory: native/core-ebpf/ebpf-progs
@@ -118,11 +118,13 @@ jobs:
           mkdir -p "$out"
           rel="$CARGO_TARGET_DIR/bpfel-unknown-none/release"
           build() { cargo +nightly build --release -j1 -Z build-std=core --target bpfel-unknown-none "$@"; }
-          build --bin tc --bin private_lookup --bin shared_network
+          build --bin tc --bin private_lookup --bin shared_network --bin icmp_echo_reply
           cp "$rel/tc" "$out/tc.o"
           cp "$rel/private_lookup" "$out/private_lookup.o"
           # B6 BL7: the shared packet-rewrite object (optional for tc/build.rs)
           cp "$rel/shared_network" "$out/shared_network.o"
+          # icmp-reply: the ICMP echo-reply responder for fakeip_icmp=reply (optional for tc/build.rs)
+          cp "$rel/icmp_echo_reply" "$out/icmp_echo_reply.o"
           build --bin tc --features tc-storage
           cp "$rel/tc" "$out/tc_storage.o"
           # A3 CO: the cgroup.bpf.c variants core-ebpf-tc embeds for the local cgroup data plane

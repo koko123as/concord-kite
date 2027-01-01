@@ -37,11 +37,31 @@
 //! - BL6: aya reports a rejected program as an `EbpfError` whose verifier log is not split out by
 //!   [`crate::aya_load::load_program_set`]; the stage is therefore empty here and the verifier
 //!   text, when aya keeps it, is in the error's own message.
-//! - `ICMPEchoReply` (shared_network_backend.go:236-245) is refused like the TC backend's
-//!   `fakeip_icmp: reply` (prepare_prod N2, the ICMP echo-reply object is not loaded by this port):
-//!   at the step where Go prepares it, after the population, closing the backend. NetProxy (the
-//!   sing-ebpf consumer) fails the whole prepare when `PrepareICMPEchoReply` fails, which is the
-//!   same outcome for a build without that object.
+//!
+//! ICMP echo reply (icmp-reply, 第二十九轮; one test each: SI1-SI5 and SI8 in
+//! `shared_backend_prod_tests.rs`, SI6, SI7 and the ops' BO5 in `shared_backend_ops_tests.rs`):
+//!
+//! | # | behaviour | Go source |
+//! |---|---|---|
+//! | SI1 | without `ICMPEchoReply` nothing more is prepared: no responder, not enabled, the shared reply program descriptor -1 | shared_network_backend.go:236; shared_network_icmp_echo_reply_test.go:58-74 |
+//! | SI2 | with it, after `initialize shared-network control` (the last step), `PrepareICMPEchoReply(redirectIPv4.IsValid(), false, redirectIPv6.IsValid(), CompiledPolicy{sharedForce, sharedEchoReply})` once, and the backend keeps what it returns | shared_network_backend.go:236-240; shared_network_icmp_echo_reply_test.go:40-56 |
+//! | SI3 | its error closes the backend (`_ = backend.Close()`, the close error dropped) and is returned as is | shared_network_backend.go:241-244; shared_network_icmp_echo_reply_test.go:76-96 |
+//! | SI4 | Close closes the runtime first, then the responder, joining its error (`E.Errors(closeErr, b.icmpEchoReply.Close())`), and drops it; a second Close closes nothing | shared_network_backend.go:505-522 |
+//! | SI5 | the ICMP counters are the responder's (`ICMPEchoReplyCount` / `PassThroughCount` / `RewriteFailureCount`), `errBackendClosed` without it | shared_network_backend.go:607-630; icmp_echo_reply_backend.go:225-228 |
+//! | SI6 | RuntimeResources merges the responder's after the runtime's; closed, nothing | runtime_resources.go:111-122 (:120) |
+//! | SI7 | the plane's handle (BO9) answers the same enabled flag, program descriptor and counters under the backend's lock, and its close closes the responder | shared_network_backend.go:578-595, 607-630 |
+//! | SI8 | production: a build without the ICMP echo-reply object refuses `ICMPEchoReply` after the checks and before any load; with it the responder loads over its own replacement pin directory | decision (below) |
+//!
+//! Decisions (推断):
+//! - SI8: upstream always carries the object (bpf2go); this port embeds `icmp_echo_reply.o` only
+//!   when CI provides it ([`crate::prepare_prod::built_in_icmp_echo_reply_object`]). Like the TC
+//!   prepare's N2 (prepare_prod, docs/next-gaps/06 N2), a build without it refuses `reply` before
+//!   loading instead of after a useless shared-network load ([`SHARED_ICMP_ECHO_REPLY_UNAVAILABLE`]);
+//!   NetProxy fails the whole prepare when `PrepareICMPEchoReply` fails, so the outcome (start fails)
+//!   is the same. Its own pin directory mirrors the TC prepare's separate `with_replacement_pin_dir`
+//!   (reason: the ICMP object is a separate load, icmp_echo_reply_backend.go:69-100).
+//! - SI3: the responder is prepared through a callback so the generic prepare stays testable
+//!   without the kernel; Go calls `PrepareICMPEchoReply` directly.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -65,6 +85,8 @@ use core_ebpf_maps::{update_map_batch, MapFd, Plain};
 
 use crate::aya_load::{dup, load_error, load_program_set, ProgramSet};
 use crate::error::{ebpf_operation_reason, join, KernelError};
+use crate::icmp_echo_reply::{IcmpPrepareInputs, LinkFraming};
+use crate::icmp_echo_reply_prod::{prepare_icmp_echo_reply, AyaIcmpLoader, IcmpPrograms};
 use crate::populate::{populate_compiled_policy_maps, PolicyPopulateMaps};
 use crate::populate::{TcCidrMap, TcMacMap, TcPortMap};
 use crate::populate_sys::{
@@ -85,7 +107,7 @@ pub const SHARED_POLICY_SCOPE: &str = "shared packet-rewrite";
 pub const PREPARE_OPERATION: &str = "prepare shared-network programs";
 /// BL7: no shared-network object in this binary.
 pub const SHARED_OBJECT_UNAVAILABLE: &str = "shared-network eBPF object is not built into this binary";
-/// The `ICMPEchoReply` refusal (module docs).
+/// SI8: the refusal of `ICMPEchoReply` by a build without the ICMP echo-reply object.
 pub const SHARED_ICMP_ECHO_REPLY_UNAVAILABLE: &str =
     "shared packet-rewrite eBPF ICMP echo reply is not available in this build";
 /// shared_network_backend.go:258 `sharedNetworkStatCount` (abi `stat` count).
@@ -412,6 +434,9 @@ pub struct SharedRewriteBackend<R> {
     /// `replyTokenSequence` (B6 BO10).
     pub reply_token_sequence: u64,
     pub(crate) runtime: Option<R>,
+    /// SI2: `icmpEchoReply` (shared_network_backend.go:82-84), `None` unless
+    /// `SharedPacketRewriteConfig.ICMPEchoReply` loaded it.
+    pub(crate) icmp_echo_reply: Option<Box<dyn IcmpPrograms>>,
 }
 
 /// A closed runtime's control writes fail like `updateControl` on `runtime == nil`.
@@ -436,6 +461,7 @@ impl<R: SharedLoadedRuntime> SharedRewriteBackend<R> {
             wake,
             reply_token_sequence: 0,
             runtime: Some(runtime),
+            icmp_echo_reply: None,
         }
     }
 
@@ -601,13 +627,17 @@ impl<R: SharedLoadedRuntime> SharedRewriteBackend<R> {
         let Some(mut runtime) = self.runtime.take() else { return Ok(()) };
         self.state.close(runtime.control());
         drop(runtime);
+        // SI4: shared_network_backend.go:521-522 `closeErr = E.Errors(closeErr,
+        // b.icmpEchoReply.Close()); b.icmpEchoReply = nil` (the runtime's own close reports nothing
+        // here, BL12)
+        let icmp_err = self.icmp_echo_reply.take().and_then(|b| b.close().err());
         self.policy = SharedPolicyState::default();
         self.bypass = DualStackCidrPrefixes::default();
         // BO8: shared_network_backend.go:536-549 (the flow records, release queue, usage mark and
         // both scans start over)
         self.book = crate::shared_backend_ops::new_flow_book(self.map_capacity.proxy, &self.wake);
         self.sweeps = Default::default();
-        Ok(())
+        icmp_err.map_or(Ok(()), Err)
     }
 
     /// BL12: `IngressProgramFD` (shared_network_backend.go:425-435).
@@ -629,14 +659,36 @@ impl<R: SharedLoadedRuntime> SharedRewriteBackend<R> {
     }
 }
 
+/// SI1/SI2/SI5: the responder's calls, for any runtime (the plane's handle reads them too).
+impl<R> SharedRewriteBackend<R> {
+    /// SI1/SI2: `ICMPEchoReplyEnabled` (shared_network_backend.go:578-585).
+    pub fn icmp_echo_reply_enabled(&self) -> bool {
+        self.icmp_echo_reply.is_some()
+    }
+
+    /// SI1/SI2: `ICMPEchoSharedReplyProgramFD(framing)` (shared_network_backend.go:587-595): the
+    /// responder's, `-1` without it (icmp_echo_reply_backend.go:187-196 on a nil receiver).
+    pub fn icmp_echo_shared_reply_program_fd(&self, framing: LinkFraming) -> i32 {
+        self.icmp_echo_reply.as_ref().map_or(-1, |b| b.shared_reply_program_fd(framing))
+    }
+
+    /// SI5: shared_network_backend.go:615-630 (`ICMPEchoReplyCount` = `STAT_REPLY`, ...): the
+    /// responder's counter, `errBackendClosed` without it (icmp_echo_reply_backend.go:225-228).
+    pub fn icmp_echo_stat(&self, index: u32) -> Result<u64, TcError> {
+        self.icmp_echo_reply.as_ref().ok_or_else(TcError::closed)?.stat(index)
+    }
+}
+
 /// BL8/BL9: shared_network_backend.go:88-246 `PrepareSharedPacketRewrite` over `loader`.
-/// `memlock` is `raiseMemlockLimit` (its error kept for BL6), `explain` `explainBPFPermissionError`.
+/// `memlock` is `raiseMemlockLimit` (its error kept for BL6), `explain` `explainBPFPermissionError`,
+/// `icmp` `PrepareICMPEchoReply` (called only for `ICMPEchoReply`, SI2).
 pub fn prepare_shared_packet_rewrite<L: SharedRuntimeLoader>(
     config: &SharedRewriteConfig,
     loader: &mut L,
     lpm: LpmCheck<'_>,
     memlock: impl FnOnce() -> Option<io::Error>,
     explain: impl FnOnce(TcError, Option<&io::Error>) -> TcError,
+    icmp: impl FnOnce(&IcmpPrepareInputs) -> Result<Box<dyn IcmpPrograms>, TcError>,
 ) -> Result<SharedRewriteBackend<L::Runtime>, TcError> {
     let control = prepare_control(&config.prepare_config())?;
     let memlock_err = memlock();
@@ -644,7 +696,7 @@ pub fn prepare_shared_packet_rewrite<L: SharedRuntimeLoader>(
     let inputs = SharedMapInputs::new(config.map_capacity, policy);
     let runtime = loader.load(&inputs).map_err(|f| prepare_load_error(f, memlock_err.as_ref(), explain))?;
     let mut backend = SharedRewriteBackend::new(control, config.map_capacity, runtime);
-    match populate(&mut backend, config, lpm) {
+    match populate(&mut backend, config, lpm, icmp) {
         Ok(()) => Ok(backend),
         Err(e) => {
             // BL9: `_ = backend.Close()`
@@ -654,11 +706,12 @@ pub fn prepare_shared_packet_rewrite<L: SharedRuntimeLoader>(
     }
 }
 
-/// BL8: shared_network_backend.go:210-245, the steps after the first control.
+/// BL8: shared_network_backend.go:210-245, the steps after the first control (SI2: 236-245).
 fn populate<R: SharedLoadedRuntime>(
     backend: &mut SharedRewriteBackend<R>,
     config: &SharedRewriteConfig,
     lpm: LpmCheck<'_>,
+    icmp: impl FnOnce(&IcmpPrepareInputs) -> Result<Box<dyn IcmpPrograms>, TcError>,
 ) -> Result<(), TcError> {
     let policy = &config.policy;
     backend.initialize_source_cidr(&policy.include_source, &policy.exclude_source, lpm)?;
@@ -675,8 +728,11 @@ fn populate<R: SharedLoadedRuntime>(
         let runtime = runtime.ok_or_else(TcError::closed)?;
         state.initialize_policy(runtime.control(), policy_state)?;
     }
+    // SI2/SI3: shared_network_backend.go:236-245 (an error closes the backend in the caller, BL9)
     if config.icmp_echo_reply {
-        return Err(TcError::invalid(SHARED_ICMP_ECHO_REPLY_UNAVAILABLE));
+        let inputs =
+            IcmpPrepareInputs::for_shared(config.redirect_ipv4.is_some(), config.redirect_ipv6.is_some(), policy);
+        backend.icmp_echo_reply = Some(icmp(&inputs)?);
     }
     Ok(())
 }
@@ -981,24 +1037,54 @@ pub(crate) fn privileged_shared_network_object_source() -> &'static str {
 }
 
 /// BL7/BL8 in production: the built-in object (refused without it), a replacement pin directory
-/// for this load only, the memlock raise and the permission explanation of the TC prepare.
+/// for this load only, the memlock raise and the permission explanation of the TC prepare; for
+/// `ICMPEchoReply` the built-in ICMP echo-reply object (SI8).
 pub fn prepare_shared_packet_rewrite_prod(
     config: &SharedRewriteConfig,
     object: Option<&[u8]>,
     lpm: LpmCheck<'_>,
     pin_dir: &dyn Fn() -> Result<crate::pin_dir::ReplacementPinDir, TcError>,
 ) -> Result<SharedRewriteBackend<AyaSharedRuntime>, TcError> {
+    prepare_shared_packet_rewrite_with_objects(
+        config,
+        object,
+        crate::prepare_prod::built_in_icmp_echo_reply_object(),
+        lpm,
+        pin_dir,
+    )
+}
+
+/// [`prepare_shared_packet_rewrite_prod`] over the given objects (SI8).
+pub(crate) fn prepare_shared_packet_rewrite_with_objects(
+    config: &SharedRewriteConfig,
+    object: Option<&[u8]>,
+    icmp_object: Option<&[u8]>,
+    lpm: LpmCheck<'_>,
+    pin_dir: &dyn Fn() -> Result<crate::pin_dir::ReplacementPinDir, TcError>,
+) -> Result<SharedRewriteBackend<AyaSharedRuntime>, TcError> {
     // the checks come first, as in Go, so a bad config is reported before a missing object
     prepare_control(&config.prepare_config())?;
     let Some(object) = object else { return Err(TcError::invalid(SHARED_OBJECT_UNAVAILABLE)) };
+    // SI8 (decision): refused before any load
+    if config.icmp_echo_reply && icmp_object.is_none() {
+        return Err(TcError::invalid(SHARED_ICMP_ECHO_REPLY_UNAVAILABLE));
+    }
     let dir = pin_dir()?;
     let mut loader = AyaSharedLoader { object, pin_dir: dir.path().to_path_buf() };
+    let icmp = |inputs: &IcmpPrepareInputs| -> Result<Box<dyn IcmpPrograms>, TcError> {
+        let object = icmp_object.ok_or_else(|| TcError::invalid(SHARED_ICMP_ECHO_REPLY_UNAVAILABLE))?;
+        crate::prepare_prod::with_replacement_pin_dir(pin_dir, |path| {
+            let mut loader = AyaIcmpLoader { object, pin_dir: path.to_path_buf() };
+            prepare_icmp_echo_reply(inputs, &mut loader, lpm).map(|b| Box::new(b) as Box<dyn IcmpPrograms>)
+        })
+    };
     let result = prepare_shared_packet_rewrite(
         config,
         &mut loader,
         lpm,
         || core_ebpf_selfbypass::bpf_permission::raise_memlock_limit().err(),
         crate::bpf_permission::explain_tc_bpf_permission_error,
+        icmp,
     );
     drop(dir);
     result

@@ -21,7 +21,7 @@ pub fn tc_objects_source(embedded: bool) -> String {
         ));
     }
     s.push_str(
-        "    Some(TcObjectBytes { tc: &TC.0, tc_storage: Some(&TC_STORAGE.0), private_lookup: Some(&PRIVATE_LOOKUP.0) })\n}\n",
+        "    Some(TcObjectBytes { tc: &TC.0, tc_storage: Some(&TC_STORAGE.0), private_lookup: Some(&PRIVATE_LOOKUP.0), icmp_echo_reply: None })\n}\n",
     );
     s
 }
@@ -43,6 +43,27 @@ pub fn shared_network_object_source(embedded: bool) -> String {
          pub(crate) fn shared_network() -> Option<&'static [u8]> {{\n    \
          static SHARED: &AlignedShared<[u8]> = &AlignedShared(*include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{SHARED_NETWORK_OBJECT_FILE}\")));\n    \
          Some(&SHARED.0)\n}}\n"
+    )
+}
+
+/// icmp-reply: the ICMP echo-reply object (`BPFGen.LoadICMPEchoReply`, icmp_echo_reply_backend.go:69-100),
+/// embedded only when `CORE_EBPF_TC_OBJ_DIR` also holds it (`icmp_echo_reply.o` from ebpf-progs
+/// `--bin icmp_echo_reply`).
+#[allow(dead_code)]
+pub const ICMP_ECHO_REPLY_OBJECT_FILE: &str = "icmp_echo_reply.o";
+
+/// `icmp_echo_reply_object.rs`: `fn icmp_echo_reply()` over the copied object (8-byte aligned), or
+/// `None` when the build has none.
+#[allow(dead_code)]
+pub fn icmp_echo_reply_object_source(embedded: bool) -> String {
+    if !embedded {
+        return "pub(crate) fn icmp_echo_reply() -> Option<&'static [u8]> {\n    None\n}\n".to_owned();
+    }
+    format!(
+        "#[repr(C, align(8))]\nstruct AlignedIcmp<B: ?Sized>(B);\n\n\
+         pub(crate) fn icmp_echo_reply() -> Option<&'static [u8]> {{\n    \
+         static ICMP: &AlignedIcmp<[u8]> = &AlignedIcmp(*include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{ICMP_ECHO_REPLY_OBJECT_FILE}\")));\n    \
+         Some(&ICMP.0)\n}}\n"
     )
 }
 

@@ -21,6 +21,11 @@
 //! | K7 | IsClosed / the janitor's sweeper see the closed runtime; set_network_generation after close is EBADF | tc.go:660-673, 766-770; tc_maintenance.go:126-145 |
 //! | K8 | Close takes the sweep lock first (sweepAccess → access → returns.access): a Close racing a sweep completes and the sweep then reports closed | tc.go:1454-1462 |
 //! | K9 | Close holds the flow store's access (and so the return-route state) before it closes the object: a lookup in flight finishes before the object is closed | tc.go:1459-1462, 1468 |
+//! | IT1 | the ICMP echo-reply responder set after the policy is kept for the backend's life; Close closes it after the runtime, joins both errors and drops it | tc.go:480-487, 1469-1470 |
+//! | IT2 | `ICMPEchoReplyEnabled` is whether the responder is held | tc_icmp_echo_reply.go:19-26 |
+//! | IT3 | the local/shared reply programs of the framing, -1 without the responder, not marking the programs exposed | tc_icmp_echo_reply.go:28-56 |
+//! | IT4 | the ICMP counters are the responder's, `errBackendClosed` without it | tc_icmp_echo_reply.go:77-91 |
+//! | IT5 | the responder's runtime resources merged after the runtime's | runtime_resources.go:68-79 |
 //!
 //! W1–W14 (`update_{local,shared}_destination_decisions`, the bypass records, Close clearing them):
 //! docs/next-gaps/07-w3-behaviour-list.md, tests in `backend_destination_tests.rs`.
@@ -152,6 +157,9 @@ struct Inner {
     /// `b.sharedBypassIPv4/6`); empty for a new backend (W13), cleared by Close (W9).
     local_bypass: DualStackCidrPrefixes,
     shared_bypass: DualStackCidrPrefixes,
+    /// tc.go:230-234 `icmpEchoReply`: `None` unless `TCConfig.ICMPEchoReply` loaded it
+    /// (crate::icmp_echo_reply_prod, IT1-IT5 in backend_tests.rs).
+    icmp_echo_reply: Option<Box<dyn crate::icmp_echo_reply_prod::IcmpPrograms>>,
 }
 
 /// `TCBackend`: the control half under `access` (here `inner`), the flow store shared with the
@@ -216,6 +224,7 @@ impl TcBackend {
                 selections: BackendSelections::new(),
                 local_bypass: DualStackCidrPrefixes::default(),
                 shared_bypass: DualStackCidrPrefixes::default(),
+                icmp_echo_reply: None,
             }),
             store,
         };
@@ -256,16 +265,18 @@ impl TcBackend {
     }
 
     /// RT2/RT3/RT6: runtime_resources.go:68-79 `RuntimeResources` under `access`: the runtime's
-    /// programs and maps with its map metadata; a closed backend (no runtime) nothing. The ICMP
-    /// echo-reply backend (`b.icmpEchoReply`, merged at :77) is never loaded by this port, so
-    /// its share is empty.
+    /// programs and maps with its map metadata; a closed backend (no runtime) nothing; then the
+    /// ICMP echo-reply backend's (`b.icmpEchoReply`, merged at :77, IT5).
     pub fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
         let g = self.lock();
         let mut r = crate::runtime_resources::RuntimeResources::default();
         if let Some(objects) = g.objects.as_ref() {
             crate::owner_resources::add_owner_infos(&mut r, objects.runtime_infos(), &objects.map_metadata());
         }
-        r.merge(crate::runtime_resources::RuntimeResources::default());
+        // IT5: runtime_resources.go:77
+        if let Some(icmp) = g.icmp_echo_reply.as_ref() {
+            r.merge(icmp.runtime_resources());
+        }
         r
     }
 
@@ -544,6 +555,48 @@ impl TcBackend {
         Some(fd)
     }
 
+    /// IT1: tc.go:480-487, the responder `prepareTC` loaded after the policy, kept for the
+    /// backend's life.
+    pub fn set_icmp_echo_reply(&self, backend: Box<dyn crate::icmp_echo_reply_prod::IcmpPrograms>) {
+        self.lock().icmp_echo_reply = Some(backend);
+    }
+
+    /// IT2: tc_icmp_echo_reply.go:19-26 `ICMPEchoReplyEnabled`.
+    pub fn icmp_echo_reply_enabled(&self) -> bool {
+        self.lock().icmp_echo_reply.is_some()
+    }
+
+    /// IT3: tc_icmp_echo_reply.go:28-36 `ICMPEchoLocalReplyProgramFD`: `-1` without the responder;
+    /// the programs are not marked exposed (only `programFD` does, tc.go:1424-1435).
+    pub fn icmp_echo_local_reply_program_fd(&self, framing: crate::icmp_echo_reply::LinkFraming) -> i32 {
+        self.lock().icmp_echo_reply.as_ref().map_or(-1, |b| b.local_reply_program_fd(framing))
+    }
+
+    /// IT3: tc_icmp_echo_reply.go:48-56 `ICMPEchoSharedReplyProgramFD`.
+    pub fn icmp_echo_shared_reply_program_fd(&self, framing: crate::icmp_echo_reply::LinkFraming) -> i32 {
+        self.lock().icmp_echo_reply.as_ref().map_or(-1, |b| b.shared_reply_program_fd(framing))
+    }
+
+    /// IT4: tc_icmp_echo_reply.go:78-91: the responder's counter, `errBackendClosed` without it.
+    pub fn icmp_echo_stat(&self, index: u32) -> Result<u64, TcError> {
+        self.lock().icmp_echo_reply.as_ref().ok_or_else(TcError::closed)?.stat(index)
+    }
+
+    /// IT4: tc_icmp_echo_reply.go:81-83 `ICMPEchoReplyCount`.
+    pub fn icmp_echo_reply_count(&self) -> Result<u64, TcError> {
+        self.icmp_echo_stat(core_ebpf_abi::icmp::STAT_REPLY)
+    }
+
+    /// IT4: tc_icmp_echo_reply.go:85-87 `ICMPEchoPassThroughCount`.
+    pub fn icmp_echo_pass_through_count(&self) -> Result<u64, TcError> {
+        self.icmp_echo_stat(core_ebpf_abi::icmp::STAT_PASS_THROUGH)
+    }
+
+    /// IT4: tc_icmp_echo_reply.go:89-91 `ICMPEchoRewriteFailureCount`.
+    pub fn icmp_echo_rewrite_failure_count(&self) -> Result<u64, TcError> {
+        self.icmp_echo_stat(core_ebpf_abi::icmp::STAT_REWRITE_FAILURE)
+    }
+
     /// tc.go `programsExposed`: a program descriptor was handed out (read by tc.go:824, 955 and
     /// `tc_transport_integration.go:13`; exposed here for the attach tests and diagnostics).
     pub fn programs_exposed(&self) -> bool {
@@ -634,11 +687,15 @@ impl TcBackend {
             shared_bypass,
             host_ipv4,
             host_ipv6,
+            icmp_echo_reply,
             ..
         } = &mut *g;
         // 1466-1467: switch the data path off; the write's error is ignored
         let _ = control.update(control_maps.as_mut(), |c| c.enabled = 0);
         let close_err = objects.close(*self_map_external, *self_storage_external).err();
+        // IT1: 1469-1470 `E.Errors(closeErr, b.icmpEchoReply.Close()); b.icmpEchoReply = nil`
+        let icmp_err = icmp_echo_reply.take().and_then(|b| b.close().err());
+        let close_err = join([close_err, icmp_err]);
         control.mark_closed();
         // 1473 flowStore.reset(); the sweep lock and the store's access are already held here
         self.store.close_locked(flows, &mut sweep);

@@ -17,12 +17,13 @@
 //! | BO2 | the scan of `shared_flow_by_original` (batch, next key, lookup) converts the ABI key (with its `reserved`) to the scan's key | map.go `mapScanScratch.scan`; shared_network_flow.go:441-449 |
 //! | BO3 | purge: interface 0 or budget 0 is EINVAL before the closed check; a closed backend is EBADF (`errBackendClosed`); otherwise the flows of the interface are deleted by generation with the control's listener port | shared_network_flow.go:421-470; map.go:417 |
 //! | BO4 | the ops: host addresses, enable, disable, close, closed, rebuild and the program descriptors are the backend's own; the purge limit is `MapCapacity().Proxy` | shared_network_backend.go:371-572; shared_network_policy_runtime.go:180-234 |
-//! | BO5 | ICMP echo reply: never enabled (the prepare refuses `ICMPEchoReply` in this build), so the shared reply program descriptor is -1 | shared_network_backend.go:578-595; icmp_echo_reply_backend.go:187-196 |
+//! | BO5 | ICMP echo reply: enabled while the backend holds the responder (SI2 of shared_backend_prod), the plane's ICMP program the responder's shared reply program for Ethernet framing, -1 without it; through [`SharedBackendRef`] under the backend's lock (SI7) | shared_network_backend.go:578-595; icmp_echo_reply_backend.go:187-196; sing-box e04d310 runtime/shared_rewrite_dataplane.go:717 |
 //! | BO6 | LookupFlow: the listener key's error first, then a closed backend is EBADF; otherwise the flow's original destination, source MAC and retained handle (F1/F2) | shared_network_flow.go:17-57 |
 //! | BO7 | ReleaseFlow: a closed backend does nothing; the last reference defers the release by its grace and wakes the janitor when the queue was idle (`flowWake`, one pending signal) | shared_network_flow_release.go:134-150, 177-188, 232-247 |
 //! | BO8 | Close forgets every flow record, the release queue and both scans | shared_network_backend.go:536-549 |
 //! | BO10 | ReserveUDPReplyFlow: the base / source checks (F9) first, then a closed backend is EBADF; otherwise the reply flow of F10–F13 over the backend's control, its `replyTokenSequence` and CLOCK_MONOTONIC; the listeners reach it through [`SharedFlowBackend`] (a nil backend is EBADF) | shared_network_flow.go:59-96; sing-ebpf api.go:588-590 |
 //! | BO9 | one backend for the plane and the listeners: [`SharedBackendRef`] is the plane's backend (every op the backend's own, under its lock) and its [`SharedFlowBackend`] the one the listeners look flows up in and release them to | shared_network_backend.go:47-85 (one `*SharedPacketRewriteBackend`); sing-box shared_rewrite.go:228-234 |
+//! | SI9 | the listeners' handle ([`SharedFlowBackend`]) answers the responder's enabled flag and counters under the backend's lock, for the diagnostics' `fakeip_icmp` source; a nil backend is not enabled and its counts `errBackendClosed` | shared_network_backend.go:578-585, 607-630; sing-box e04d310 protocol/ebpf/diagnostics_snapshot.go:412-413, 595-610 |
 //!
 //! Decision (推断): the purge's counts and completeness are dropped at the trait, as
 //! shared_rewrite_dataplane.go:496-503 reads only the error.
@@ -202,9 +203,9 @@ where
     fn requires_rebuild(&self) -> bool {
         SharedRewriteBackend::requires_rebuild(self)
     }
-    /// BO5: `icmpEchoReply != nil` never holds in this build.
+    /// BO5: shared_network_backend.go:578-585 `icmpEchoReply != nil`.
     fn icmp_echo_reply_enabled(&self) -> bool {
-        false
+        SharedRewriteBackend::icmp_echo_reply_enabled(self)
     }
     fn purge_interface_flows(&mut self, ifindex: u32, limit: u32) -> Result<(), TcError> {
         purge_interface_flows(self, ifindex, limit).map(drop).map_err(|(_, _, e)| e)
@@ -218,9 +219,10 @@ where
     fn egress_program_fd(&self) -> i32 {
         SharedRewriteBackend::egress_program_fd(self)
     }
-    /// BO5: a nil `ICMPEchoReplyBackend`'s program descriptor.
+    /// BO5: `ICMPEchoSharedReplyProgramFD(TCLinkFramingEthernet)` (shared_rewrite_dataplane.go:717;
+    /// shared_network_backend.go:587-595).
     fn icmp_program_fd(&self) -> i32 {
-        -1
+        self.icmp_echo_shared_reply_program_fd(crate::icmp_echo_reply::LinkFraming::Ethernet)
     }
 }
 
@@ -386,6 +388,24 @@ pub trait SharedFlowBackend: Send + Sync {
     fn is_closed(&self) -> bool {
         false
     }
+    /// SI9: `ICMPEchoReplyEnabled()` (shared_network_backend.go:578-585) for the diagnostics'
+    /// `fakeip_icmp` source (sing-box diagnostics_snapshot.go:412-413); a nil backend's is false.
+    fn icmp_echo_reply_enabled(&self) -> bool {
+        false
+    }
+    /// SI9: `ICMPEchoReplyCount()` (shared_network_backend.go:619-621); without a responder
+    /// `errBackendClosed` (icmp_echo_reply_backend.go:225-228).
+    fn icmp_echo_reply_count(&self) -> Result<u64, TcError> {
+        Err(TcError::closed())
+    }
+    /// SI9: `ICMPEchoPassThroughCount()` (shared_network_backend.go:623-625).
+    fn icmp_echo_pass_through_count(&self) -> Result<u64, TcError> {
+        Err(TcError::closed())
+    }
+    /// SI9: `ICMPEchoRewriteFailureCount()` (shared_network_backend.go:627-629).
+    fn icmp_echo_rewrite_failure_count(&self) -> Result<u64, TcError> {
+        Err(TcError::closed())
+    }
 }
 
 impl<R> SharedFlowBackend for std::sync::Mutex<SharedRewriteBackend<R>>
@@ -457,6 +477,18 @@ where
     fn is_closed(&self) -> bool {
         self.lock().unwrap_or_else(|e| e.into_inner()).is_closed()
     }
+    fn icmp_echo_reply_enabled(&self) -> bool {
+        self.lock().unwrap_or_else(|e| e.into_inner()).icmp_echo_reply_enabled()
+    }
+    fn icmp_echo_reply_count(&self) -> Result<u64, TcError> {
+        self.lock().unwrap_or_else(|e| e.into_inner()).icmp_echo_stat(core_ebpf_abi::icmp::STAT_REPLY)
+    }
+    fn icmp_echo_pass_through_count(&self) -> Result<u64, TcError> {
+        self.lock().unwrap_or_else(|e| e.into_inner()).icmp_echo_stat(core_ebpf_abi::icmp::STAT_PASS_THROUGH)
+    }
+    fn icmp_echo_rewrite_failure_count(&self) -> Result<u64, TcError> {
+        self.lock().unwrap_or_else(|e| e.into_inner()).icmp_echo_stat(core_ebpf_abi::icmp::STAT_REWRITE_FAILURE)
+    }
 }
 
 /// BO9: the backend shared by the plane and the listeners.
@@ -475,12 +507,23 @@ impl<R> SharedBackendRef<R> {
     fn lock(&self) -> std::sync::MutexGuard<'_, SharedRewriteBackend<R>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// SI5/SI7: `ICMPEchoReplyCount` / `ICMPEchoPassThroughCount` / `ICMPEchoRewriteFailureCount`
+    /// (shared_network_backend.go:615-630) under the backend's lock.
+    pub fn icmp_echo_stat(&self, index: u32) -> Result<u64, TcError> {
+        self.lock().icmp_echo_stat(index)
+    }
 }
 
 impl<R: crate::owner_resources::RuntimeInfos> SharedRewriteBackend<R> {
-    /// SH1/SH2: runtime_resources.go:111-122 (the caller holds `b.access`).
+    /// SH1/SH2: runtime_resources.go:111-122 (the caller holds `b.access`); SI6: then the ICMP
+    /// echo-reply responder's (`r.merge(b.icmpEchoReply.RuntimeResources())`, :120).
     pub fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
-        crate::owner_resources::shared_owner_resources(self.runtime.as_ref())
+        let mut r = crate::owner_resources::shared_owner_resources(self.runtime.as_ref());
+        if let Some(icmp) = self.icmp_echo_reply.as_ref() {
+            r.merge(icmp.runtime_resources());
+        }
+        r
     }
 }
 

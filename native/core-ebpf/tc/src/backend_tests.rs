@@ -275,3 +275,143 @@ fn k10_backend_keeps_the_load_selections() {
     assert_eq!(b.selections(), sel);
     assert_eq!(b.selections()["udp_sk_lookup"].fallback_reason, "sk_lookup_program_load_failed");
 }
+
+/// A stand-in for `b.icmpEchoReply` (tc.go:234): fds 31/32 local, 33/34 shared by framing, a
+/// recorded close and an optional close error.
+#[derive(Clone, Default)]
+struct FakeIcmp(Arc<Mutex<(usize, Option<TcError>)>>);
+
+impl crate::icmp_echo_reply_prod::IcmpPrograms for FakeIcmp {
+    fn local_reply_program_fd(&self, framing: crate::icmp_echo_reply::LinkFraming) -> i32 {
+        use crate::icmp_echo_reply::LinkFraming as F;
+        match framing {
+            F::Ethernet => 31,
+            F::RawIp => 32,
+            F::Other => -1,
+        }
+    }
+    fn shared_reply_program_fd(&self, framing: crate::icmp_echo_reply::LinkFraming) -> i32 {
+        use crate::icmp_echo_reply::LinkFraming as F;
+        match framing {
+            F::Ethernet => 33,
+            F::RawIp => 34,
+            F::Other => -1,
+        }
+    }
+    fn stat(&self, index: u32) -> Result<u64, TcError> {
+        Ok(100 + u64::from(index))
+    }
+    fn close(&self) -> Result<(), TcError> {
+        let mut g = self.0.lock().unwrap();
+        g.0 += 1;
+        g.1.clone().map_or(Ok(()), Err)
+    }
+    fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        let mut r = crate::runtime_resources::RuntimeResources::default();
+        r.errors.push("icmp share".into());
+        r
+    }
+}
+
+/// IT1 tc.go:480-487, 1469-1470: the responder set after the policy is kept for the backend's
+/// life; Close closes the runtime first, then the responder, joining both errors
+/// (`E.Errors(closeErr, b.icmpEchoReply.Close())`), and drops it (a second Close closes nothing).
+#[test]
+fn it1_close_closes_the_responder_after_the_runtime_and_joins() {
+    let s = Shared::default();
+    let b = TcBackend::assemble(&prepared(), loaded(&s), || Ok(())).unwrap();
+    let icmp = FakeIcmp::default();
+    icmp.0.lock().unwrap().1 = Some(TcError::kernel("close icmp"));
+    b.set_icmp_echo_reply(Box::new(icmp.clone()));
+    s.log().close_error = Some(TcError::kernel("close object"));
+    let e = b.close().unwrap_err();
+    assert_eq!(e.message, "(close object | close icmp)");
+    assert_eq!(icmp.0.lock().unwrap().0, 1);
+    assert!(!b.icmp_echo_reply_enabled(), "b.icmpEchoReply = nil");
+    assert_eq!(b.close(), Ok(()));
+    assert_eq!(icmp.0.lock().unwrap().0, 1, "closed once");
+
+    // only the responder's error
+    let s = Shared::default();
+    let b = TcBackend::assemble(&prepared(), loaded(&s), || Ok(())).unwrap();
+    let icmp = FakeIcmp::default();
+    icmp.0.lock().unwrap().1 = Some(TcError::kernel("close icmp"));
+    b.set_icmp_echo_reply(Box::new(icmp));
+    assert_eq!(b.close().unwrap_err().message, "close icmp");
+}
+
+/// IT2 tc_icmp_echo_reply.go:19-26: `ICMPEchoReplyEnabled` is whether the responder is held.
+#[test]
+fn it2_enabled_follows_the_responder() {
+    let s = Shared::default();
+    let b = TcBackend::assemble(&prepared(), loaded(&s), || Ok(())).unwrap();
+    assert!(!b.icmp_echo_reply_enabled());
+    b.set_icmp_echo_reply(Box::new(FakeIcmp::default()));
+    assert!(b.icmp_echo_reply_enabled());
+    b.close().unwrap();
+    assert!(!b.icmp_echo_reply_enabled());
+}
+
+/// IT3 tc_icmp_echo_reply.go:28-56: the reply programs of the framing, -1 without the responder;
+/// reading them does not mark the programs exposed (only `programFD`, tc.go:1424-1435). Through
+/// the data plane's [`BackendPrograms`] (O1) the ICMP roles take them.
+#[test]
+fn it3_reply_program_fds_by_framing() {
+    use crate::attach::{LinkFraming, ProgramFds};
+    use crate::dataplane_ops_prod::BackendPrograms;
+    use crate::icmp_echo_reply::LinkFraming as F;
+    use core_ebpf_config::tc_cleanup::TcFilterRole;
+    let s = Shared::default();
+    let b = TcBackend::assemble(&prepared(), loaded(&s), || Ok(())).unwrap();
+    assert_eq!(b.icmp_echo_local_reply_program_fd(F::Ethernet), -1);
+    assert_eq!(b.icmp_echo_shared_reply_program_fd(F::RawIp), -1);
+    b.set_icmp_echo_reply(Box::new(FakeIcmp::default()));
+    assert_eq!(b.icmp_echo_local_reply_program_fd(F::Ethernet), 31);
+    assert_eq!(b.icmp_echo_local_reply_program_fd(F::RawIp), 32);
+    assert_eq!(b.icmp_echo_shared_reply_program_fd(F::Ethernet), 33);
+    assert_eq!(b.icmp_echo_shared_reply_program_fd(F::RawIp), 34);
+    assert!(!b.programs_exposed());
+    let eth = BackendPrograms { backend: &b, framing: LinkFraming::Ethernet };
+    let raw = BackendPrograms { backend: &b, framing: LinkFraming::Raw };
+    assert!(eth.icmp_echo_reply_enabled(TcFilterRole::LocalIcmp));
+    assert!(eth.icmp_echo_reply_enabled(TcFilterRole::SharedIcmp));
+    assert_eq!(eth.program_fd(TcFilterRole::LocalIcmp), 31);
+    assert_eq!(raw.program_fd(TcFilterRole::LocalIcmp), 32);
+    assert_eq!(eth.program_fd(TcFilterRole::SharedIcmp), 33);
+    assert_eq!(raw.program_fd(TcFilterRole::SharedIcmp), 34);
+    assert_eq!(raw.program_fd(TcFilterRole::RewriteIcmp), -1, "rewrite roles are not this plane's");
+    assert!(!b.programs_exposed());
+    b.close().unwrap();
+    assert_eq!(b.icmp_echo_local_reply_program_fd(F::Ethernet), -1);
+    assert_eq!(eth.program_fd(TcFilterRole::SharedIcmp), -1);
+}
+
+/// IT4 tc_icmp_echo_reply.go:77-91: the counters are the responder's; `errBackendClosed`
+/// without it (never loaded, or after Close).
+#[test]
+fn it4_counters_are_the_responders() {
+    let s = Shared::default();
+    let b = TcBackend::assemble(&prepared(), loaded(&s), || Ok(())).unwrap();
+    assert_eq!(b.icmp_echo_stat(0).unwrap_err().kind, TcErrorKind::Closed);
+    b.set_icmp_echo_reply(Box::new(FakeIcmp::default()));
+    assert_eq!(b.icmp_echo_stat(2), Ok(102));
+    assert_eq!(b.icmp_echo_reply_count(), Ok(100 + u64::from(core_ebpf_abi::icmp::STAT_REPLY)));
+    assert_eq!(b.icmp_echo_pass_through_count(), Ok(100 + u64::from(core_ebpf_abi::icmp::STAT_PASS_THROUGH)));
+    assert_eq!(b.icmp_echo_rewrite_failure_count(), Ok(100 + u64::from(core_ebpf_abi::icmp::STAT_REWRITE_FAILURE)));
+    b.close().unwrap();
+    assert_eq!(b.icmp_echo_stat(2).unwrap_err().kind, TcErrorKind::Closed);
+    assert_eq!(b.icmp_echo_reply_count().unwrap_err().message, "bad file descriptor");
+}
+
+/// IT5 runtime_resources.go:68-79: the responder's resources are merged after the runtime's
+/// (:77); none without it or once closed.
+#[test]
+fn it5_runtime_resources_merge_the_responders() {
+    let s = Shared::default();
+    let b = TcBackend::assemble(&prepared(), loaded(&s), || Ok(())).unwrap();
+    assert!(!b.runtime_resources().errors.iter().any(|e| e == "icmp share"));
+    b.set_icmp_echo_reply(Box::new(FakeIcmp::default()));
+    assert_eq!(b.runtime_resources().errors.last().map(String::as_str), Some("icmp share"));
+    b.close().unwrap();
+    assert!(b.runtime_resources().errors.is_empty());
+}
