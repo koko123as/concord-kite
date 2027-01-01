@@ -289,12 +289,17 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   `refresh_dirty_rule_sets` / `RuleSetRetry::refresh_dirty`（不 Settled 就 notify_update）；ext `interfaces.rs` 的
   `ebpf-policy-wake` 线程改为自己跑刷新，规则集用 `Arc<Mutex<_>>`（= `bypassRuleSetAccess`）与循环共用，
   `policyWarnings` 限流器两边共用。单测见 MIGRATION.md「Q-I」节。
-  **待对齐（登记，未改）**：Rust `config::policy_update::PolicyUpdater` 仍是 8fcc403 的 `reconcilePolicyLocked`
-  （合并 4 轮、确定性编译错误按 Settled 不重试、告警文案 `compile eBPF dynamic policy:` / `update eBPF policy:`）；
-  钉住版是按 scope 的 `refreshRuleSetsLocked`，任何错误都 `needsRetry` 并告警 `refresh <scope>.bypass_rule_set: <err>`
-  （:155-157）、重试告警 `retry <scope>.bypass_rule_set: <err>`（:224）。整体换成钉住版属另一项移植（推断工作量大）。
-  provider 运行期消失（本项原问题）：钉住版规则集是 `adapter.RuleSet` 引用、构造时解析，运行期不会消失（确认），
-  Rust 现状按空集编译，随上面的 PolicyUpdater 对齐一起处理。
+  **PolicyUpdater 对齐（用户 2027-01-01 定案「对齐」，已实现）**：8fcc403 的 `PolicyUpdater`（合并 4 轮、确定性编译错误按
+  Settled 不重试、告警 `compile eBPF dynamic policy:` / `update eBPF policy:`）已随 N1c/B3 退役，生产路径是按 scope 的
+  `config::bypass_rule_set::BypassRuleSetScopes`（e04d310 inbound_policy.go:147-161 `refreshDirtyRuleSets`：任何错误都
+  `needsRetry` 并告警 `refresh <scope>: <err>`（:155-158）；:203-234 `retryRuleSetLocked`：告警 `retry <scope>: <err>`（:224-225），
+  只有后端 RequiresRebuild 才 Unrecoverable）。第二十七轮 c3 删除残留的 8fcc403 合并 reconcile 形态
+  （`ruleset_retry::{RuleSetRetryState, ReconcileStep, reconcile_policy}`、`tc::monitor::RuleSetRetry`），测试迁移见
+  native/concordd/tests/MIGRATION.md 同名节。scope 名按 N4 写 `local.bypass-rule-set` / `shared.bypass-rule-set`
+  （docs/ebpf-config.md §3）。
+  provider 运行期消失（本项原问题）：钉住版规则集是 `adapter.RuleSet` 引用、构造时解析，运行期不会消失（确认）；
+  Rust 宿主 `BypassRuleSetHost::extract_ip_set` 对已不存在的 provider 读作空集（与钉住版「不会发生」的差别仅在 concord
+  重载不重建 ext 时可见，推断），按空集刷新，不另加告警（钉住版 :247-249 只在 startup 告警）。
 - Q-J（默认路由 dump 畸形消息）— **已实现（第五轮）**。参考 sagernet/netlink @b006b90（NetProxy 出货核心的 netlink，
   A/B 两个版本集相同）`nl/nl_linux.go`:900-920（`ParseRouteAttr`）、:808-810（每个数据报一份 `rb2`，消息 `Data` 的容量到数据报尾）、
   `route_linux.go`:1060-1075 / :1115-1310（`RouteListFiltered` + `deserializeRoute`）、`rule_linux.go`:213-276、`rule.go`:50-60。

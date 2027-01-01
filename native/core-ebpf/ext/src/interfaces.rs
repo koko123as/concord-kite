@@ -442,9 +442,7 @@ impl TcInterfaceMonitor {
                             &policy_warnings,
                             &mut |l| tracing::warn!("{l}"),
                         ),
-                        None => {
-                            core_ebpf_tc::monitor::run_tc_interface_monitor(&mut source, &mut timer, &mut updater, None)
-                        }
+                        None => core_ebpf_tc::monitor::run_tc_interface_monitor(&mut source, &mut timer, &mut updater),
                     }
                 })
                 .map_err(|e| format!("start TC eBPF interface monitor: {e}"))?

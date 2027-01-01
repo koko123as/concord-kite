@@ -80,6 +80,17 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
   `loop_wakes_are_exactly_the_pinned_select_cases`。残留：config `policy_update.rs` 的 `wake_policy_update*`、ext
   `WakePolicyUpdateIfDirty` 启动步是旧 PolicyUpdater 的 worker 唤醒（不是接口循环），随 B3/N1c 删除并经 MIGRATION.md 退役。
 
+## 定案 B2（8fcc403 整套动态策略）：按 e04d310 不做（用户 2027-01-01 定案）
+
+- 决定：按 NetProxy 出货核心 e04d310 不做 8fcc403 的整套动态编译策略（运行期重编动作策略、`currentCompiledPolicy()`、
+  PolicyUpdater 会话/合并/指纹、sing-ebpf c897f17 `UpdatePolicy`）。运行期只做 bypass 目的 CIDR 的按 scope 刷新（B1）。
+- 参考：`protocol/ebpf/shared_rewrite.go` e04d310:98-127（`prepareBackend` 用启动时 `compiledPolicy` 准备后端，再套
+  `sharedStartingPolicy()`）对 8fcc403:134-154（`currentCompiledPolicy()`，无 starting policy 步骤）；
+  `protocol/ebpf/dynamic_policy_test.go` 仅 8fcc403 有，e04d310 没有（确认，ls）；`inbound_policy.go` e04d310 370 行对 8fcc403 1121 行。
+- 理由：NetProxy 出货不依赖动态编译策略；稳定优先。与上节 B2（接口循环无策略唤醒）及 B5/E1 一致。
+- 落地（第二十七轮 c3）：删除残留的 8fcc403 合并 reconcile 形态（`ruleset_retry::reconcile_policy` 等、`tc::monitor::RuleSetRetry`），
+  测试迁移登记 native/concordd/tests/MIGRATION.md。
+
 ## B3 启动顺序：初始策略 = compileActionPolicy，bypass 规则集在后端启动后接入（确认差异）
 
 - 钉住 `lifecycle_start.go:82-86`：`compiledPolicy, err := i.compileActionPolicy()`；`:122-124` 在后端就绪后
