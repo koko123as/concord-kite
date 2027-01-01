@@ -193,23 +193,54 @@ index 42fe98d..f9793f8 100644
  fn base_binds(f: &mut Fields<'_>) -> Result<Binds> {
      let listen = f.string("listen")?;
 diff --git a/crates/config/src/profile.rs b/crates/config/src/profile.rs
-index 68ce5db..fe51435 100644
+index 68ce5db..3bab78b 100644
 --- a/crates/config/src/profile.rs
 +++ b/crates/config/src/profile.rs
-@@ -611,7 +611,21 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
+@@ -493,6 +493,35 @@ fn has_expressions(provider: &Map) -> Result<bool> {
+     Ok(over.is_some_and(|over| over.has("override-expr")))
+ }
+ 
++/// The FakeIP ranges an extension listener is told about: the pools the DNS really hands out
++/// addresses from, none otherwise. sing-box reads them from the FakeIP transport the DNS runs
++/// (`protocol/ebpf/inbound.go:369-375`: no transport, no ranges); concord builds its pools only with
++/// `dns.enable` and `enhanced-mode: fake-ip`, the IPv6 one only with `ipv6` and `dns.ipv6`
++/// (`crates/dns/src/build.rs` `enhancer`, `DnsConfig::fake_ip_ranges`). `fake-ip-range` has a
++/// default, so without this a redir-host or normal DNS would still pass 198.18.0.1/16.
++fn listener_fake_ip_ranges(
++    dns: &DnsConfig,
++    ipv6: bool,
++) -> (
++    Option<(std::net::Ipv4Addr, u8)>,
++    Option<(std::net::Ipv6Addr, u8)>,
++) {
++    if !dns.enable || dns.enhanced_mode != crate::dns::EnhancedMode::FakeIp {
++        return (None, None);
++    }
++    let (v4, v6) = dns.fake_ip_ranges(ipv6).unwrap_or((None, None));
++    (
++        v4.and_then(|cidr| match cidr.addr {
++            std::net::IpAddr::V4(addr) => Some((addr, cidr.prefix)),
++            std::net::IpAddr::V6(_) => None,
++        }),
++        v6.and_then(|cidr| match cidr.addr {
++            std::net::IpAddr::V6(addr) => Some((addr, cidr.prefix)),
++            std::net::IpAddr::V4(_) => None,
++        }),
++    )
++}
++
+ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
+     let platform = options.capabilities.platform;
+     let mut report = std::mem::take(&mut raw.report);
+@@ -611,7 +640,16 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
      let (rules, sub_rules) =
          checked_rules(rules, &raw.lines.rules, &mut modules, &ctx, &mut report)?;
      check_fake_ip_filter(&dns, &provider_names)?;
 -    let inbounds = crate::listener::from_general(raw.general(), platform, &mut report)?;
++    let (fake_ip_v4, fake_ip_v6) = listener_fake_ip_ranges(&dns, general.ipv6);
 +    let listener_env = crate::listener::ParseEnv {
-+        fake_ip_v4: dns.fake_ip_range.and_then(|cidr| match cidr.addr {
-+            std::net::IpAddr::V4(addr) => Some((addr, cidr.prefix)),
-+            std::net::IpAddr::V6(_) => None,
-+        }),
-+        fake_ip_v6: dns.fake_ip_range6.and_then(|cidr| match cidr.addr {
-+            std::net::IpAddr::V6(addr) => Some((addr, cidr.prefix)),
-+            std::net::IpAddr::V4(_) => None,
-+        }),
++        fake_ip_v4,
++        fake_ip_v6,
 +        rule_provider_names: rule_providers.iter().map(|p| p.name.clone()).collect(),
 +        os: std::env::consts::OS,
 +        same_type_count: 0,
@@ -219,6 +250,49 @@ index 68ce5db..fe51435 100644
      crate::listener::check_refs(&inbounds, &names.known, &names.quarantined, &sub_rules)?;
  
      let profile = privileged_port::close_in(Profile {
+@@ -1554,4 +1592,42 @@ proxy-groups:
+             profile.quarantined[0].reason
+         );
+     }
++
++    /// The FakeIP ranges an extension listener gets are the pools the DNS runs (sing-box
++    /// `protocol/ebpf/inbound.go:369-375`).
++    #[test]
++    fn listener_fake_ip_ranges_follow_the_running_pools() {
++        let ranges = |dns: &str| {
++            let profile = load_text(&format!("{BASE}{dns}")).unwrap();
++            let (v4, v6) = listener_fake_ip_ranges(&profile.dns, profile.general.ipv6);
++            (v4.map(|(_, bits)| bits), v6.map(|(_, bits)| bits))
++        };
++        let (v4, v6) = (Some(16), Some(18));
++        let fake = "dns: {enable: true, enhanced-mode: fake-ip, fake-ip-range: 198.18.0.1/16, fake-ip-range6: fc00::/18";
++        // fake-ip with IPv6 on in both places: both pools
++        assert_eq!(
++            ranges(&format!("ipv6: true\n{fake}, ipv6: true}}\n")),
++            (v4, v6)
++        );
++        // dns.ipv6 off: no IPv6 pool, so no IPv6 range
++        assert_eq!(
++            ranges(&format!("ipv6: true\n{fake}, ipv6: false}}\n")),
++            (v4, None)
++        );
++        // redir-host (the default mode), normal, disabled DNS: no pool at all
++        let other = |mode: &str, enable: bool| {
++            format!(
++                "ipv6: true\ndns: {{enable: {enable}, enhanced-mode: {mode}, ipv6: true, fake-ip-range6: fc00::/18}}\n"
++            )
++        };
++        assert_eq!(ranges(&other("redir-host", true)), (None, None));
++        assert_eq!(ranges(&other("normal", true)), (None, None));
++        assert_eq!(ranges("dns: {enable: true, ipv6: true}\n"), (None, None));
++        assert_eq!(
++            ranges(
++                "ipv6: true\ndns: {enable: false, enhanced-mode: fake-ip, ipv6: true, fake-ip-range6: fc00::/18}\n"
++            ),
++            (None, None)
++        );
++    }
+ }
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
 index efbe789..8385b57 100644
 --- a/crates/engine/src/engine.rs

@@ -355,6 +355,12 @@ jobs:
         working-directory: target/core-src
         run: cargo "+$CORE_TOOLCHAIN" test -j1 -p concord-tunnel --lib flow::tests
 
+      # Core patch 0002: an extension listener gets the FakeIP ranges of the pools the DNS runs
+      # (sing-box protocol/ebpf/inbound.go:369-375), none with redir-host / normal / DNS off.
+      - name: Core patch unit tests (0002 FakeIP ranges)
+        working-directory: target/core-src
+        run: cargo "+$CORE_TOOLCHAIN" test -j1 -p concord-config --lib profile::tests::listener_fake_ip_ranges
+
   # DRAFT (verify, not yet run): privileged TC checks on the runner's kernel under sudo --
   # clsact attach/detach on a veth, tc_control and LPM trie writes, netlink interface events.
   # The crate-level #[ignore] privileged tests these steps should call come with b1b (b.1 object
