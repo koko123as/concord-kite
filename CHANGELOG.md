@@ -7,6 +7,7 @@
 
 ### 核心 eBPF
 - eBPF 入站关闭时若有钩子卸不掉，不再让下一次应用 / 重载一直报 `eBPF self-bypass tracker is already configured`、kite-ebpf 要到重启核心才恢复：保留项交给下一个入站启动时重试（对齐 sing-box 每次重载新建箱子的行为）。
+- 内核能力检查不通过时，kite-ebpf 的启动错误写出是哪一项、为什么（`eBPF capability FAIL: <项目> (<原因>)`，与 sing-box / NetProxy 相同），不再只有「1 required failure(s)」。
 
 ### 面板
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。

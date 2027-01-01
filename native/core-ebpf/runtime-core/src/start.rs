@@ -229,14 +229,32 @@ pub fn check_kernel_capabilities(
 ) -> Result<(), String> {
     let report = probe(&kernel_probe_options(cfg, default_interface))
         .map_err(|e| format!("probe eBPF kernel capabilities: {e}"))?;
-    if report.required_issues() > 0 {
-        return Err(format!(
-            "probe eBPF kernel capabilities: {} required failure(s), {} unknown",
-            report.required_failures(),
-            report.required_unknowns()
-        ));
+    match required_error(&report) {
+        Some(e) => Err(format!("probe eBPF kernel capabilities: {e}")),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// sing-ebpf 57b271b kernel_probe_plan.go:195-203 `RequiredError`: the first required finding
+/// that failed or is unknown, in report order, as `eBPF capability <FAIL|UNKNOWN>: <feature>
+/// (<detail>)` (statuses as kernel_probe_plan.go:33-36 spell them).
+///
+/// Decision (fix/audit-probe-text): the start error names the finding, as sing-box e04d310
+/// lifecycle_start.go `checkKernelCapabilities` does (`E.Cause(report.RequiredError(), "probe
+/// eBPF kernel capabilities")`), instead of only counting them. Reference: NetProxy dfa0788 ships
+/// that core, so its failed start carries the feature and the kernel's reason. Reason: with only
+/// `1 required failure(s), 0 unknown` in run/last_error (docs/device-check.md API 30 run) nobody
+/// can tell which capability the phone lacks without a separate diagnosis.
+pub fn required_error(report: &crate::kernel::ProbeReport) -> Option<String> {
+    use crate::kernel::{ProbeLevel, ProbeStatus};
+    report
+        .items
+        .iter()
+        .find(|i| i.level == ProbeLevel::Required && matches!(i.status, ProbeStatus::Fail | ProbeStatus::Unknown))
+        .map(|i| {
+            let status = if i.status == ProbeStatus::Fail { "FAIL" } else { "UNKNOWN" };
+            format!("eBPF capability {status}: {} ({})", i.feature, i.detail)
+        })
 }
 
 /// The phases of startInbound, in upstream order.
