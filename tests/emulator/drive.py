@@ -228,7 +228,7 @@ def takeover_diag(host, hip):
         t = threading.Thread(target=lambda: res.append(sh(cmd, timeout=45)), daemon=True)
         t.start()
         time.sleep(3)
-        sec(f"ss during {label}", sh(f"ss -tnpie 2>&1 | grep -A1 -E '{hip or host}' ; ss -tn state established 2>&1 | head -40")[1])
+        sec(f"ss during {label}", sh(f"ss -tnpie 2>&1 | grep -A1 -E '{needles[-1]}' ; ss -tn state established 2>&1 | head -40")[1])
 
         def live():
             c = ctl("GET", "/connections")[1]
@@ -252,6 +252,25 @@ def takeover_diag(host, hip):
             f" --resolve {host}:80:{hip} -o /dev/null -w \"%{{http_code}}\" http://{host}{path}'",
             [host, hip],
         )
+        seen["static curl as uid 0"] = probe(
+            "static curl as uid 0",
+            "/data/local/tmp/ecurl -s -m 20 --limit-rate 100k"
+            f" --resolve {host}:80:{hip} -o /dev/null -w '%{{http_code}}' 'http://{host}{path}'",
+            [host, hip],
+        )
+        try:
+            hip6 = socket.getaddrinfo(host, 80, socket.AF_INET6, socket.SOCK_STREAM)[0][4][0]
+        except OSError:
+            hip6 = ""
+        sec("IPv6 of the host (runner)", hip6 or "none")
+        if hip6:
+            # same request over IPv6: the app traffic seen taken over so far was all IPv6
+            seen["static curl as uid 2000 over IPv6"] = probe(
+                "static curl as uid 2000 over IPv6",
+                "su 2000 sh -c 'exec /data/local/tmp/ecurl -s -m 20 --limit-rate 100k"
+                f" --resolve {host}:80:[{hip6}] -o /dev/null -w \"%{{http_code}}\" http://{host}{path}'",
+                [host, hip6],
+            )
         req = f"GET {path} HTTP/1.1\\r\\nHost: {host}\\r\\nConnection: close\\r\\n\\r\\n"
         seen["toybox nc as uid 2000 (bionic, netd fwmark)"] = probe(
             "toybox nc as uid 2000 (bionic, netd fwmark)",
@@ -268,6 +287,16 @@ def takeover_diag(host, hip):
         secs=20,
     )
     sh("am force-stop com.android.chrome")
+    if hip:
+        # an app socket to an IPv4 literal (no AAAA to prefer): Cloudflare answers a bare IP with an
+        # error page, the connection is what counts
+        seen["Chrome to an IPv4 literal"] = probe(
+            "Chrome to an IPv4 literal",
+            f"am start -W -a android.intent.action.VIEW -d http://{hip}/cdn-cgi/trace com.android.chrome; sleep 12",
+            [hip],
+            secs=20,
+        )
+        sh("am force-stop com.android.chrome")
     sec("summary", json.dumps(seen, indent=1, ensure_ascii=False))
     save("takeover-diag.txt", "\n".join(out))
     save("takeover-diag.json", json.dumps(seen, indent=1, ensure_ascii=False))
