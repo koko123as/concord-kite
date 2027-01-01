@@ -1646,7 +1646,8 @@ mod tests {
             r#""bypass-exclude":["10.1.0.0/16"]"#,
             r#""bypass-port":[123]"#,
             r#""bypass-port-range":["1000:2000"]"#,
-            r#""bypass-mark":[{"mark":33554432,"mask":33554432},{"mark":256,"mask":256}]"#,
+            // cgroup: no ROUTING_MARK, only EBPF_LOCAL_BYPASS_MARK (fix/cgroup-mark-fallback)
+            r#""bypass-mark":[{"mark":256,"mask":256}]"#,
             r#""fake6":"fd00:c0c0::1""#,
             r#""shared":{"enabled":true,"data-plane":"socket_assign","dns-mode":"hijack","interface":["wlan2"],"allow-default-upstream-interface":true"#,
             r#""include-source-cidr":["192.168.43.0/24"]"#,

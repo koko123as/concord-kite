@@ -783,3 +783,11 @@ CI：release.yml core 作业删「eBPF object (aarch64)」「Inspect the eBPF ob
 | `fake6::tests::status_from_files` | 从 state.json / ebpf.features / ebpf.probe.json 组出状态 | 改为 `fake6::tests::status_from_settings`（三个设置键）+ 反向 `no_kited_era_keys`、`reads_no_retired_files` |
 | `tests/panel/e2e.py` "fake6: current fake address shown"、"networks with the fake default route shown"、"dummy link support shown"、"feature state shown"、"pending address change shown" | 面板显示 kited 应用结果 | 改为 "fake6: configured fake address shown"、反向 "fake6: no kited-era rows"、"the address follows 优先 IPv6" |
 | `tests/api/golden/{status,status-running,status-wifi-hidden,status-wifi-policy,auth-localhost,auth-origin-ok}.body` 的 `fake6` 对象 | 十个键 | 三个键（只删键，不改其余） |
+
+## concordd：cgroup 数据平面不再自动写 ROUTING_MARK（fix/cgroup-mark-fallback）
+
+决定与依据见 docs/ebpf-config.md §12.1（NetProxy 不注入 bypass_mark；Android 15+ netd 使 SO_MARK 探测必然 EPERM）。只改期望，不删用例：
+
+| 用例 | 原期望 | 新期望 |
+|---|---|---|
+| `gen::tests::gen_listener_projects_every_field`（data-plane cgroup） | `bypass-mark` = ROUTING_MARK + EBPF_LOCAL_BYPASS_MARK | 只有 EBPF_LOCAL_BYPASS_MARK；新增 `gen_cgroup_plane_has_no_routing_mark`（cgroup 无用户标记时不写键；socket_assign 不变） |
