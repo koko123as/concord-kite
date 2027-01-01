@@ -144,15 +144,13 @@
 //!   paths (inbound_connection.go:78, :128-152; tc_connection.go:216, :325, :368), one
 //!   [`TcConnWarnings`] per listener.
 //!
-//! Not wired yet (left at their zero value until their owners report them):
-//! - the kernel-runtime owners' own resources other than the TC data plane's, the cgroup
-//!   backend's, the shared packet-rewrite backend's and the process tracker's (R27 B 遗留; K4
-//!   wires the TC one, K5 the cgroup one, K6 the shared one, K8 the process tracker): K1
-//!   snapshots which owners
-//!   run, K2 lists each other present one as unwired (`status: unknown` naming them), K3 runs the
-//!   scan
-//!   (`core_ebpf_tc::runtime_resources`) inside the S10 gate; a provider registered without owners
-//!   still answers [`OWNERS_NOT_WIRED`].
+//! Kernel-runtime owners: all wired (diagnostics_api.go:81-93). K1 snapshots which owners run
+//! and each reports its own resources: the TC data plane (K4), the cgroup backend (K5), the
+//! shared packet-rewrite backend (K6), the self-bypass (K7) and the process tracker (K8); K3 runs
+//! the scan (`core_ebpf_tc::runtime_resources`) inside the S10 gate. K2's unwired list is kept
+//! only as a defence (today only a present cgroup backend whose owner could not be taken lands
+//! there, answered `status: unknown` naming it), and a provider registered without owners still
+//! answers [`OWNERS_NOT_WIRED`].
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -1016,9 +1014,10 @@ impl ListenerRuntime {
     /// K1: diagnostics_api.go:81-93 — under the listener's locks, which owners run: the cgroup
     /// backend (`cgroupBackendInstance`), the TC data plane (`tcDataPlaneInstance`), the
     /// self-bypass, the process tracker (when it is a `kernelRuntimeOwner`) and the shared
-    /// packet-rewrite backend (`sharedBackendInstance`). The cgroup backend (K5), the TC data
-    /// plane (K4), the self-bypass (K7) and the shared backend (K6) report their resources; the
-    /// others do not yet (R27 B 遗留), so each present one is listed as unwired (K2).
+    /// packet-rewrite backend (`sharedBackendInstance`). Each reports its own resources: the cgroup
+    /// backend (K5), the TC data plane (K4), the self-bypass (K7), the process tracker (K8) and
+    /// the shared backend (K6); K2's unwired list is a defence only (a cgroup backend whose owner
+    /// could not be taken).
     pub fn kernel_owners(&self) -> KernelOwners {
         let mut owners = KernelOwners::default();
         if let Some(interfaces) = &self.interfaces {
@@ -1046,7 +1045,7 @@ impl ListenerRuntime {
         if let Some(tracker) = tracker {
             // K8: diagnostics_api.go:87-89 `i.processTracker.(kernelRuntimeOwner)`: the tracker is
             // taken under its slot lock, its resources read by the scan under its own lock
-            // (runtime_resources.go:146-162, `core_ebpf_tc::tracker_resources` PT1-PT5)
+            // (runtime_resources.go:146-162, `core_ebpf_tc::tracker_resources` PT1-PT6)
             owners.wired.push(tracker);
         }
         if let Some(interfaces) = &self.interfaces {
