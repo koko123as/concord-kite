@@ -395,8 +395,12 @@ fn it4_counters_are_the_responders() {
     assert_eq!(b.icmp_echo_stat(0).unwrap_err().kind, TcErrorKind::Closed);
     b.set_icmp_echo_reply(Box::new(FakeIcmp::default()));
     assert_eq!(b.icmp_echo_stat(2), Ok(102));
+    assert_eq!(b.icmp_echo_reply_count(), Ok(100 + u64::from(core_ebpf_abi::icmp::STAT_REPLY)));
+    assert_eq!(b.icmp_echo_pass_through_count(), Ok(100 + u64::from(core_ebpf_abi::icmp::STAT_PASS_THROUGH)));
+    assert_eq!(b.icmp_echo_rewrite_failure_count(), Ok(100 + u64::from(core_ebpf_abi::icmp::STAT_REWRITE_FAILURE)));
     b.close().unwrap();
     assert_eq!(b.icmp_echo_stat(2).unwrap_err().kind, TcErrorKind::Closed);
+    assert_eq!(b.icmp_echo_reply_count().unwrap_err().message, "bad file descriptor");
 }
 
 /// IT5 runtime_resources.go:68-79: the responder's resources are merged after the runtime's
