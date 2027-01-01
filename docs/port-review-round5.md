@@ -4143,3 +4143,41 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 推送：**已推入** integrate/ebpf 65c9dfc → db19f3b（只推一次）（确认）。
 - 遗留小建议（不须修，随批 c 顺手处理）：§202 第 4 小节的 sendmmsg 指针派生（改从 `messages.as_mut_ptr()`）、`raw_read` 注释与 ob6 不一致、`listener_udp.go` 注释补目录 common/listener/。
 - 下一节 §204：编码2 批 c（TC/cgroup NewOOBPacketBatch + udp.receive 诊断）与编码1 shared 部分。
+
+## §204 批 55 审查：编码2 批 c（194d907 / 937a370 / 00854bb，含 c1 shared 部分）——须修，未合
+范围：origin/wip/feat/r19-cgroup-backend @00854bb，相对 db19f3b 三个提交 194d907、937a370、00854bb，分支头复核 = 00854bb（确认）。14 文件 +558/−57。上游对照 sing-box 8fcc403（确认打开）：protocol/ebpf/tc_listener.go:34-80、inbound_connection.go:100-169、shared_rewrite_connection.go:74-128、listener.go:233-265、diagnostics_snapshot.go:325-333。作者 run：194d907 → 53100597564 GREEN；937a370 → 53100696131 RED（EPERM）；00854bb → 53101973322 GREEN（据 c2.md，未复查日志，推断）。
+
+### 1. LC1–LC6 批 handler 与读循环接线（194d907）
+- LC1 `tc_conn::oob_batch_datagrams`：三切片长度不等 → None（整批 drop，对应 `buf.ReleaseMulti`），否则按读序 zip 成 `OobDatagram`；与 tc_listener.go:36、inbound_connection.go:114-117、shared_rewrite_connection.go:119-122 一致（确认）。单测 lc1 覆盖相等/oobs 短/sources 短/空批（确认）。
+- LC2/LC3 TC：`tc_new_oob_packet_batch` 先判后端、再判长度，再交既有 U6 `tc_listener_new_oob_packet_batch`（连续同 key 分组、每包保留自己的 destination、结尾请求维护，tc_listener.go:39-80）；flush = `nat.new_packet_buffer_batch(key, buffers, groupSource, destinations)`，对应 :48-55 `NewPacketBufferBatch(groupKey, buffers[...], groupSource, sources[...]=destinations)`（确认）。上游后端缺失或长度不等都在 `defer requestTCAssignmentMaintenance` 之前返回，Rust 两处也不请求维护（确认）。单测 lc2（无后端：无会话、表空）、lc3（一组一会话、空组不建）（确认）。lc2 只覆盖无后端分支，长度不等分支由 lc1 覆盖（确认）。
+- LC5 cgroup：`bind_packet` 由原 `new_packet` 抽出（行为不变，G2 测试仍覆盖）；`new_oob_packet_batch` 逐包 bind，绑定成功 `new_packet_buffer`（移交所有权，:163-166），失败 drop（:119-121 `buffer.Release()`）（确认）。上游 `handlePacket` 非 cgroup 地址走 TC 路径，Rust 丢弃——沿用 G2/E3 既有决定（确认，已登记于模块头）。单测 lc5 覆盖无 packet info、非重定向前缀、无后端三类丢弃与长度不等（确认）；绑定成功分支只有特权 E2E（推断：cgroup_udp_e2e 现经批 reader）。
+- LC6 shared（C-S7/C-S8）：`SharedUdpDeps::new_oob_packet_batch` 同构，绑定复用 SU-E2 `bind_packet`（cachedPacketState / LookupFlow / setSharedBinding 两分支共用，:74-108），成功 `new_packet_buffer`（:109-111）（确认）。单测 sue8：两包同 client 一个 NAT 会话一条核心流、坏 oob 包丢、长度不等整批丢、LookupFlow 只 1 次（确认）。
+- LC4 三处 `start_*_udp_loops` 由 `spawn_udp_read_loop` 改 `spawn_udp_in_loop`（批 reader 建不成回落单包 NewPacket），对应 common/listener/listener_udp.go:131-143（确认）。
+- LC9 §203 遗留：sendmmsg 待发窗口改为下标切片，指针 `messages.as_mut_ptr().add(m[0])`；`write_mmsg_batch` 泛型化后只在 `!pending.is_empty()` 时调用 send，故 `m[0]` 不越界（确认读码）；`raw_read` 注释已与 ob6 统一；`listener_udp.go` 引用全部补 `common/listener/`（确认）。
+
+### 2. LC7–LC8 udp.receive 诊断（937a370 + 00854bb）
+- LC7 `InternalListenerSet::udp_read_diagnostics(prefix)`：udp4 后 udp6，空槽或未发布批 reader 跳过，`prefix/family`，13 字段逐一拷贝；与 listener.go:233-265 一致（确认）。`udp_receive_entry` 字段逐一对应 adapter.EBPFUDPReceiveDiagnostics（确认）。锁：上游在 set 的 RLock 下读，Rust 由调用方持 set 的 Mutex（确认）。
+- LC8 `UdpReceiveListeners::read`：cgroup → socket_assign → packet_rewrite，各自单独加锁；对应 diagnostics_snapshot.go:326-327、:331（确认）。上游仅 `sharedRewrite != nil` 时读 packet_rewrite，Rust 恒读、空集合不出条目——等价（推断，依赖「无 shared rewrite 时 shared_listeners 无已启动 UDP listener」，作者已登记为推断）。删除模块头「udp.receive 未接」登记（确认）。
+- 单测：lc7_udp_receive_entry_copies_every_counter、lc7_set_udp_read_diagnostics_order_and_skips、lc7_prod_set_reports_only_published_batch_readers、lc8_udp_receive_order_and_prefixes（含 JSON 序列化 `udp.receive[0].listener`）均注上游行号（确认）。
+
+### 3. 审查要点：`ProdListener::udp_from_bound`（00854bb）——**须修**
+- 现状（确认读码）：`core_ebpf_tc::tc_listeners::ProdListener::udp_from_bound(UdpSocket)` 是无条件 `pub` 的生产构造函数，文档自述用途为「tests … run unprivileged over it」；全仓调用者只有 tc 的 lc7_prod 与 ext 的 lc8 测试（`git grep` 确认），无生产调用，无上游对应。
+- 问题（确认）：它跳过 L7 `socket_options`——不仅是需 CAP_NET_ADMIN 的 IP(V6)_TRANSPARENT，还有 IP(V6)_RECVORIGDSTADDR / IPV6_RECVPKTINFO / IPV6_V6ONLY。生产代码若误用它建 listener，读到的数据报没有 packet info，`packet_destinations_from_oob` 失败，每包都被静默丢弃（cgroup/shared/TC 三路径均如此）。这是一个绕过不变式、无上游依据的公开 API。
+- 为何不能简单 `#[cfg(test)]` / `pub(crate)`（确认）：ext 的 lc8 测试跨 crate 调用它（还连带 `UdpReceiver::batch_slot`），`cfg(test)` 与 `pub(crate)` 对依赖方不可见。
+- 须修做法（建议，按仓内先例）：仿 core-ebpf-udp-nat 的 `test-clock`（udp-nat/Cargo.toml `[features] test-clock = []` + `#[cfg(any(test, feature = "test-clock"))]`，注明「never enabled by a product build」）——
+  1. tc/Cargo.toml 加 `[features] test-listener = []`（注释同 test-clock：仅测试，产品构建不开）；
+  2. `udp_from_bound` 加 `#[cfg(any(test, feature = "test-listener"))]`；
+  3. ext/Cargo.toml 加 `[dev-dependencies] core-ebpf-tc = { path = "../tc", features = ["test-listener"] }`（dev 依赖特性在 resolver 2 下不进产品构建；ext 在 concord 工作区内构建，须确认该工作区为 resolver 2——推断，作者核实并在提交说明里写明）；
+  4. 顺带（建议，不单列须修）：`UdpReceiver::batch_slot` 同样只被测试使用（批 b 引入、§202 已放行），一并放到同一 feature 后面；
+  5. 若 feature 方案在 concord 工作区不可行（resolver 1），退而改 ext lc8 不依赖 `ProdListener`（例如让 `UdpReceiveListeners::read` 对 `InternalListenerSet<L: UdpReadDiagnosticsSource>` 泛型化，ext 测试用假 listener），同样可去掉这个公开 API。
+  修后重跑作者快通道 jobs=ext,core-ebpf,privileged-tc（动 ext 的 Cargo 依赖，推断不需 concordd）。
+
+### 4. 其它核查
+- 无被删测试：diff 中无删除的 `#[test]` 或测试函数；新增 9 个 `#[test]`（确认）。零 Go（确认）。无 iptables、无本机路径（确认 diff）。
+- 每个新函数有单测并注上游行号：`oob_batch_datagrams`、`flush_packet_buffer_batch`、`tc_new_oob_packet_batch`、`CgroupUdpDeps::{new_oob_packet_batch, bind_packet}`、`SharedUdpDeps::new_oob_packet_batch`、`udp_receive_entry`、`InternalListenerSet::udp_read_diagnostics`、`UdpReceiveListeners::read` 均有（确认）；`udp_from_bound` 无上游行号（测试支架，见第 3 小节）。
+
+### 结论
+- **批 55（c2 批 c）审查：须修 1 项，不合并**（确认）。
+  - **M-204-1（须修，确认）**：`ProdListener::udp_from_bound` 为只供测试的无条件 `pub` 生产构造函数，跳过 L7 全部套接字选项（含 RECVORIGDSTADDR/RECVPKTINFO），误用即静默丢包；按 test-clock 先例放到 `#[cfg(any(test, feature = "test-listener"))]` 后，ext 以 dev-dependency 开该 feature（或改 ext 测试不依赖它）。`UdpReceiver::batch_slot` 建议同批处理。
+- 其余 LC1–LC9 行为与上游一致，无须修（确认读码；正确性由作者 run GREEN 佐证）。
+- integrate/ebpf 保持 db19f3b，未推（确认）。修好并 GREEN 后由机动线复审 M-204-1 增量、合为批 55（合前 jobs=all 预跑）。下一节 §205。
