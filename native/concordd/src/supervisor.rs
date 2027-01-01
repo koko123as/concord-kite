@@ -105,7 +105,7 @@ impl Sup {
         if let Err(e) = ensure_root_cgroup(pid) {
             let _ = child.kill();
             let _ = child.wait();
-            log(&self.p, "watchdog", &e);
+            crate::util::log(&self.p, "watchdog", &e);
             return Err(e);
         }
         let _ = fs::write(p.run.join("concord.pid"), format!("{pid}\n"));
