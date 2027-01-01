@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use crate::json::{self, Map, Value};
 use crate::paths::Layout;
-use crate::settings::Ini;
+use crate::settings::{setting, Ini};
 use crate::util::{self, kv_get, nonempty, read_text};
 use crate::yaml;
 
@@ -98,17 +98,6 @@ pub struct Params {
     pub secret: String,
     /// the kite-ebpf listener (docs/ebpf-config.md §12; Null: none)
     pub ebpf: Value,
-}
-
-/// settings.ini value (the shell sourced it, so the env stood in for a missing key); empty means
-/// unset, like `${KEY:-default}`
-fn setting(ini: &Ini, k: &str, d: &str) -> String {
-    let v = ini.raw(k).map(str::to_string).or_else(|| std::env::var(k).ok()).unwrap_or_default();
-    if v.is_empty() {
-        d.to_string()
-    } else {
-        v
-    }
 }
 
 fn num_of(s: &str) -> f64 {

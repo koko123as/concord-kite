@@ -423,6 +423,18 @@ pub fn migrate_file(file: &str) -> Result<Vec<String>, String> {
     Ok(log)
 }
 
+/// `${KEY:-default}` of the installed settings: the settings.ini value, else the environment (the
+/// shell sourced the file, so the env stood in for a missing key); empty means unset. Shared by
+/// gen.rs and module.rs.
+pub fn setting(ini: &Ini, k: &str, d: &str) -> String {
+    let v = ini.raw(k).map(str::to_string).or_else(|| std::env::var(k).ok()).unwrap_or_default();
+    if v.is_empty() {
+        d.to_string()
+    } else {
+        v
+    }
+}
+
 /// The installed settings.ini: first assignment of each key, one pair of quotes removed, CR
 /// dropped (what the shell API's ini_get and settings reader did).
 #[derive(Clone, Debug, Default)]

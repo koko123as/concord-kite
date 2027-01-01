@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::settings::Ini;
+use crate::settings::{setting, Ini};
 use crate::util::{alive, now_secs, self_exe, Paths};
 
 const USAGE: &str = "usage: concordd install MODPATH [BOOTMODE] | boot | uninstall";
@@ -346,17 +346,6 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
     say(&format!("  password only:     su -c '{} service token'", cd.display()));
     say("- Turn OFF Private DNS in system settings");
     0
-}
-
-/// `${K:-default}` of the settings (the environment when settings.ini does not set it, as the
-/// sourced file left it)
-fn setting(ini: &Ini, k: &str, d: &str) -> String {
-    let v = ini.raw(k).map(str::to_string).or_else(|| std::env::var(k).ok()).unwrap_or_default();
-    if v.is_empty() {
-        d.to_string()
-    } else {
-        v
-    }
 }
 
 fn ms(var: &str, d: u64) -> Duration {
