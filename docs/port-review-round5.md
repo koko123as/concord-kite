@@ -4870,3 +4870,12 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 另（确认）：CHANGELOG 与 a7、c6 同位追加冲突，保留双方即可。
 ### 结论
 - **de62825：通过**（确认；合并条件：按上条在合并 §246 时保留强杀文案）。
+
+## §259 审查：batch76b 的 entries 金样与 service 金样（origin/wip/integrate-batch76b 73b8c40 + f0900ae，基于 4f7dcae）（非作者审）
+- 73b8c40 entries 19 行（确认，本地 sha256sum 前 12 位，算法同 tests/entries.sh:128）：73b8c40 树上 `files/scripts/settings.def` = `a1b30a17cb9f`（6 行）、`files/settings.ini` = `7fd6920d8493`（600 ×4、644 ×2、settings.ini.new ×3，共 9 行）；按 tests/entries.sh:83 `set_ini` 对模板复算：`WEB_AUTO_START 0` = `15679edd000a`、`AUTO_START 0` = `ac3f7f257dc5`、`WEB_AUTO_START 0` + `AUTO_START "1"` = `94637e8c4ff3`，与金样逐行一致（18/19）。剩 1 行 r7 升级场景 `settings.ini 600 1a167719100a` 经 concordd 合并产生，本地不编译无法复算，取自 CI 打印；run 53192269499 build 作业 tests/entries.sh 在 mksh / busybox sh / dash 下均 `passed 22, failed 0`，含该行（确认）。改动只有哈希行，settings.def / settings.ini 的实际改动来源 = 6ddf8ea（bypass-private 注释 2 行）+ 6fe7be0（ROUTING_MARK 注释各 2 行），与提交说明一致。
+- run 53192269499 能否替代 §253 的完整 run 条件（确认）：@73b8c40 七个作业中 concordd / panel / core / core-ebpf / core-ebpf-ext / core-ebpf-privileged-tc / musl-smoke 全 success，覆盖 6fe7be0；build 唯一失败是 tests/service.rs「service revisions」size 期望 3279、实得 3160。差值 119 字节 = 6fe7be0 在生成配置里删掉的 `"bypass-mark": [{ "mark": 33554432, "mask": 33554432 }]` 六行（本地对 tests/gen/golden/full-basic.yaml 4f7dcae→73b8c40 的删除行计字节 = 119），即 6fe7be0 自身的预期变化、分支未同步金样，不是回归。cargo 测试在 service.rs 处停止，其后的 tests/settings.rs、static_checks.rs 在该 run 未跑。**结论：认可 53192269499 替代 §253 的非 build 作业条件；build 条件由 f0900ae 的 run 补足。**
+- f0900ae（C1 修复，确认）：只改 tests/service/golden.txt 一行 3279→3160，值与上面的 119 字节推算及 CI 实得一致。MIGRATION.md 未登记此期望变更（非阻断；§253 登记的是 gen 金样删 bypass-mark，可在 integ 合并时补一行「service revisions size 3279→3160（6fe7be0 删 bypass-mark 119B）」）。
+- 合并提示（确认，git merge-tree）：batch76b 与 fix/cgroup-mark-fallback@d4c62fd 合并只在 tests/entries/golden.txt 冲突（6 行 settings.def：本侧 `a1b30a17cb9f`、对侧 09ad9eb `dce0292f0200`），应取 **`a1b30a17cb9f`**——合并后 settings.def 内容等于 batch76b 的（cgroup 分支 6fe7be0 之后未再改它，bypass-private 注释只在 batch76b 侧）；tests/service/golden.txt 不冲突，取 3160 正确。
+- CI：f0900ae 的 run 53195592380 审查时 in_progress。
+### 结论
+- **73b8c40：可合**（确认）。**f0900ae：可合**（确认）。放行 batch76b@f0900ae 的条件：run 53195592380 含 build GREEN（build 需跑完 service.rs 之后的 settings.rs / static_checks）。
