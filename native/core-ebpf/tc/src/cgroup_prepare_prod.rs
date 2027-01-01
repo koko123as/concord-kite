@@ -37,7 +37,9 @@
 //! - PK11 the netns cookie is `SO_NETNS_COOKIE` of a datagram socket of this namespace (AF_INET,
 //!   else AF_INET6; `create netns cookie socket: …`) (cgroup_netns.go:22-36).
 //! - PK12 the production checks' probes: the netns cookie helper, the LPM gate, the cgroup2 root;
-//!   a non-empty bypass-mark policy is refused until the mark probe is ported (决定见下).
+//!   the bypass marks (cgroup_mark.go:38-47) run the kernel mark probe
+//!   (`core_ebpf_selfbypass::real::SysMarkProbe`, cgroup_mark_probe.go:22-110) only for a valid,
+//!   non-empty policy; an empty one needs none (PK12a-PK12c at [`prepare_bypass_marks_with`]).
 //! - PK13 [`prepare_cgroup_backend`]: checks, second half, runtime, then the backend handle with
 //!   generation 0, no port and no host addresses (cgroup_backend.go:314-330).
 
@@ -703,10 +705,6 @@ pub fn current_netns_cookie() -> Result<u64, String> {
 const SO_NETNS_COOKIE: libc::c_int = 71;
 
 /// PK12: the production [`crate::cgroup_prepare::CgroupPrepareProbes`] (cgroup_backend.go:152-213).
-/// Decision (推断): the bypass-mark kernel probe (`probeCgroupMarkSupport`,
-/// cgroup_mark_probe.go:22-110) is not ported yet, so a non-empty mark policy fails as unsupported
-/// instead of loading programs that might not read the mark — the same outcome upstream reports
-/// on a kernel whose probe fails (NetProxy configures no bypass marks, so its path is unaffected).
 pub struct ProdCgroupPrepareProbes;
 
 impl crate::cgroup_prepare::CgroupPrepareProbes for ProdCgroupPrepareProbes {
@@ -722,14 +720,7 @@ impl crate::cgroup_prepare::CgroupPrepareProbes for ProdCgroupPrepareProbes {
         enable_udp: bool,
         enable_ipv6: bool,
     ) -> Result<Vec<core_ebpf_abi::MarkMatch>, String> {
-        use core_ebpf_selfbypass::cgroup_mark::{prepare_cgroup_bypass_marks, MarkMatch};
-        let probe = |_: bool, _: bool| -> std::io::Result<()> {
-            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, MARK_PROBE_NOT_PORTED))
-        };
-        let rules: Vec<MarkMatch> = rules.iter().map(|r| MarkMatch { mark: r.mark, mask: r.mask }).collect();
-        prepare_cgroup_bypass_marks(&rules, enable_udp, enable_ipv6, &probe)
-            .map(|v| v.into_iter().map(|r| core_ebpf_abi::MarkMatch { mark: r.mark, mask: r.mask }).collect())
-            .map_err(|e| e.to_string())
+        prepare_bypass_marks_with(rules, enable_udp, enable_ipv6, &core_ebpf_selfbypass::real::SysMarkProbe)
     }
     fn check_lpm(&self, scope: &str, entries: usize) -> Result<(), String> {
         crate::process_lpm_check(scope, entries)
@@ -740,8 +731,28 @@ impl crate::cgroup_prepare::CgroupPrepareProbes for ProdCgroupPrepareProbes {
     }
 }
 
-/// PK12: the mark probe's refusal text.
-pub const MARK_PROBE_NOT_PORTED: &str = "the cgroup socket mark probe is not available in this build";
+/// PK12: cgroup_mark.go:38-47 `prepareCgroupBypassMarks` with `probe` as `probeCgroupGetsockopt`
+/// (cgroup_mark.go:11):
+/// - PK12a the marks are normalized first (order-preserving dedup; a zero mask, a mark outside its
+///   mask or too many entries fail without probing);
+/// - PK12b an empty policy returns empty without probing, so the ordinary backend never needs
+///   `SO_MARK`;
+/// - PK12c a non-empty policy runs the probe once with the listener's UDP / IPv6 switches; its
+///   failure is `cgroup bypass mark requires bpf_getsockopt(SO_MARK) on the selected
+///   connect/sendmsg hooks (Linux 5.12+ or a backport): <probe error>` (E.Cause), success returns
+///   the normalized marks.
+pub fn prepare_bypass_marks_with(
+    rules: &[core_ebpf_abi::MarkMatch],
+    enable_udp: bool,
+    enable_ipv6: bool,
+    probe: &dyn core_ebpf_selfbypass::cgroup_mark::MarkProbe,
+) -> Result<Vec<core_ebpf_abi::MarkMatch>, String> {
+    use core_ebpf_selfbypass::cgroup_mark::{prepare_cgroup_bypass_marks, MarkMatch};
+    let rules: Vec<MarkMatch> = rules.iter().map(|r| MarkMatch { mark: r.mark, mask: r.mask }).collect();
+    prepare_cgroup_bypass_marks(&rules, enable_udp, enable_ipv6, probe)
+        .map(|v| v.into_iter().map(|r| core_ebpf_abi::MarkMatch { mark: r.mark, mask: r.mask }).collect())
+        .map_err(|e| e.to_string())
+}
 
 /// PK13: `PrepareCgroup` (cgroup_backend.go:152-354) over this kernel: the checks, the second half
 /// and the runtime, as the listener's backend handle (network generation 0, no port, no host

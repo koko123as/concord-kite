@@ -209,15 +209,77 @@ fn pk9_cgroup_policy_targets() {
     assert_eq!(CGROUP_POLICY_SCOPE, "cgroup eBPF");
 }
 
-/// PK12: cgroup_mark.go — an empty mark policy needs no probe; a non-empty one is refused while the
-/// mark probe is not ported (the probe's failure wording, MarkError::Unsupported).
+/// PK12a-PK12c: sing-ebpf c897f17 internal/core/cgroup_mark.go:13-47 (normalize, then
+/// `probeCgroupGetsockopt` only for a non-empty policy, its failure under E.Cause).
 #[test]
-fn pk12_bypass_marks_without_the_mark_probe() {
+fn pk12_bypass_marks_probe_only_a_non_empty_policy() {
+    use core_ebpf_abi::MarkMatch;
+    use std::cell::Cell;
+    use std::io;
+    let calls = Cell::new(Vec::<(bool, bool)>::new());
+    let record = |udp: bool, ipv6: bool| {
+        let mut v = calls.take();
+        v.push((udp, ipv6));
+        calls.set(v);
+    };
+    let ok = |udp: bool, ipv6: bool| -> io::Result<()> {
+        record(udp, ipv6);
+        Ok(())
+    };
+    // PK12b: empty, no probe
+    assert_eq!(prepare_bypass_marks_with(&[], true, true, &ok), Ok(vec![]));
+    assert!(calls.take().is_empty());
+    // PK12a: invalid, no probe
+    let e = prepare_bypass_marks_with(&[MarkMatch { mark: 1, mask: 0 }], true, true, &ok).unwrap_err();
+    assert_eq!(e, "invalid eBPF bypass mark: mask must be non-zero");
+    assert!(calls.take().is_empty());
+    // PK12a + PK12c: deduplicated in order, probed once with the listener's switches
+    let a = MarkMatch { mark: 0x4000_0000, mask: 0xf000_0000 };
+    let b = MarkMatch { mark: 0x42, mask: 0xffff_ffff };
+    assert_eq!(prepare_bypass_marks_with(&[a, b, a], true, false, &ok), Ok(vec![a, b]));
+    assert_eq!(calls.take(), vec![(true, false)]);
+    // PK12c: the probe's failure under the upstream cause
+    let unsupported = |_: bool, _: bool| -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "not supported: bpf_getsockopt(SO_MARK) returned EINVAL"))
+    };
+    let e = prepare_bypass_marks_with(&[a], false, true, &unsupported).unwrap_err();
+    assert_eq!(
+        e,
+        "cgroup bypass mark requires bpf_getsockopt(SO_MARK) on the selected connect/sendmsg hooks \
+         (Linux 5.12+ or a backport): not supported: bpf_getsockopt(SO_MARK) returned EINVAL"
+    );
+}
+
+/// PK12 against the kernel: the production probes run the real mark probe
+/// (cgroup_mark_probe.go:22-110 through cgroup_mark.go:38-47, as
+/// cgroup_mark_integration_test.go::TestCgroupBypassMarkCapabilityIntegration). Without a pin the
+/// probe may pass (the normalized marks come back) or report the upstream cause;
+/// `KITE_EBPF_TEST_CGROUP_MARK=required|unsupported` pins the outcome.
+#[test]
+#[ignore = "privileged: KITE_EBPF_PRIV=1, root, cgroup v2"]
+fn pk12_privileged_mark_probe_on_this_kernel() {
     use crate::cgroup_prepare::CgroupPrepareProbes;
     use core_ebpf_abi::MarkMatch;
-    assert_eq!(ProdCgroupPrepareProbes.prepare_bypass_marks(&[], true, true), Ok(vec![]));
-    let e = ProdCgroupPrepareProbes.prepare_bypass_marks(&[MarkMatch { mark: 1, mask: 1 }], true, false).unwrap_err();
-    assert!(e.contains(MARK_PROBE_NOT_PORTED), "{e}");
+    if !privileged() {
+        return;
+    }
+    let _ = core_ebpf_selfbypass::bpf_permission::raise_memlock_limit();
+    let marks = [MarkMatch { mark: 1, mask: 1 }, MarkMatch { mark: 1, mask: 1 }];
+    let pin = std::env::var("KITE_EBPF_TEST_CGROUP_MARK").unwrap_or_default();
+    for (udp, ipv6) in [(false, false), (false, true), (true, false), (true, true)] {
+        let result = ProdCgroupPrepareProbes.prepare_bypass_marks(&marks, udp, ipv6);
+        eprintln!("mark probe udp={udp} ipv6={ipv6}: {result:?}");
+        match (&result, pin.as_str()) {
+            (Ok(v), "" | "required") => assert_eq!(v, &vec![MarkMatch { mark: 1, mask: 1 }]),
+            (Err(e), "" | "unsupported") => assert!(
+                e.starts_with("cgroup bypass mark requires bpf_getsockopt(SO_MARK)")
+                    && (e.contains("not supported") || e.contains("): helper ")),
+                "udp={udp} ipv6={ipv6}: not the unsupported-kernel outcome: {e}"
+            ),
+            _ => panic!("udp={udp} ipv6={ipv6}: {result:?} against KITE_EBPF_TEST_CGROUP_MARK={pin}"),
+        }
+        assert_eq!(ProdCgroupPrepareProbes.prepare_bypass_marks(&[], udp, ipv6), Ok(vec![]));
+    }
 }
 
 /// PK13: cgroup_backend.go:314-330 — a new handle is open, at generation 0, without a port.

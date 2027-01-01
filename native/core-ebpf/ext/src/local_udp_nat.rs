@@ -16,6 +16,12 @@
 //!   scope by the TC path; a scope whose path is not registered prepares nothing.
 //! - LN4 `NewPacketConnectionEx` (inbound_connection.go:176-192): the new session goes to the path
 //!   of its key's scope; one whose path is gone is closed.
+//! - LN5 `closeUDPResources` (lifecycle_close.go:129-135, the NAT at :131; udp_nat.go:582-602):
+//!   the listener's close closes the inbound's NAT explicitly, not only when its last holder
+//!   drops it: the cleanup task stops, every session is closed, the pending releases are
+//!   forgotten. The closed NAT, its client table and the paths registered for it are dropped
+//!   here, so the next start gets a fresh service and table (LN2). Closing with no NAT, or a
+//!   second time, does nothing (`Close` on a nil / closed service, udp_nat.go:583-586).
 //!
 //! Decisions (推断): the NAT is held weakly here (its read loops and the cgroup start hold it),
 //! as the reset and stats slots hold it ([`crate::tc_udp::TcUdpResets`]), so a stopped listener
@@ -106,6 +112,15 @@ impl LocalUdpNat {
     /// LN3: the local cgroup path.
     pub fn set_cgroup(&self, path: Arc<dyn LocalUdpPath>) {
         *self.routes.cgroup.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    }
+
+    /// LN5: lifecycle_close.go:131 `i.udpNat.Close()` (udp_nat.go:582-602).
+    pub fn close(&self) {
+        let current = self.current.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(nat) = current.and_then(|c| c.nat.upgrade()) {
+            nat.close();
+        }
+        self.routes.clear();
     }
 }
 
@@ -204,5 +219,32 @@ mod tests {
         assert_eq!((cg.prepared.load(Ordering::SeqCst), cg.sessions.load(Ordering::SeqCst)), (1, 1));
         assert_eq!((tc.prepared.load(Ordering::SeqCst), tc.sessions.load(Ordering::SeqCst)), (2, 2));
         assert_eq!(nat.diagnostics().created_sessions, 3);
+    }
+
+    /// LN5 — lifecycle_close.go:131, udp_nat.go:582-602: the close closes the live NAT and its
+    /// sessions; the next start does not reuse it, its table or its paths.
+    #[test]
+    fn ln5_close_closes_the_nat_and_the_next_start_is_fresh() {
+        let local = LocalUdpNat::default();
+        local.close();
+        let (nat, table) = local.acquire(T);
+        let path = Arc::new(Path::default());
+        local.set_tc(path.clone());
+        let dst: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let k = key(UdpSessionScope::LocalTc, 5000);
+        nat.new_packet(k, &[b"x"], k.source, dst, &());
+        assert_eq!(nat.diagnostics().active_sessions, 1);
+        local.close();
+        assert!(nat.is_closed(), "closed explicitly while still held");
+        assert_eq!(nat.diagnostics().active_sessions, 0);
+        nat.new_packet(k, &[b"x"], k.source, dst, &());
+        assert_eq!(nat.diagnostics().created_sessions, 1, "a closed NAT admits nothing");
+        local.close();
+        let (nat2, table2) = local.acquire(T);
+        assert!(!Arc::ptr_eq(&nat, &nat2));
+        assert!(!Arc::ptr_eq(&table, &table2));
+        assert!(!nat2.is_closed());
+        nat2.new_packet(k, &[b"x"], k.source, dst, &());
+        assert_eq!(path.prepared.load(Ordering::SeqCst), 1, "the closed start's path is gone");
     }
 }

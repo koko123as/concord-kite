@@ -8,9 +8,10 @@
 //! - G1 the backend's UDP calls are the production backend's (`LookupOriginal(UDP, …)`, the two
 //!   recoveries, the cleanup / storage modes, `ReserveUDPReplyRedirect`, `DeleteRedirect(UDP, …)`,
 //!   `IsClosed`); an error keeps its ENOENT / EBADF / EINVAL / EEXIST / EOPNOTSUPP errno and text.
-//! - G2 `handlePacket` on the cgroup listeners: a datagram whose packet address is a cgroup
-//!   redirect address goes to `newCgroupPacket` and, bound, to the NAT (`NewPacket`); any other
-//!   datagram has no TC path here and is dropped (the TCP side's decision, cgroup_dataplane E3).
+//! - G2 `handlePacket` on the cgroup listeners (inbound_connection.go:100-111 → :125-169): a
+//!   datagram whose packet address is a cgroup redirect address goes to `newCgroupPacket` and,
+//!   bound, to the NAT (`NewPacket`); any other datagram has no TC path here and is dropped (the
+//!   TCP side's decision, cgroup_dataplane E3).
 //! - G3 each started cgroup UDP listener runs its read loop (`listener.Start` → `loopUDPIn`).
 //! - G4 a session's writer is `cgroupPacketWriter`; its close deletes the client state, releases
 //!   its TC returns (none on this path) and its cgroup redirects (CU10) with the cleanup warning.

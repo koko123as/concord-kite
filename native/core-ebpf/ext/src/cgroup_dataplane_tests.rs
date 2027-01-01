@@ -165,7 +165,8 @@ fn e5_udp_listeners_planned_and_loops_start() {
     });
     let nat = deps.nat(std::time::Duration::from_secs(60));
     assert_eq!(crate::cgroup_udp_packet::start_cgroup_udp_loops(&listeners, &deps, &nat), Ok(()));
-    // G2: a datagram without packet info, or outside the redirect prefixes, is dropped before the NAT
+    // G2 (inbound_connection.go:100-111 → :125-169): a datagram without packet info (:126-130), or
+    // outside the redirect prefixes (:102, :132-135), is dropped before the NAT
     deps.new_packet(&nat, b"x", &[], "10.0.0.2:5000".parse().unwrap());
     let info = core_ebpf_udp_nat::client_state::source_packet_info("10.9.9.9".parse().unwrap());
     deps.new_packet(&nat, b"x", &info, "10.0.0.2:5000".parse().unwrap());
@@ -244,9 +245,10 @@ fn cgroup_key(port: u16, cookie: u64) -> core_ebpf_config::udp::UdpSessionKey {
     }
 }
 
-/// A3 CU G2 — inbound_connection.go:131-135: a datagram whose packet address is a cgroup
-/// redirect address but with no cgroup backend is "not owned" and dropped before the NAT, even
-/// with a cached binding for it (the backend check comes first, :131-138).
+/// A3 CU G2 — inbound_connection.go:100-111 → :125-169, here :131-135: a datagram whose packet
+/// address is a cgroup redirect address but with no cgroup backend is "not owned" and dropped
+/// before the NAT, even with a cached binding for it (the backend check at :131-135 comes before
+/// the cached binding at :138).
 #[test]
 fn g2_redirect_address_without_backend_is_dropped() {
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
