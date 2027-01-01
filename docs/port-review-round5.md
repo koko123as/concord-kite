@@ -3917,3 +3917,29 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 ### 结论
 - **批 47 审查：过**（确认逐段读 diff 并对照上游 8fcc403）。M1/M2/M3/T1 落实；`privileged_shared_network_object` 已 `#[cfg(test)]`；D1/D2 可接受；无正确性/死锁问题。合入后预跑 jobs=all 全绿方可推 integrate/ebpf。
 - CI 与推送（确认）：合并 d578a05 → 9fdf3b4（merge 9906e72，无冲突）→ 158c9f2（merge d4e233f，无冲突），10 文件 +163/−34；本地 fmt（concordd、core-ebpf、ext rustfmt --check）通过、零 Go、无本机路径。编码2 分支在合并期间已前进到 ef971a8（CS1-CS3，不在本节范围，未合，留下一批）。预跑 run 53059665552（wip/ci/m-r25-5 @158c9f2，jobs=all）七作业全绿，VERDICT: GREEN；privileged-tc 日志 bl_prepare/jb4/sp8/se_shared_udp 四条 ok、51 passed（合并树上真跑）。**已推入** integrate/ebpf d578a05 → 158c9f2（只推一次）。下一节 §197。
+
+## §197 批 48 审查（编码2 r19-cgroup-backend d4e233f..72022a7：ef971a8 CS1–CS3 cgroup 计数样本、72022a7 PK12 bypass-mark 内核探测接入生产；基于 integrate/ebpf 158c9f2；机动线非作者审）
+
+范围（确认 `git diff 158c9f2...72022a7`）：5 文件 +208/−31（docs/cgroup-backend-plan.md、native/concordd/tests/MIGRATION.md、ext/src/diagnostics_snapshot.rs、tc/src/cgroup_prepare_prod.rs、tc/src/cgroup_prepare_prod_tests.rs）。新增单测 4 条（cs1_cgroup_counter_sample_carries_the_stat_errors、cs2_cs3_cgroup_sample_instance_follows_the_backend、pk12_bypass_marks_probe_only_a_non_empty_policy、特权 pk12_privileged_mark_probe_on_this_kernel），退役 1 条（pk12_bypass_marks_without_the_mark_probe，已登记）。快通道 run 53059601296（@ef971a8）、53059879881（@72022a7，含 concordd）VERDICT GREEN（确认 ck-cgi14）。本批不含编码1。
+
+### ef971a8 CS1–CS3 对照 8fcc403 diagnostics_snapshot.go:333-375、:485-507（确认打开）
+- CS1：上游 readStat（:360-367）失败计 0 并 `errors.Join` 进 sampleError，:375 `recordCounterSample(&diagnostics, "cgroup", backend, sampleError)`。本仓库 N11 之后 `samples.record(&mut d, "cgroup", owner, sample_error, rand_text)`，位置同在 admission 计数之后、finish 之前；available = err 为空；error 为逐行连接（用例断言 `"stat 2: …\nstat 5: …"`，与 errors.Join 的换行连接一致）；失败读仍计 0（用例断言 redirect_admission_failures=1 即另一读的 1）；instance id 26 字符对应 rand.Text()。无后端无样本（确认读 diff 与用例）。
+- CS2：CounterSampleRecorder.record（config runtime_diagnostics.rs:734-753，既有）= recordCounterSample：owner 不同或无 id 时重抽，否则沿用。一致（确认）。
+- **CS3 来源标识：Arc 地址代 Go backend 指针**。风险在于 Go 的 map 里 `owner any` 持有指针、对象不会被回收、地址不会复用；本仓库 recorder 只存 u64，若旧 reader 释放后新 reader 分配到同址，会误沿用旧 id。核实生产路径（确认读 listener.rs:319-332、diagnostics_snapshot.rs:514-522）：每次 start 成功都新建一个 ListenerDiagnostics（含新 recorder），其 view 闭包捕获本次 start 的 ListenerRuntime（含 `cgroup_stats` 的 Arc 克隆），所以同一 recorder 看到的 reader 在其整个生命周期内被自己持有、地址不可能复用；close 先 unregister 再关。结论：**可接受**（确认）。附注（推断）：生产中同一 recorder 的 owner 实际恒定，CS2「换 owner 重抽」分支只在单测可达；上游 Inbound 跨重启保留 diagnosticsCounterSources，换 backend 重抽，本仓库重启即新 recorder 新 id，对外等价。
+- `build_snapshot` 保留签名、每次一次性 recorder，仅测试与旧调用点用；生产走 `ListenerDiagnostics::diagnostics` → `build_snapshot_sampled`（持 Mutex，外层 DiagnosticsApiCache 串行，无锁嵌套问题，推断）。
+- 文档头「未接」清单同步删去 cgroup 样本（确认）。
+
+### 72022a7 PK12 对照 sing-ebpf c897f17 cgroup_mark.go:11-47、cgroup_mark_probe.go:22-110（确认打开；c897f17 与 fd2e10a 这两个文件及 cgroup_attachment.go 无差异，确认 git diff）
+- 行为：`prepare_bypass_marks_with` 直接调既有 `core_ebpf_selfbypass::cgroup_mark::prepare_cgroup_bypass_marks`（normalize → 空则返回 → 探测一次 → E.Cause 前缀），与 cgroup_mark.go:38-47 一致；单测用假探测覆盖 PK12a/b/c 与文案逐字（确认读用例）。
+- **时机**（确认）：上游 PrepareCgroup（cgroup_backend.go:152-176）顺序 validateCgroupMapCapacity → prepareCgroupNetnsFilter → prepareCgroupBypassMarks → 之后才校验 redirect、打开 cgroup、占槽、回收 hook。本仓库 prepare_cgroup_checks（tc/src/cgroup_prepare.rs:162-172）同序，探测在打开配置的 cgroup 之前。一致。
+- **挂载位置与清理**（确认读 selfbypass real.rs:380-470，本批未改）：读 /proc/thread-self/cgroup 取**调用线程**的 cgroup（不是配置的拦截 scope，与上游 :33-40 注释一致；Rust 线程固定在 OS 线程，无需 LockOSThread）；AttachPolicy::Shared（= attachCgroupProgramShared 的 multi-only，不顶替既有 owner）；connect 127.0.0.1:9（PROBE_PORT=9）；结果读完后无论成败都 `attached.close()`，错误与探测错误按 E.Errors 合并（join_probe_and_close）；attach 失败时 attach_cgroup_program 关闭 program fd 与 cgroup fd（cgroup_attach.rs:209-229），其余 hook 程序在 close 之后 drop。与上游 defer 顺序（attached.Close 先于各 program.Close）一致。探测窗口内该 cgroup 所有 connect4 都会经过探测程序，但程序恒放行、只在私有 cookie 上写结果，与上游相同（推断，依据指令与上游注释 :72-73）。
+- **失败对启动的影响**：上游 PrepareCgroup 直接返回错误 → cgroup 后端启动失败；本仓库 map_err(TcError::invalid) 返回，监听器 start 失败并回滚（确认 listener.rs:320-324）。一致。错误分类为 Invalid 是既有映射（本批未改）。**空策略不探测**：NetProxy 不配 bypass marks，生产常规路径不新增任何内核动作（确认 PK12b 用例）。
+- 特权用例：未钉时接受成功或上游 cause+not supported/helper 缺失，与上游 cgroup_mark_integration_test.go:25-36（SING_EBPF_TEST_CGROUP_MARK 未设时 nil 或 ErrNotSupported 皆可）同口径（确认）。run 53059879881 privileged-tc 中该用例 ok（确认，编码2 报告与 ck-cgi14）；走的分支未打印（推断为成功）。
+- **MIGRATION 登记**：native/concordd/tests/MIGRATION.md 新节列出退役用例、原锁定行为（临时拒绝 MARK_PROBE_NOT_PORTED，上游无此拒绝）与去向（新单测 + 特权用例），格式与前节一致（确认）。常量 MARK_PROBE_NOT_PORTED 全仓无残留引用（确认 grep 72022a7 树）。docs/cgroup-backend-plan.md 旧决定划掉并注明（确认）。
+
+### 须修项 / 待办（均不阻塞批 48）
+- R1（可选，编码2）：privileged-tc 给 pk12_privileged_mark_probe_on_this_kernel 设 `KITE_EBPF_TEST_CGROUP_MARK=required`（ubuntu-24.04-arm 6.x 内核 ≥5.12）或以 --nocapture 打印结果，把「成功」分支钉住；否则内核回退到 unsupported 也会静默通过。
+- 沿用：P1、M4、M5、T2、E1；其它 counter 源样本（:378-447）、udp.receive 未接。
+
+### 结论
+- **批 48 审查：过**（确认逐段读 diff 并对照上游）。CS1–CS3 与 recordCounterSample 一致，Arc 地址作 owner 在生产中无复用风险；PK12 探测时机、挂载（调用线程 cgroup、multi-only）、清理与失败语义与上游一致；退役用例已登记。合入后预跑 jobs=all 全绿方可推 integrate/ebpf。
