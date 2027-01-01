@@ -183,6 +183,22 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
 - 另有差异文件（未逐行核）：`monitor.go`、
   `redirect_route_*_android.go`；钉住版没有 `redirect_tethering_*_linux.go`、`redirect_route_{bypass,vpnservice}_linux.go`。
 
+## B10 UDP 回写 GSO 分组（UDP_SEGMENT）：出货核心有，按 e04d310 移植（第二十七轮 c3）
+
+- 核实（确认，读代码）：e04d310 `common/udpio/batch_offload_linux.go`（`datagramBatchOffload`，:59-138）由
+  `oob_batch_linux.go:393-424` 的 writer 持有（`disabled: disableGSO`），:486-490 每个 sendmmsg 窗口都经它发送；
+  TC 回写（`tc_connection.go:282-316` → `udp_reply_socket_pool.go:81,108-115`）与 shared/cgroup 回写（`listener.go:162`、
+  `writeUDPBatch` :353-410）都以 `udpgso.Disabled(nil)` 创建 writer——`common/udpgso/gso.go:9-13`：只有进程级
+  `SING_BOX_DISABLE_GSO` 为真时才关，即出货默认开。sing 12cf03d 的 `common/bufio/packet_batch_offload_linux.go`、`gso.go`、
+  `network/gso.go` 是 sing 通用批量写的同一算法（不含控制数据分组），ebpf 回写不走它（reply pool 仅在 udpio 创建失败时回落
+  `bufio.NewUDPConnWithoutGSO`，:113）。sing-tun 6aa3075 不涉及本回写路径。
+- 原 Rust 偏离：`tc/src/udp_oob_batch.rs` 模块头 D5「writer 不移植 batch_offload_linux.go，即 disableGSO 路径」。
+- 决定：按 e04d310 移植（G1-G11，见 udp_oob_batch.rs 模块头），D5 退役；`gso_disabled`（gso.go）一并移植。
+  参考 batch_offload_linux.go:26-138、oob_batch_linux.go:393-424/:486-490、gso.go:9-13。理由：定案 1（行为按 NetProxy 出货核心）。
+- 遗留：Rust 的 TC 回写（udp-nat `tc_packet_writer.rs`，`ReplySend::send_to` 逐包）与 shared 回写（ext `shared_udp.rs`，
+  逐包 sendmsg，review §193 / SH9 已登记）尚未接到批量 writer 上，故 GSO 分组目前只在 `OobPacketBatchWriter` 生效；
+  接线属另一项（跨 udp-nat / ext）。
+
 ## 基线切换：sing-tun 302c492 → 6aa3075、sing 36ef201 → 12cf03d（verify 第六轮，fix/baseline-6aa3075）
 
 依据：reF1nd/sing-box e04d310 go.mod:88、:92 的 replace（`reF1nd/sing v0.9.7-0.20261223121007-12cf03d6104f`、
