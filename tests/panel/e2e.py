@@ -417,6 +417,10 @@ def main():
         check(wait_for(lambda: page.locator(".dialog", has_text="不支持通配").count() > 0, 5) and page.locator(".dialog .btn", has_text="确定").is_disabled(), "settings: 共享网卡 wildcard refused (exact names, was HOTSPOT_IFACES ap+)")
         page.locator(".dialog .btn", has_text="取消").click()
         idle()
+        # S1 F1: an optional list (settings.def default "") can be cleared again; concordd takes the
+        # empty value (settings.rs validate), the dialog used to keep 确定 disabled for it
+        text_setting("网络", "绕过排除", "EBPF_LOCAL_BYPASS_EXCLUDE", "10.0.0.0/8")
+        text_setting("网络", "绕过排除", "EBPF_LOCAL_BYPASS_EXCLUDE", "")
         n0 = applies()
         toggle("网络", "IPv6", "EBPF_LOCAL_IPV6")  # was IPv6 透明代理, IPV6_TPROXY
         check(applies() > n0, "settings: EBPF_LOCAL_IPV6 regenerates the profile (was: IPV6_TPROXY restarts the core)")
