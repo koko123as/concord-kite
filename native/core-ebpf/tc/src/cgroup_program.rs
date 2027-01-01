@@ -143,6 +143,10 @@ pub struct CgroupLoadState {
     pub direct_tgid: bool,
     pub sk_storage: bool,
     pub coarse_time_supported: bool,
+    /// the initial probes of `sk_storage` / `coarse_time_supported` (cgroup_backend.go:270-271
+    /// `Probed`): the two fields above are stepped down later, the registry keeps what was probed
+    pub sk_storage_probed: bool,
+    pub coarse_time_probed: bool,
     pub socket_release_supported: bool,
     pub udp_release_observer: bool,
     pub udp_release_fallback_reason: String,

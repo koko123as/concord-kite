@@ -111,7 +111,8 @@
 //!   attachment with mechanism `cgroup` (:157-165).
 //! - C3 the local bypass rule-set scope reports a `cgroup` backend state while a cgroup backend is
 //!   published (:294-296).
-//! - The `cgroup.` selections (:103) stay absent: decision in `core_ebpf_tc::cgroup_diagnostics`.
+//! - C4 (M5, c1 r27) the cgroup backend's selections (`core_ebpf_tc::cgroup_diagnostics` CD7–CD9)
+//!   are added under `cgroup.` before the closed check (:103); a closed or absent backend has none.
 //!
 //! The cgroup counter sample (diagnostics_snapshot.go:333-375, recordCounterSample :491-507):
 //! - CS1 with a published cgroup backend one `cgroup` sample is appended after the admission
@@ -130,7 +131,6 @@
 //!   `fakeip_icmp`.
 //!
 //! Not wired yet (left at their zero value until their owners report them):
-//! - the `cgroup.` selections (:103; decision in `core_ebpf_tc::cgroup_diagnostics`);
 //! - the last error from the warning limiters (:170-204);
 //! - the kernel-runtime owners (S10, [`OWNERS_NOT_WIRED`]).
 
@@ -335,6 +335,10 @@ pub fn apply_cgroup_diagnostics(
     cgroup: Option<&CgroupDiagnostics>,
     attachments: &mut Vec<EbpfAttachmentDiagnostics>,
 ) {
+    // C4: diagnostics_snapshot.go:102-103, before `if !cgroup.Closed`
+    if let Some(c) = cgroup {
+        append_backend_selections(&mut d.selections, "cgroup.", &c.selections);
+    }
     let Some(c) = cgroup.filter(|c| !c.closed) else { return };
     d.local.cgroup_attach_mode = c.attach_mode.clone();
     d.udp.cleanup_mode = c.udp.cleanup_mode.clone();
@@ -959,7 +963,40 @@ mod tests {
                 release_program: "sb_ebpf_rel_notify".into(),
                 ..Default::default()
             },
+            selections: Default::default(),
         }
+    }
+
+    /// C4 — diagnostics_snapshot.go:102-103, :472-484: the cgroup backend's selections under
+    /// `cgroup.`, whatever the local data plane; none from a closed backend (Go's nil selections).
+    #[test]
+    fn c4_cgroup_selections_are_prefixed() {
+        let mut running = running_cgroup();
+        let mut attachment =
+            core_ebpf_selfbypass::selection::BackendSelection { requested: "bpf_link".into(), ..Default::default() };
+        attachment.reject_text("bpf_link", "attach", "bpf_link_unavailable", Some("EINVAL"));
+        attachment.activate("prog_attach_multi", "attach");
+        running.selections.insert("cgroup_attachment".into(), attachment);
+        running.selections.insert(
+            "recovery_consume".into(),
+            core_ebpf_selfbypass::selection::selected_backend("lookup_and_delete", "lookup_only", "operation", true),
+        );
+        for local in [DataPlaneKind::Cgroup, DataPlaneKind::SocketAssign] {
+            let view = RuntimeView { cgroup: Some(running.clone()), ..Default::default() };
+            let d = build_snapshot(&spec(local, DataPlaneKind::Disabled), "", view);
+            assert_eq!(
+                d.selections.keys().collect::<Vec<_>>(),
+                ["cgroup.cgroup_attachment", "cgroup.recovery_consume"]
+            );
+            let a = &d.selections["cgroup.cgroup_attachment"];
+            assert_eq!((a.selected.as_str(), a.verified), ("prog_attach_multi", true));
+            assert_eq!(a.fallback_attempts[0].detail, "EINVAL");
+            assert_eq!(d.selections["cgroup.recovery_consume"].selected, "lookup_only");
+        }
+        let closed = CgroupDiagnostics { closed: true, selections: Default::default(), ..running };
+        let s = spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled);
+        let d = build_snapshot(&s, "", RuntimeView { cgroup: Some(closed), ..Default::default() });
+        assert!(d.selections.is_empty());
     }
 
     /// C1, C2 — diagnostics_snapshot.go:102-118, :157-165: a running cgroup backend makes a local
