@@ -4391,3 +4391,17 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 
 ### 结论
 - **5ac5305：过，无须修；7ceabc8：过，不 revert**（确认）→ 以分支头 7ceabc8 并入批 62（预跑 jobs=all，含 concordd / core 作业，c3 快通道未跑）。
+
+## §214 审查：c2 S1 接口/按钮全量扫（origin/wip/feat/r28-s1 @29854fd，F1–F4 + docs/interface-sweep.md + device-check §8a）（第二十八轮机动线，非作者审）
+范围：相对 6d0b7a7 九个提交；9 文件 +263/−11（panel 4 页、concordd 测试替身 2 个、tests/panel/e2e.py、docs 2 个），无 Rust 生产代码 / Cargo 改动。作者 run 53135850931（core,concordd,panel,build）GREEN（据 queue/c2.md；批前预跑 jobs=all 复验）。
+
+- F1 8a78dcc（tools.tsx `optional(...)`）：只放行空值，非空仍走原正则；对应键（EBPF_LOCAL/SHARED_BYPASS_EXCLUDE、*_BYPASS_PORT(_RANGE)、SHARED_INCLUDE/EXCLUDE_SOURCE_CIDR/MAC、EBPF_SHARED_INTERFACE）在 settings.rs validate_kite 的 Cidrs/Ports/PortRanges/Macs/IfNames 分支对空串 `split_whitespace().all(..)` 为真（确认读 :229-266）。清空 EBPF_SHARED_INTERFACE 而共享开启时的合法性由后端 validate_ebpf 在应用时裁决，前端不重复（推断可接受）。
+- F2 cb86ce9（dashboard 更新）：与 profiles 页 `applyToast` 同判 `applyFailed(r.apply)`；stub `apply.fail` 旗标 + e2e 断言 `.banner.error` 含「生成配置失败」（确认）。
+- F3 4da8453/469c054/29854fd（proxies 组延迟）：`CoreError` 504/408 → 全员记超时，其余仍 toast；MockController 对 AUTO 组恒回 504「get delay: all proxies timeout」；e2e 全局 4xx/5xx 白名单只豁免 `/group/AUTO/delay` 的 504（确认）。备注（非阻塞）：替身里 AUTO 组延迟从此恒 504，以后若有用例要测 AUTO 组的成功延迟需另选组。
+- F4 9610df9（自定义规则目标）：`a=groups` 失败（groups 为空）时改输入框，校验非空且不含逗号，编辑时回填原目标；e2e 以 page.route 造坏 JSON 覆盖（确认）。
+- docs/interface-sweep.md：82 行矩阵，结论逐条标确认/推断，文件:行引用抽查 api.rs 路由表、settings.rs 对得上（确认抽查）；device-check §8a S1-1…S1-17 为待上机清单（无真机结果，正确标注）。
+- 待定 P1/P2：用户已于 20:27 定（P1 按 NetProxy 逻辑处理 DNS_UPSTREAMS 清空；P2 给 EBPF_UDP_FRAGMENT / EBPF_FAKEIP_ICMP 加面板控件），由 c2 另推，不在本批。
+- 规则：零 Go、无本机路径、无删测试；测试替身改动只加分支不改原有行为（确认）。
+
+### 结论
+- **04e1463…29854fd：过，无须修**（确认）→ 以分支头 29854fd 并入批 63（预跑 jobs=all）。
