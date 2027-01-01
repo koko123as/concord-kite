@@ -4412,3 +4412,15 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 批 63：9d25c3a → ff70426（`merge: wip/feat/r28-s1 (29854fd) into batch63`，无冲突）。预跑 wip/ci/m-r28-6 jobs=all，run 53139130212 GREEN。推送 9d25c3a → ff70426。
 - 三批均无 Cargo 依赖改动，0005 补丁 Cargo.lock 段无需同步（core 作业绿即证）。
 - integrate/ebpf 自身 run：a0fd643 的 53141154206 与 9d25c3a 的 53142009645 被并发组取消（后一次推送所致），覆盖三批的是 ff70426 的 run 53142077658。
+
+## §215 批 64 审查：c1 SelfBypass owner RuntimeResources（K7）（origin/wip/feat/r28-c1b @007e2b5）（第二十八轮机动线，非作者审）
+范围：相对 2efa0c0（已随批 61 合入）三个提交 d10f424（selfbypass 暴露 runtime fds）、963f9ad（tc SB1–SB3）、007e2b5（ext K7）；8 文件 +254/−6，无依赖改动。上游（确认打开）：sing-ebpf 57b271b runtime_resources.go:134-145、map_occupancy.go:123-127（selfBypassMapMetadata = runtime + admissionCritical + socket metadata）、self_bypass.go:59、:1039-1092、:1736-1766；sing-box e04d310 diagnostics_api.go:85。作者 run 53140616880（core-ebpf,ext,privileged-tc）GREEN（ck-cgi14 复查，确认）。
+
+- `with_runtime_fds`：在 SelfBypass 读锁下给出 programs（每个持有的 cgroup link 的程序 fd）、sockets、storage，nil = −1；`KernelRuntimeOwner for SelfBypass` 在同一闭包内按 fd 读 info（`BorrowedFd::borrow_raw` 的 SAFETY 依据是读锁期间 fd 不关，成立）（确认）。
+- 元数据：sockets = `SELF_BYPASS`，storage = `RUNTIME`（:140-143）；−1 跳过对应 Go nil（:34-36、:48-50）（确认）。
+- ext K7：有 self_bypass 即 wired，扫描时于其自身锁下读（与 cgroup K5 同模式，对应 Go 锁外调 RuntimeResources）（确认）。process_tracker 分支未动（留 c3b）。
+- 决定（程序随 link 保存）：Go `closeHooks` 在全部 link 关完前保留 programs（:1742-1763），本移植 link 关闭成功即丢其程序，部分失败关闭后只报仍持有 link 的程序。参考 + 理由写明（无独立 program 槽；窗口仅在 legacy detach 失败重试期间）；影响只是诊断里程序条目少于 Go（推断不可观测于常规路径），可接受。
+- 单测 SB1–SB3（SB3 特权真建 map）、selfbypass SB1、ext K7，均注上游行号（确认）。零 Go、无本机路径、无删测试（确认）。
+
+### 结论
+- **d10f424 / 963f9ad / 007e2b5：过，无须修**（确认）→ 并入批 64（预跑 jobs=all）。
