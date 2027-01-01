@@ -200,3 +200,103 @@ fn s4_active_registration_cleanup_unregisters() {
     cleanup.expect("active registration has a cleanup")();
     assert_eq!(*r.log.lock().unwrap(), vec!["register true".to_string(), "unregister 42".to_string()]);
 }
+
+fn loopback_receiver() -> (UdpSocket, SocketAddr) {
+    let r = UdpSocket::bind("127.0.0.1:0").unwrap();
+    r.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+    let a = r.local_addr().unwrap();
+    (r, a)
+}
+
+/// P1/P2/P4 — udp_reply_socket_pool_test.go:82-121 `TestUDPReplyBatchWriterRespectsGSOPolicy`
+/// (udp_reply_socket_pool.go:108-116): the writer keeps its GSO policy and a two-packet batch
+/// reaches the receiver with either policy.
+#[test]
+fn test_udp_reply_batch_writer_respects_gso_policy() {
+    let (receiver, target) = loopback_receiver();
+    for disabled in [false, true] {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let writer = UdpReplyBatchSocket::new(socket, false, disabled);
+        assert_eq!(writer.disable_gso(), disabled, "reply batch writer GSO policy lost");
+        writer
+            .write_packet_batch(&[b"batch-a", b"batch-b"], &[target, target])
+            .unwrap_or_else(|e| panic!("WritePacketBatch(disabled={disabled}): {}", e.text()));
+        let mut received = std::collections::BTreeSet::new();
+        let mut packet = [0u8; 32];
+        for _ in 0..2 {
+            let (n, _) = receiver.recv_from(&mut packet).unwrap();
+            received.insert(packet[..n].to_vec());
+        }
+        assert!(received.contains(&b"batch-a"[..]) && received.contains(&b"batch-b"[..]), "{received:?}");
+    }
+}
+
+/// P1 — udp_reply_socket_pool_test.go:123-159 `TestUDPReplySocketPoolRespectsGlobalGSODisable`
+/// (udp_reply_socket_pool.go:81, common/udpgso/gso.go:9-13): the pool's entry follows the
+/// process-wide `SING_BOX_DISABLE_GSO`, checked in a child test process per value (the variable
+/// is read once per process).
+#[test]
+fn test_udp_reply_socket_pool_respects_global_gso_disable() {
+    use core_ebpf_udp_nat::reply_socket_pool::UdpReplySocketPool;
+    const CHILD_ENV: &str = "KITE_TEST_EBPF_REPLY_GSO_CHILD";
+    let name = concat!("udp_reply_socket::tests::", "test_udp_reply_socket_pool_respects_global_gso_disable");
+    if let Ok(mode) = std::env::var(CHILD_ENV) {
+        let pool = UdpReplySocketPool::<UdpReplyBatchSocket>::default();
+        let lease = pool
+            .get(a("203.0.113.2:53"), |s| {
+                Ok((UdpReplyBatchSocket::for_source(UdpSocket::bind("127.0.0.1:0")?, s), None))
+            })
+            .unwrap();
+        let want = mode == "true";
+        let got = lease.value().socket().expect("open entry").disable_gso();
+        drop(lease);
+        pool.close();
+        assert_eq!(got, want, "pool reply batch writer GSO disabled (SING_BOX_DISABLE_GSO={mode:?})");
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    for mode in ["false", "true"] {
+        let out = std::process::Command::new(&exe)
+            .args([name, "--exact", "--test-threads=1"])
+            .env("SING_BOX_DISABLE_GSO", mode)
+            .env(CHILD_ENV, mode)
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "global SING_BOX_DISABLE_GSO={mode} check failed\n{text}");
+        // the filter must have run the child: exactly one test passed
+        assert!(text.contains("1 passed"), "child did not run {name}\n{text}");
+    }
+}
+
+/// P1 — udp_reply_socket_pool.go:81: `for_source` takes the process-wide policy
+/// (`udpgso.Disabled(nil)`).
+#[test]
+fn p1_for_source_takes_global_policy() {
+    let s = UdpReplyBatchSocket::for_source(UdpSocket::bind("127.0.0.1:0").unwrap(), a("127.0.0.1:53"));
+    assert_eq!(s.disable_gso(), crate::udp_oob_batch::gso_disabled(None));
+}
+
+/// P3 — tc_connection.go:246-248: a single reply goes out of the same socket (and the borrowed
+/// view does not close it: a second send still works).
+#[test]
+fn p3_send_to_keeps_socket_open() {
+    let (receiver, target) = loopback_receiver();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = socket.local_addr().unwrap();
+    let s = UdpReplyBatchSocket::new(socket, false, true);
+    for payload in [&b"one"[..], b"two"] {
+        s.send_to(payload, target).unwrap();
+        let mut buf = [0u8; 16];
+        let (n, src) = receiver.recv_from(&mut buf).unwrap();
+        assert_eq!((&buf[..n], src), (payload, from));
+    }
+}
+
+/// P4 — oob_batch_linux.go:430-436: mismatched lengths are `os.ErrInvalid`, nothing sent.
+#[test]
+fn p4_write_packet_batch_invalid() {
+    let s = UdpReplyBatchSocket::new(UdpSocket::bind("127.0.0.1:0").unwrap(), false, false);
+    let e = s.write_packet_batch(&[b"x"], &[]).unwrap_err();
+    assert!(e.invalid);
+}

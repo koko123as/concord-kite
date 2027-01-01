@@ -249,9 +249,30 @@ struct Send {
     v6: bool,
     results: Mutex<VecDeque<io::Result<()>>>,
     sent: Mutex<Vec<(Vec<u8>, Vec<u8>, SocketAddr, IpAddr)>>,
+    /// answer `send_batch` itself (the ext batch writer): record the group, report one too-large drop
+    batch_writer: bool,
+    batches: Mutex<Vec<(usize, SocketAddr, Vec<Vec<u8>>)>>,
 }
 
 impl CgroupListenerSend for Send {
+    fn send_batch(
+        &self,
+        payloads: &[&[u8]],
+        packet_infos: &[&[u8]],
+        client: SocketAddr,
+        sources: &[IpAddr],
+    ) -> (WriteDrops, Option<WriteError>) {
+        if !self.batch_writer {
+            return crate::shared_packet::write_group_per_packet(
+                &mut |p, i, s| self.send_msg(p, i, client, s),
+                payloads,
+                packet_infos,
+                sources,
+            );
+        }
+        self.batches.lock().unwrap().push((payloads.len(), client, packet_infos.iter().map(|i| i.to_vec()).collect()));
+        (WriteDrops { too_large: 1, ..Default::default() }, None)
+    }
     fn send_msg(&self, payload: &[u8], info: &[u8], client: SocketAddr, source: IpAddr) -> Option<io::Result<()>> {
         if (source.is_ipv4() && !self.v4) || (source.is_ipv6() && !self.v6) {
             return None;
@@ -453,4 +474,20 @@ fn cu10_delete_redirects() {
         sweeps.set(sweeps.get() + 1)
     });
     assert_eq!(sweeps.get(), 2);
+}
+
+/// CU9 — cgroup_packet_writer.go:60-91; listener.go:372-397, :386-388: the family's group is one
+/// `send_batch` (the listener's batch writer) with each packet's packet info; its drops come
+/// before the rejection.
+#[test]
+fn cu9_each_family_is_one_send_batch() {
+    let t =
+        writer(Fake::new("socket_release", "lru"), Send { v4: true, batch_writer: true, ..Default::default() }, true);
+    let d = drops(t.w.write_batch(&[(b"a", sa("1.1.1.1:53")), (b"b", sa("9.9.9.9:1")), (b"c", sa("1.1.1.1:53"))]));
+    assert_eq!((d.too_large, d.rejected), (1, 1));
+    let batches = t.send.batches.lock().unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!((batches[0].0, batches[0].1), (2, sa("10.0.0.2:5000")));
+    assert_eq!(batches[0].2[0], batches[0].2[1], "same token, same packet info");
+    assert!(t.send.sent.lock().unwrap().is_empty());
 }

@@ -54,7 +54,9 @@ use core_ebpf_udp_nat::cgroup_packet::{
     CgroupUdpOriginals, CgroupUdpWarning,
 };
 use core_ebpf_udp_nat::client_state::OriginalDestination as NatOriginal;
-use core_ebpf_udp_nat::service::{NewSession, OnClose, Prepared, UdpNatPacketHandler, UdpNatService};
+use core_ebpf_udp_nat::service::{
+    NewSession, OnClose, Prepared, UdpNatPacketHandler, UdpNatService, WriteDrops, WriteError,
+};
 
 use crate::cgroup_dataplane::{is_cgroup_redirect_address, CgroupListeners, CurrentCgroupBackend, ProdCgroupBackend};
 use crate::process_owner::FlowOwners;
@@ -119,6 +121,19 @@ impl CgroupListenerSend for ListenerSend {
         let listener = if source.is_ipv6() { set.udp6.as_ref() } else { set.udp4.as_ref() }?;
         let fd = listener.socket()?.as_raw_fd();
         Some(send_msg(fd, payload, packet_info, client))
+    }
+
+    /// listener.go:372-397 `writeGroup` under the set's lock (the listener's OOB batch writer with
+    /// GSO, [`crate::shared_udp::listener_set_send_batch`]).
+    fn send_batch(
+        &self,
+        payloads: &[&[u8]],
+        packet_infos: &[&[u8]],
+        client: SocketAddr,
+        sources: &[IpAddr],
+    ) -> (WriteDrops, Option<WriteError>) {
+        let set = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shared_udp::listener_set_send_batch(&set, payloads, packet_infos, client, sources)
     }
 }
 

@@ -403,3 +403,81 @@ fn sue8_oob_batch_takes_ownership_per_datagram() {
     assert_eq!(d.table.count(), 1);
     nat.close();
 }
+
+/// A started UDP listener for SU-E9: a loopback socket, with or without its batch writer.
+struct BatchListener {
+    fd: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
+    writer: Option<OobPacketBatchWriter>,
+}
+
+impl BatchListener {
+    fn open(with_writer: bool) -> (Self, SocketAddr) {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = socket.local_addr().unwrap();
+        let fd = std::sync::Arc::new(std::os::fd::OwnedFd::from(socket));
+        let writer = with_writer.then(|| OobPacketBatchWriter::new(fd.clone(), false, false));
+        (BatchListener { fd: Some(fd), writer }, local)
+    }
+}
+
+impl UdpBatchListener for BatchListener {
+    fn batch_writer(&self) -> Option<&OobPacketBatchWriter> {
+        self.writer.as_ref()
+    }
+    fn socket_fd(&self) -> Option<i32> {
+        self.fd.as_ref().map(|f| f.as_raw_fd())
+    }
+}
+
+fn client_receiver() -> (std::net::UdpSocket, SocketAddr) {
+    let r = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    r.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+    let a = r.local_addr().unwrap();
+    (r, a)
+}
+
+/// SU-E9 — listener.go:372-397, :386-388 (batch writer) and :389-396 (per packet): the group
+/// reaches the client from the listener's socket in order, equal segments then a short tail
+/// (the shape the UDP_SEGMENT offload merges), with either branch.
+#[test]
+fn su_e9_listener_set_send_batch_both_branches() {
+    let (receiver, client) = client_receiver();
+    for with_writer in [true, false] {
+        let (listener, from) = BatchListener::open(with_writer);
+        let mut set: InternalListenerSet<BatchListener> = InternalListenerSet::default();
+        set.udp4 = Some(listener);
+        let (a, b, tail) = (vec![1u8; 100], vec![2u8; 100], vec![3u8; 30]);
+        let payloads: [&[u8]; 3] = [&a, &b, &tail];
+        let infos: [&[u8]; 3] = [&[]; 3];
+        let sources = [addr("127.0.0.1:0").ip(); 3];
+        let (drops, fatal) = listener_set_send_batch(&set, &payloads, &infos, client, &sources);
+        assert_eq!(drops, WriteDrops::default());
+        assert!(fatal.is_none(), "{fatal:?}");
+        let mut buf = [0u8; 256];
+        for want in payloads {
+            let (n, src) = receiver.recv_from(&mut buf).unwrap();
+            assert_eq!((&buf[..n], src), (want, from), "with_writer={with_writer}");
+        }
+    }
+}
+
+/// SU-E9 — listener.go:382-384: no open listener of the group's family fails the group; an
+/// empty group sends nothing.
+#[test]
+fn su_e9_listener_set_send_batch_family_unavailable() {
+    let (_receiver, client) = client_receiver();
+    let (listener, _) = BatchListener::open(true);
+    let mut set: InternalListenerSet<BatchListener> = InternalListenerSet::default();
+    set.udp4 = Some(listener);
+    let v6 = [addr("[fd00::1]:0").ip()];
+    let (d, f) = listener_set_send_batch(&set, &[b"x"], &[&[]], client, &v6);
+    assert_eq!(d, WriteDrops::default());
+    assert!(matches!(f, Some(WriteError::Fatal(e)) if e.to_string() == ERR_BATCH_FAMILY_UNAVAILABLE));
+    // a closed listener (no socket) is unavailable too
+    set.udp4.as_mut().unwrap().fd = None;
+    let v4 = [addr("127.0.0.1:0").ip()];
+    let (_, f) = listener_set_send_batch(&set, &[b"x"], &[&[]], client, &v4);
+    assert!(matches!(f, Some(WriteError::Fatal(e)) if e.to_string() == ERR_BATCH_FAMILY_UNAVAILABLE));
+    let (d, f) = listener_set_send_batch(&set, &[], &[], client, &[]);
+    assert!(d == WriteDrops::default() && f.is_none());
+}

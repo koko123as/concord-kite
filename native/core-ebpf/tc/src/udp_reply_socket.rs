@@ -14,11 +14,21 @@
 //! | S2 | `RegisterSocket` is called for every socket (its own `needs_userspace_registration` decides inside); an error closes the socket and is `register TC eBPF UDP reply socket: <cause>` | :433-441 |
 //! | S3 | an inactive registration (cookie 0) gives no cleanup | :442 |
 //! | S4 | an active one gives a cleanup that unregisters its cookie once, ignoring the error | :442-444 |
+//! | P1 | the pool entry carries the reply batch writer `newUDPReplyBatchWriter(socket, source.Addr().Is6(), udpgso.Disabled(nil))`: the OOB sender (no control data), its UDP_SEGMENT offload on unless `SING_BOX_DISABLE_GSO` is set ([`UdpReplyBatchSocket::for_source`]) | udp_reply_socket_pool.go:78-87, 108-116; common/udpgso/gso.go:9-13 |
+//! | P2 | the writer keeps the GSO policy it was built with (`N.IsGSODisabled(writer)`) | udp_reply_socket_pool.go:108-110; common/udpio/oob_batch_linux.go:426-428 |
+//! | P3 | a single reply is `entry.conn.WriteToUDPAddrPort` on the same socket | tc_connection.go:246-248 |
+//! | P4 | a batch is `entry.writer.WritePacketBatch` (sendmmsg with the offload; drops and the fatal error as the OOB writer reports them) | tc_connection.go:310; common/udpio/oob_batch_linux.go:526-529 |
+//!
+//! Decision (确认, reading udp_reply_socket_pool.go:108-116): the Go fallback to sing's
+//! `bufio` writer only runs when `udpio.NewOOBPacketBatchWriterWithOptions` cannot reach the
+//! raw descriptor; a Rust `UdpSocket` always has one, so the fallback has no Rust counterpart.
 //!
 //! Decision (推断): the socket stays blocking. Go's is non-blocking under its netpoller, so a
 //! `WriteToUDPAddrPort` waits for room exactly as a blocking `sendto` does; no deadline is set
 //! on it upstream.
 
+use std::io;
+use std::mem::ManuallyDrop;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -28,6 +38,7 @@ use core_ebpf_selfbypass::{RawSock, SocketRegistry};
 
 use crate::delivery_prod::TcNamespace;
 use crate::error::KernelError;
+use crate::udp_oob_batch::{gso_disabled, BatchWriteError, OobPacketBatchWriter};
 use crate::TcError;
 
 /// sing-box `C.UDPSocketBufferSize` (constant/network.go:8)
@@ -225,6 +236,47 @@ pub fn register_reply_socket<R: SocketRegistry + ?Sized + 'static>(
         let _ = registry.unregister_cookie(cookie);
     });
     Ok((socket, Some(cleanup)))
+}
+
+/// P1-P4: a pooled reply socket with its batch writer (`udpReplySocketEntry{conn, writer}`,
+/// udp_reply_socket_pool.go:28-32). The writer shares the socket's descriptor, as Go's
+/// `syscall.RawConn` does; the descriptor closes when the entry is dropped.
+#[derive(Debug)]
+pub struct UdpReplyBatchSocket {
+    fd: Arc<OwnedFd>,
+    writer: OobPacketBatchWriter,
+}
+
+impl UdpReplyBatchSocket {
+    /// P1/P2: udp_reply_socket_pool.go:108-116 `newUDPReplyBatchWriter(socket, ipv6, disableGSO)`.
+    pub fn new(socket: UdpSocket, ipv6: bool, disable_gso: bool) -> Self {
+        let fd = Arc::new(OwnedFd::from(socket));
+        let writer = OobPacketBatchWriter::new(fd.clone(), ipv6, disable_gso);
+        Self { fd, writer }
+    }
+
+    /// P1: udp_reply_socket_pool.go:81 `newUDPReplyBatchWriter(socket, source.Addr().Is6(),
+    /// udpgso.Disabled(nil))`.
+    pub fn for_source(socket: UdpSocket, source: SocketAddr) -> Self {
+        Self::new(socket, source.is_ipv6(), gso_disabled(None))
+    }
+
+    /// P2: `N.IsGSODisabled(entry.writer)` (oob_batch_linux.go:426-428).
+    pub fn disable_gso(&self) -> bool {
+        self.writer.disable_gso()
+    }
+
+    /// P3: tc_connection.go:246 `entry.conn.WriteToUDPAddrPort`.
+    pub fn send_to(&self, data: &[u8], destination: SocketAddr) -> io::Result<()> {
+        // SAFETY: a borrowed view of the entry's descriptor; ManuallyDrop keeps it from closing it.
+        let socket = ManuallyDrop::new(unsafe { UdpSocket::from_raw_fd(self.fd.as_raw_fd()) });
+        socket.send_to(data, destination).map(|_| ())
+    }
+
+    /// P4: tc_connection.go:310 `entry.writer.WritePacketBatch` (oob_batch_linux.go:526-529).
+    pub fn write_packet_batch(&self, buffers: &[&[u8]], destinations: &[SocketAddr]) -> Result<(), BatchWriteError> {
+        self.writer.write_oob_packet_batch(buffers, &[], destinations)
+    }
 }
 
 #[cfg(test)]
