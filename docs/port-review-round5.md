@@ -4748,3 +4748,12 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - CI（确认）：run 53184861892（1fe0953）**GREEN**。
 ### 结论
 - **1fe0953：可合**（确认）。
+
+## §248 审查：内核能力检查的启动错误写出失败项（origin/fix/audit-probe-text @4a27c17，基于 4f7dcae）（非作者审）
+- 上游核对（确认）：sing-ebpf 57b271b `internal/core/kernel_probe_plan.go:195-203` RequiredError 按 Findings 顺序取第一个 Required 且 FAIL/UNKNOWN 的项，`fmt.Errorf("eBPF capability %s: %s (%s)", Status, Feature, Detail)`；状态字面 `:33-36` 为 PASS/WARN/FAIL/UNKNOWN。sing-box e04d310 `protocol/ebpf/lifecycle_start.go:555-560` 探测出错与 RequiredError 都 `E.Cause(err, "probe eBPF kernel capabilities")`。本分支 `required_error` 与之逐字一致（筛选条件、顺序、格式、前缀 `probe eBPF kernel capabilities: `）。
+- 行为（确认）：无 Required 问题时仍 Ok；probe 自身出错路径不变（旧单测 `kernel_check_fails_on_required_issue_only` 的 `no bpf` 断言、`starts_with` 断言仍成立，未改旧测试）。Performance 级 FAIL、Required 级 WARN 不触发，与上游一致。
+- 消费方（确认，全仓 grep）：除 CHANGELOG 和 docs/device-check.md 的历史记录外，无代码 / 面板 / golden 解析旧文本 `required failure(s)`；`required_failures()` 等计数方法仍留给诊断，不是死代码问题。
+- 测试（确认，读码）：`kernel_check_error_names_the_first_required_finding` 两例（FAIL 先于后面的 UNKNOWN、跳过 Pass/Performance/WARN），注上游 文件:行号。
+- CI（确认）：run 53185123787（4a27c17）**GREEN**。
+### 结论
+- **4a27c17：可合**（确认）。
