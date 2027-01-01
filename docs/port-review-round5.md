@@ -4652,3 +4652,11 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 依赖：CHANGELOG 的 RESERVED6 一行对应 2f98e2a，已随批 72（3c50ffb）推入 integrate，本分支可入下一批（确认）。与 3c50ffb merge-tree 无冲突（确认）。
 ### 结论
 - **3790f9f：过**（确认）→ 入批 73（纯文档，不是发版；版本号 / tag 仍等用户点头）。
+
+## §237 审查：c2 ⑤a 无引用访问器清理（origin/wip/feat/r30-c2-accessors @12dd77c = 774ced6 + 12dd77c，基于 cb74707）（非作者审，与预跑 run 53162692739 并行）
+- 774ced6（确认）：删 `Insn::raw_insn`（asm/insn.rs）、`decisions_for`（config/ruleset.rs，`Decision` 导入移进 tests 模块，非测试代码不再用）、`EbpfMapDiagnostics::known_entries`（config/runtime_diagnostics.rs）、`InboundLifecycle::with_resources`（runtime-core/cleanup.rs）、`ProdCgroupAttachOps::link_fd`（tc/cgroup_attach_prod.rs）。全仓（含 ext、core-patches、xtask、docs 除审查文档）grep 零引用；删后各文件原导入仍有他用（AsRawFd 15 处、Mutex 9 处、RawInsn 多处），无新增 unused 告警（推断，以预跑 clippy 为准）。
+- 12dd77c（确认）：删 tc/src/flow.rs（TcFlowTarget / TcNetwork）与 lib.rs 的 `pub mod flow` 及文档行，Cargo.toml 注释去掉「see `flow`」。零引用（TcNetworkInfo 是 tc_diagnostics 的别的类型，不受影响）。模块文档里描述的 ext tc_conn 接法已由 ext 自己实现，不再需要此中间记录（推断）。
+- 保留 `set_delivery_interface`（确认正确）：对应 sing-ebpf 57b271b `api.go:452 TCBackend.SetDeliveryInterface` 公共 API，按定案对齐上游保留。
+- 范围：release.yml:184/:484 过时注释留给 c1 ⑤b，避免同文件两线（确认与队列一致）。
+### 结论
+- **774ced6 / 12dd77c：过**（确认），预跑 run 53162692739 GREEN 后入批 73；RED 则在本分支加提交修。
