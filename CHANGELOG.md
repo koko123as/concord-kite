@@ -1,5 +1,41 @@
 # Changelog
 
+## 下一版（草稿，版本号与日期待定，未发版）
+
+> 发版准备草稿（wip）：module.prop / update.json 仍是 r9-fix3，版本号等用户点头后再改，步骤见 `docs/release-prep.md`。
+> 发版前还要：原挡发版项（默认 TCP+UDP + socket_assign 下 eBPF 入站的 UDP NAT / reply sweeper）已修（批 69），待模拟器 / 真机确认；真机按 `docs/device-check.md` §8a（S1-1…S1-22）点按。
+> 以下全部未在真机验证。
+
+### 架构
+- **eBPF 数据面对齐 NetProxy 出货核心**（reF1nd/sing-box e04d310 + sing-ebpf 57b271b，宿主 NetProxy dfa07887）：核心里的 eBPF 入站（`native/core-ebpf`，Rust 移植，仓库内不含 Go）按 sing-box 的 `ebpf` 入站字段工作，分本机（local）与共享 / 热点（shared）两条路径；本机接管方式 `EBPF_LOCAL_DATA_PLANE`（默认 `socket_assign`，可选 `cgroup`）；共享路径 `EBPF_SHARED_DATA_PLANE`（默认关；默认 `socket_assign`，可选 `packet_rewrite`）。不再有 TProxy 端口、iptables / ip6tables 辅助规则和按网卡拦截。
+- 核心异常退出后 concordd 只记录（service.log、run/last_error），不再自动重启、不再替核心清理 eBPF；遗留由下次启动的 eBPF 入站回收（NetProxy 同样只上报）。
+- eBPF 入站的 UDP：默认 TCP+UDP + `socket_assign` 下接上回包套接字池的定时清理（sing-box `lifecycle_start.go:258-260` 的 reply sweeper），以前这一步未接线会让默认配置启动失败；关闭顺序照 `lifecycle_close.go:129-135`（NAT → 清理器 → 套接字池）。
+- FakeIP ICMP「本机回应」（`EBPF_FAKEIP_ICMP=reply`）可用：本机 TC 路径与共享 `packet_rewrite` 路径都加载 ICMP echo 回应程序（照 sing-ebpf `tc_icmp_echo_reply.go`、`shared_network_backend.go`），诊断里能看到回应程序状态；以前选它会让 eBPF 入站启动失败。
+- 绕过网段 kite-bypass 不再含 `::ffff:0:0/96`、`64:ff9b::/96`：eBPF 入站按 sing-ebpf `policy.go:169-171` 把 /96 的 IPv4 映射前缀还原成 IPv4，前者等于 `0.0.0.0/0`，会让本机与共享的 IPv4 全部绕过核心；后者会让 NAT64 合成地址（纯 IPv6 网络上的 IPv4 站点）直连。
+
+### 启动、应用配置
+- 核心起来但有入站监听（listener）没起来时按失败处理（照 NetProxy `lifecycle.go:247-251`）：`service start` 报启动失败、停掉核心、写 `run/last_error`，不记为可用配置；面板 / concordd 的应用、重载、回滚在核心回 2xx 后再读核心日志（最多 16 KiB），发现监听没起就按 REJECTED / ERROR 报告并放回原来运行中的配置。
+
+### 设置（schema 5 → 6）
+- 升级时自动迁移，只补键、改名，不改你的值：`DNS_HIJACK` → `EBPF_LOCAL_DNS_MODE` / `EBPF_SHARED_DNS_MODE`；`EBPF_DIRECT_CN` → `EBPF_LOCAL_BYPASS_CN` / `EBPF_SHARED_BYPASS_CN`（原严格 / 宽松两档都迁为开）；`EBPF_LOCAL_PLANE` → `EBPF_LOCAL_DATA_PLANE`（tc → socket_assign）；`HOTSPOT_IFACES` → `EBPF_SHARED_INTERFACE`（通配词展开为固定网卡列表）；`WIFI_DIRECT_SSIDS` → `WIFI_BLACKLIST`（有名单时 `WIFI_POLICY_ENABLED=1`）。新装默认照 NetProxy `android.json`。
+- 新增：`ROOT_POLICY`（default / include / exclude，Root 用户是否经代理）、Wi-Fi 策略五键、`EBPF_UDP_FRAGMENT`、`EBPF_FAKEIP_ICMP` 等 sing-box 字段对应的键；写入前按 NetProxy 的校验规则检查，拒绝文本与 NetProxy 一致；保存前先生成并用核心检查候选配置。
+- 退役（行保留、值不动、被忽略，迁移日志各记一行 INFO）：`TPROXY_PORT`、`BLOCK_IPV6`、`FAIL_MODE`、`WATCHDOG`、`WATCHDOG_MAX`、`TPROXY_MARK`、`ROUTE_TABLE`、`RULE_PREF`、`EBPF_STEER_MARK`、`EBPF_ROUTE_TABLE`、`EBPF_RULE_PREF`、`SKIP_BAD_NODES`、`HEALTH_TUNE`、`HEALTH_MIN_INTERVAL`、`KEEPALIVE_TUNE`、`UPDATE_VIA_CORE`、`SUB_TLS_VERIFY`、`GEO_AUTO_UPDATE`、`GEO_UPDATE_HOURS`。
+
+### 删除的功能（NetProxy 没有）
+- 核心单独更新（`concordd update core`）；核心只随模块更新。
+- Geo 数据库单独更新（`concordd geo update`）；Country.mmdb / GeoSite.dat 随模块包更新。国内网段改为规则集 kite-cn，从 MetaCubeX meta-rules-dat 下载、每天刷新，立即刷新用 `concordd kitecn update` 或面板资源页。
+- 出口 IP 查询、应用图标 / 应用名读取、订阅节点跳过与健康检查改写、模块更新经核心下载、订阅不校验证书。
+
+### 面板
+- 设置页迁到 schema 6：网络设置、Wi-Fi 策略、经 concordd 切模式、eBPF 诊断改为读核心给的文本；去掉出口 IP、应用图标、退役键与核心更新行。
+- 修复：可选列表设置可以清空；策略组测速全部超时时显示超时而不是报错；仪表盘更新订阅时应用失败按错误报告；读不到策略组名时可手填自定义规则目标。
+
+### 真机检查
+- `docs/device-check.md` §8a 新增面板点按项 S1-18…S1-22：上游 DNS 可清空与校验、UDP 分片 / FakeIP ICMP 开关、代理页空状态「启动」、网络页只读状态行、订阅自动更新。
+
+### 安装
+- 覆盖安装时先调用旧版本自己的 `service stop`，失败则恢复服务并中止安装；装前核心在运行的，装完重新 `service start`（照 NetProxy customize.sh）。安装器本身不再运行 iptables。
+
 ## r9-fix3（2026-12-29）
 
 ### 新增
