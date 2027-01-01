@@ -4334,3 +4334,19 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - ck22-m d817060 → 6d0b7a7（`merge: wip/feat/r28-c3 (347232b) into batch59`，--no-ff，无冲突）。
 - 预跑 wip/ci/m-r28-2 @6d0b7a7，jobs=all，run 53125954717：七作业全 success，VERDICT: GREEN（第 1 轮）。
 - 推送：integrate/ebpf d817060 → 6d0b7a7（快进，只推一次）；integrate/ebpf 自身 run 53128269735（pull_request）。下一节 §211、批 60。
+
+## §211 批 60 审查：c2 内核元素计数接入（b98b701 / 87b1054 / 3372e03）（第二十八轮机动线，非作者审）
+范围：origin/wip/feat/r28-c2 @3372e03，相对 f56d6b7 三个提交；7 文件 +509/−16（release.yml 4 行、Cargo.lock 1 行、tc/Cargo.toml +core-ebpf-asm、lib.rs 1 行、新 map_count_prod.rs / _tests.rs、runtime_resources_prod.rs）。上游（确认打开）：sing-ebpf 57b271b internal/core/map_count.go:16-91、runtime_resources.go:190-201。
+作者快通道（ck-cgi14 复查，确认）：87b1054 run 53123926716（core-ebpf,privileged-tc,ext）GREEN；3372e03 run 53127631191（core-ebpf,privileged-tc，privileged-tc 步带 `KITE_EBPF_TEST_KERNEL_COUNT=required`）GREEN。
+
+- `read_kernel_map_counts_with` 对照 map_count.go:19-67（确认逐行）：空 id 返回空（:23-25）；`ids.len() > 256`（按原始长度，非去重）报 `too many maps for kernel counter request: <n>`（:26-28）；加载失败即返回（:29-38）；逐 id `Put(id, 1)`、失败即停不 attach，requested 为去重集（:40-49）；attach + open 失败即返回（:50-59）；读上限 `len(requested)*16+1`（:60）；解码沿用 asm `decode_kernel_map_counts`（:74-91：长度 16 倍数且记录数 ≤ 去重数、未请求/重复 id 报错、计数钳到 0..=capacity）（确认）。
+- 释放顺序（MK9，确认）：`IterStream` 字段 stream 先于 link 析构，session（map + prog fd）在读完后 drop，任何出错路径经 `?` 提前返回时同样按 RAII 释放；对应 :39/:54/:59 三个 defer。无 FD 留存（:16-18）。
+- 内核接口（确认对照 uapi bpf_attr 布局）：MAP_CREATE map_type@0/key@4/value@8/max_entries@12/map_name@28；PROG_LOAD prog_type@0/insn_cnt@4/insns@8/license@16/prog_name@48/expected_attach_type@68/attach_btf_id@108（TRACING + BPF_TRACE_ITER，vmlinux kfunc 无需 fd_array）；LINK_CREATE prog_fd@0/attach_type@8；ITER_CREATE link_fd@0。名 `sb_count_req` / `sb_map_count`（:33-34）（确认）。
+- D1（逐 id ctx 检查交给调用侧 read_kernel_map_counts 前后检查）：可接受；过期请求仍以 ctx 错误收尾，调用侧统一落 `kernel_count_unavailable`（runtime_resources.go:197-201）（推断等价）。D2（内核 BTF 每进程解析一次并缓存结果）：合理，无可观察差异（推断）。
+- 差异（可接受，确认不可观察）：出错文案加了 `load kernel map counter:` / `read kernel map counters:` 等前缀；上游调用侧只看 `counterErr != nil`，文案不外露（:198-201）。
+- RP4：`ProdRuntimeKernel::kernel_map_counts` 接到 `ProdCounterLoader`，删 `KERNEL_COUNTS_NOT_WIRED`；`rp4_kernel_counts_not_wired` 因行为改变被 `rp4_kernel_counts_wired_no_id_asks_nothing` 取代（属行为替换，非删测试求绿；core-ebpf 用例不走 concordd MIGRATION.md）（确认）。rp1_rp3 特权用例按内核是否有计数 BTF 分两支断言（确认）。
+- CI 变更：release.yml privileged-tc 步加 `KITE_EBPF_TEST_KERNEL_COUNT: required`（对应 map_count_integration_test.go 的 `SING_EBPF_TEST_KERNEL_COUNT`），使 runner 内核缺计数 BTF 时失败而非跳过；3372e03 的 run 已证明 runner 内核走计数成功分支（据 c2.md，推断）。风险注：换 runner 内核（<6.6）会让该作业变红——这是有意的闸门，可接受。
+- 规则：单测 MK1–MK10 与特权用例均注上游行号；新 pub 项（`read_kernel_map_counts_with`、`ProdCounterLoader`、`kernel_map_count_btf`）均有生产调用者（runtime_resources_prod.rs）；零 Go、无本机路径、无删测试求绿；依赖只加仓内 path crate（确认）。
+
+### 结论
+- **b98b701 / 87b1054 / 3372e03：过，无须修**（确认）→ 以分支头 3372e03 并入批 60（预跑 jobs=all）。
