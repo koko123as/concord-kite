@@ -138,8 +138,8 @@ use core_ebpf_config::inbound::InboundSpec;
 use core_ebpf_config::runtime_diagnostics::{
     attachment_has_interface, attachment_has_role, finish_diagnostics, CancelToken, CounterSampleRecorder,
     DiagnosticsApiCache, EbpfAttachmentDiagnostics, EbpfBypassRuleSetDiagnostics, EbpfDiagnosticsProvider,
-    EbpfKernelRuntimeDiagnostics, EbpfPolicyEpochDiagnostics, EbpfRuntimeDiagnostics, KernelRuntimeGate, Timestamp,
-    EBPF_DIAGNOSTICS_SCHEMA_VERSION,
+    EbpfKernelRuntimeDiagnostics, EbpfPolicyEpochDiagnostics, EbpfRuntimeDiagnostics, KernelRuntimeGate, SampleOwner,
+    Timestamp, EBPF_DIAGNOSTICS_SCHEMA_VERSION,
 };
 
 use core_ebpf_config::bypass_rule_set::{BypassRuleSetScopes, ScopeState};
@@ -363,8 +363,10 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, view: RuntimeView)
 /// CS3: the owner identity of the cgroup counter source (diagnostics_snapshot.go:375 passes
 /// `backend`): the published backend's stat reader, one allocation per published backend
 /// (`crate::cgroup_udp::publish_prod_cgroup_udp_backend`), so a new backend draws a new instance id.
-pub fn cgroup_sample_owner(read: &crate::cgroup_udp::UdpStatReader) -> u64 {
-    Arc::as_ptr(&read.0) as *const () as usize as u64
+/// Held as a [`SampleOwner`] like every other source (S2): a reader published after the recorded
+/// one was dropped never takes its address.
+pub fn cgroup_sample_owner(read: &crate::cgroup_udp::UdpStatReader) -> SampleOwner {
+    SampleOwner::of(&read.0)
 }
 
 /// diagnosticsLocked with the inbound's `diagnosticsCounterSources` (`samples`, kept across
@@ -437,7 +439,7 @@ pub fn build_snapshot_sampled(
     // N11: :364-374; CS1-CS3: the sample error goes to `recordCounterSample` (:375)
     if let Some(read) = &view.cgroup_stats {
         let sample_error = apply_cgroup_admission_stats(&mut d.udp.nat, |stat| (read.0)(stat));
-        samples.record(&mut d, "cgroup", cgroup_sample_owner(read), sample_error.as_deref(), rand_text);
+        samples.record(&mut d, "cgroup", &cgroup_sample_owner(read), sample_error.as_deref(), rand_text);
     }
     // CR1-CR5: :379-446, after `i.counters.snapshot()` (:378, K5 above)
     crate::diagnostics_counters::apply_counter_reads(&mut d, &view.counters, samples, rand_text);
@@ -1271,6 +1273,30 @@ mod tests {
         let z = build_snapshot_sampled(&cgroup, "", view(&second), &mut samples).counter_samples[0].instance_id.clone();
         assert_eq!(x, y);
         assert_ne!(y, z);
+    }
+
+    /// S2 (review §198), CS3 — diagnostics_snapshot.go:486-507: when the shared/cgroup backend is
+    /// closed and prepared again, the old stat reader is dropped before the new one is published;
+    /// the recorded owner keeps the old allocation, so the new reader never takes its address and
+    /// draws a new instance id, while the same reader keeps its id.
+    #[test]
+    fn s2_cs3_republished_cgroup_reader_draws_a_new_instance_id() {
+        let cgroup = spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled);
+        let mut samples = CounterSampleRecorder::default();
+        let mut id = |r: &crate::cgroup_udp::UdpStatReader| {
+            let view = RuntimeView { cgroup_stats: Some(r.clone()), ..Default::default() };
+            build_snapshot_sampled(&cgroup, "", view, &mut samples).counter_samples[0].instance_id.clone()
+        };
+        let old = stat_reader(&[]);
+        let old_address = Arc::as_ptr(&old.0) as *const () as usize;
+        let first = id(&old);
+        assert_eq!(id(&old.clone()), first);
+        drop(old);
+        let new = stat_reader(&[]);
+        assert_ne!(Arc::as_ptr(&new.0) as *const () as usize, old_address);
+        let second = id(&new);
+        assert_ne!(second, first);
+        assert_eq!(id(&new), second);
     }
 
     /// CR6 — diagnostics_snapshot.go:379-446: the owners the listener hands in become the counter
