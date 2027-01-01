@@ -4623,3 +4623,11 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 仅改 docs/next-gaps/06 D6a 一行：「gap」→ 已移植。核对（确认）：integrate 上 config/src/fakeip_icmp.rs（`warnIfLocalFakeIPICMPIPv6Unroutable` 早返回条件 + WARN 行）与 ext/src/fakeip_icmp_route.rs（inbound 在 TC 数据面后调用）均在；原「gap」是过时状态。纯文档，无需 CI。
 ### 结论
 - **9439551：过**（确认）→ 入批 72。
+
+## §234 审查：c1 icmp-follow（origin/wip/feat/r29-c1-icmp-follow @385dd8d，基于 cb74707）（非作者审，§232 F1/F2）
+- 83bcf18：emulator.yml x86_64 TC 对象步骤加 `--bin icmp_echo_reply` 并拷 `icmp_echo_reply.o`，与 release.yml 一致（确认）。
+- 6a37f21：drive.py S1-19 改为「reply 后任一网卡 tc 过滤器出现含 icmp 的程序（内核名 sb_icmp_*，确认 IE4）、核心日志无 ICMP echo reply 错误；改回 off 后过滤器消失」，对应 tc_dataplane.go:508-519 / tc_reconcile.go:298（确认）；device-check S1-19 预期同步改写（确认）。
+- 385dd8d：面板 FakeIP ICMP「本机回应」说明去掉「当前版本尚未加载…会启动失败」，tests/panel/e2e.py 只查标签「本机回应」不受影响（确认）。
+- 注意（推断）：S1-19 真正判定要等 emulator.yml 在含本分支的头上复跑（不在 integrate run 内）。
+### 结论
+- **83bcf18 / 6a37f21 / 385dd8d：过**（确认）→ 入批 72。
