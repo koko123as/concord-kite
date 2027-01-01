@@ -77,8 +77,16 @@ fn parse_map_info(b: &[u8]) -> (u32, RuntimeMapInfo) {
 
 /// RP1: cilium `Map.Info()` (推断 text: `get map info: <errno>`).
 pub fn map_info_by_fd(fd: BorrowedFd<'_>) -> Result<Option<(u32, RuntimeMapInfo)>, String> {
+    map_info_by_raw_fd(fd.as_raw_fd())
+}
+
+/// RP1 on a bare descriptor number the caller does not own (R29 c3b-M1: the process tracker's
+/// `metadata`, the SelfBypass's fd number): `BPF_OBJ_GET_INFO_BY_FD` only reads, so a number
+/// closed or reused since fails (`EBADF` / `EINVAL`) or answers another object's info, which the
+/// caller tells apart by the id (no `BorrowedFd` is claimed for it).
+pub fn map_info_by_raw_fd(fd: RawFd) -> Result<Option<(u32, RuntimeMapInfo)>, String> {
     let mut b = [0u8; 80];
-    obj_info(fd.as_raw_fd(), &mut b).map_err(|e| format!("get map info: {e}"))?;
+    obj_info(fd, &mut b).map_err(|e| format!("get map info: {e}"))?;
     let (id, info) = parse_map_info(&b);
     Ok((id != 0).then_some((id, info)))
 }

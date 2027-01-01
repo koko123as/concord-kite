@@ -144,14 +144,13 @@
 //!   paths (inbound_connection.go:78, :128-152; tc_connection.go:216, :325, :368), one
 //!   [`TcConnWarnings`] per listener.
 //!
-//! Not wired yet (left at their zero value until their owners report them):
-//! - the kernel-runtime owners' own resources other than the TC data plane's, the cgroup
-//!   backend's and the shared packet-rewrite backend's (R27 B 遗留; K4 wires the TC one, K5 the
-//!   cgroup one, K6 the shared one): K1 snapshots which owners
-//!   run, K2 lists each other present one as unwired (`status: unknown` naming them), K3 runs the
-//!   scan
-//!   (`core_ebpf_tc::runtime_resources`) inside the S10 gate; a provider registered without owners
-//!   still answers [`OWNERS_NOT_WIRED`].
+//! Kernel-runtime owners: all wired (diagnostics_api.go:81-93). K1 snapshots which owners run
+//! and each reports its own resources: the TC data plane (K4), the cgroup backend (K5), the
+//! shared packet-rewrite backend (K6), the self-bypass (K7) and the process tracker (K8); K3 runs
+//! the scan (`core_ebpf_tc::runtime_resources`) inside the S10 gate. K2's unwired list is kept
+//! only as a defence (today only a present cgroup backend whose owner could not be taken lands
+//! there, answered `status: unknown` naming it), and a provider registered without owners still
+//! answers [`OWNERS_NOT_WIRED`].
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -1015,9 +1014,10 @@ impl ListenerRuntime {
     /// K1: diagnostics_api.go:81-93 — under the listener's locks, which owners run: the cgroup
     /// backend (`cgroupBackendInstance`), the TC data plane (`tcDataPlaneInstance`), the
     /// self-bypass, the process tracker (when it is a `kernelRuntimeOwner`) and the shared
-    /// packet-rewrite backend (`sharedBackendInstance`). The cgroup backend (K5), the TC data
-    /// plane (K4), the self-bypass (K7) and the shared backend (K6) report their resources; the
-    /// others do not yet (R27 B 遗留), so each present one is listed as unwired (K2).
+    /// packet-rewrite backend (`sharedBackendInstance`). Each reports its own resources: the cgroup
+    /// backend (K5), the TC data plane (K4), the self-bypass (K7), the process tracker (K8) and
+    /// the shared backend (K6); K2's unwired list is a defence only (a cgroup backend whose owner
+    /// could not be taken).
     pub fn kernel_owners(&self) -> KernelOwners {
         let mut owners = KernelOwners::default();
         if let Some(interfaces) = &self.interfaces {
@@ -1041,9 +1041,12 @@ impl ListenerRuntime {
             owners.wired.push(self_bypass.clone());
         }
         let tracker =
-            self.process_tracker.as_ref().is_some_and(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).is_some());
-        if tracker {
-            owners.unwired.push("process_tracker");
+            self.process_tracker.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        if let Some(tracker) = tracker {
+            // K8: diagnostics_api.go:87-89 `i.processTracker.(kernelRuntimeOwner)`: the tracker is
+            // taken under its slot lock, its resources read by the scan under its own lock
+            // (runtime_resources.go:146-162, `core_ebpf_tc::tracker_resources` PT1-PT6)
+            owners.wired.push(tracker);
         }
         if let Some(interfaces) = &self.interfaces {
             let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
@@ -1662,6 +1665,38 @@ mod tests {
         let p = ListenerDiagnostics::new(spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled), RuntimeView::default)
             .with_kernel_owners(move || r.kernel_owners());
         assert_eq!(p.ebpf_kernel_runtime(&CancelToken::default()).map_occupancy.status, "pass");
+    }
+
+    /// K8 — diagnostics_api.go:87-89 (`i.processTracker.(kernelRuntimeOwner)`), sing-ebpf
+    /// runtime_resources.go:146-162: a published process tracker is a wired owner (no longer
+    /// listed as unwired) whose resources the scan reads; an empty slot adds no owner.
+    #[test]
+    fn k8_process_tracker_is_a_wired_owner() {
+        let runtime = |tracker: Option<Arc<core_ebpf_selfbypass::process_tracker::ProcessTracker>>| ListenerRuntime {
+            interfaces: None,
+            workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            local_socket_assign: false,
+            shared_socket_assign: false,
+            udp: TcUdpStats::default(),
+            self_bypass: None,
+            sweep: None,
+            cgroup_overflow: Arc::default(),
+            cgroup_stats: None,
+            shared_udp: Default::default(),
+            cgroup: None,
+            process_tracker: Some(Arc::new(Mutex::new(tracker))),
+            warnings: Default::default(),
+            receive: Default::default(),
+        };
+        let r = runtime(Some(Arc::default()));
+        let owners = r.kernel_owners();
+        assert_eq!((owners.wired.len(), owners.unwired.len()), (1, 0));
+        // an in-memory tracker holds no kernel object: an owner reporting nothing (PT3)
+        assert_eq!(owners.wired[0].runtime_resources(), RuntimeResources::default());
+        let d = inspect_kernel_owners(&CancelToken::default(), &ProdRuntimeKernel, move || r.kernel_owners());
+        assert_eq!((d.map_occupancy.status.as_str(), d.map_occupancy.error.as_str()), ("pass", ""));
+        let owners = runtime(None).kernel_owners();
+        assert!(owners.wired.is_empty() && owners.unwired.is_empty());
     }
 
     #[test]

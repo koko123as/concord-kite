@@ -216,11 +216,27 @@ struct TrackerState {
     stats: Option<Box<dyn PerCpuStats>>,
     policy_uid: Option<Box<dyn UidPolicyMap>>,
     metadata_fd: Option<i32>,
+    /// The metadata map's kernel id read at attach (`None` when it could not be read): the fd
+    /// number is the SelfBypass's, not the tracker's, so a scan after the SelfBypass closed it
+    /// must not take whatever reuses the number for it (R29 c3b-M1, §217 fix (a)).
+    metadata_id: Option<u32>,
     policy_default_bypass: bool,
     /// Loaded programs whose attach has not happened (sing-ebpf `programs` before `links`).
     programs: Vec<Option<Box<dyn LoadedProgram>>>,
     links: Vec<Option<Box<dyn CgroupLink>>>,
     release_cleanup: bool,
+}
+
+/// The descriptors [`ProcessTracker::with_kernel_objects`] hands out: program fds, and map fds by
+/// the names runtime_resources.go:152 gives them (`owners`, `stats`, `policy`, `metadata`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackerKernelObjects {
+    pub programs: Vec<i32>,
+    pub maps: Vec<(&'static str, i32)>,
+    /// The kernel id the `metadata` map had at attach (present with the `metadata` entry; `None`
+    /// also when the id could not be read then). `metadata` is a descriptor number the tracker
+    /// does not own: a reader checks the id before taking what is behind the number for it.
+    pub metadata_map_id: Option<u32>,
 }
 
 /// sing-ebpf `ProcessTracker`.
@@ -291,6 +307,10 @@ impl ProcessTracker {
                 return Err((None, new("eBPF socket metadata map is unavailable")));
             };
             st.metadata_fd = Some(metadata_fd);
+            // R29 c3b-M1: Go holds the SelfBypass's `*Map` (process_tracker.go:152), whose `Info()`
+            // fails once the SelfBypass closed it; here only the fd number is copied, so record
+            // the map's identity to tell it apart from a later reuse of the number.
+            st.metadata_id = kernel.map_id(metadata_fd).ok().filter(|id| *id != 0);
             st.policy_uid = Some(uid_policy);
             st.policy_default_bypass = default_bypass;
         }
@@ -366,6 +386,33 @@ impl ProcessTracker {
     /// process_tracker.go::metadataFD
     pub fn metadata_fd(&self) -> i32 {
         self.state.read().ok().and_then(|s| s.metadata_fd).unwrap_or(-1)
+    }
+
+    /// runtime_resources.go:146-162 `ProcessTracker.RuntimeResources` under `t.access.RLock()`:
+    /// `f` sees the descriptors of what the tracker holds while its lock is held (so none of the
+    /// tracker's own, the programs and `owners` / `stats` / `policy`, can be closed and reused
+    /// under it). `metadata` is the exception: its number is the SelfBypass's and stays named
+    /// after the SelfBypass closed it, so it comes with the id it had at attach
+    /// ([`TrackerKernelObjects::metadata_map_id`]) for the reader to check. Go's `t.programs` are the programs its links keep attached
+    /// (release cleanup first, then the hooks, process_tracker.go:161-171, :229; a program that
+    /// failed to attach is closed during rollback here, so none is held unattached); its maps are `owners`, `stats`, `policy` (`policyUID`) and `metadata`, a
+    /// nil one (or, here, one with no descriptor) absent. `Close` never clears `metadata`
+    /// (process_tracker.go:457-494: the map is the SelfBypass's), so a closed tracker with a UID
+    /// policy still names it.
+    pub fn with_kernel_objects<R>(&self, f: impl FnOnce(&TrackerKernelObjects) -> R) -> R {
+        let s = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let programs: Vec<i32> = s.links.iter().flatten().filter_map(|l| l.program_fd()).collect();
+        let maps = [
+            ("owners", s.owners.as_ref().map(|m| m.fd())),
+            ("stats", s.stats.as_ref().map(|m| m.fd())),
+            ("policy", s.policy_uid.as_ref().map(|m| m.fd())),
+            ("metadata", s.metadata_fd),
+        ]
+        .into_iter()
+        .filter_map(|(name, fd)| fd.filter(|fd| *fd >= 0).map(|fd| (name, fd)))
+        .collect::<Vec<_>>();
+        let metadata_map_id = if maps.iter().any(|(n, _)| *n == "metadata") { s.metadata_id } else { None };
+        f(&TrackerKernelObjects { programs, maps, metadata_map_id })
     }
 
     /// process_tracker.go::LookupOwner

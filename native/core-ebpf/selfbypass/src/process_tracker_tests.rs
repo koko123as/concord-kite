@@ -166,3 +166,51 @@ fn lookup_owner_and_stats() {
     t.close().unwrap();
     assert!(t.stats().is_err());
 }
+
+/// PT-O1 — sing-ebpf @57b271b runtime_resources.go:146-162 (`ProcessTracker.RuntimeResources`
+/// reads `b.programs` and the `owners` / `stats` / `policy` / `metadata` maps under
+/// `b.access.RLock()`); process_tracker.go:161-171, :229 (release cleanup's program first, then
+/// each hook's); :457-494 (`Close` nils programs, owners, stats and policyUID, never `metadata`).
+#[test]
+fn pt_o1_kernel_objects_for_runtime_resources() {
+    let k = kernel();
+    // no UID policy: no policy map and no metadata map (process_tracker.go:120-151)
+    let cfg =
+        ProcessTrackerConfig { enable_tcp: true, enable_udp: true, default: Decision::INTERCEPT, ..Default::default() };
+    let t = ProcessTracker::attach(&k, &cfg, "linux").map_err(|(_, e)| e).unwrap();
+    let ids: Vec<i32> = k.programs.attached().iter().map(|a| 1000 + a.id as i32).collect();
+    assert_eq!(ids.len(), 3);
+    let o = t.with_kernel_objects(|o| o.clone());
+    assert_eq!(o.programs, ids, "release cleanup first, then the hooks in attach order");
+    assert_eq!(o.maps, [("owners", 110), ("stats", 111)]);
+    t.close().unwrap();
+    assert_eq!(t.with_kernel_objects(|o| o.clone()), TrackerKernelObjects::default());
+
+    // with a UID policy the policy map and the shared metadata map are held too
+    let cfg = ProcessTrackerConfig {
+        enable_tcp: true,
+        uid_decisions: vec![UidDecision { start: 10000, end: 10999, action: Decision::INTERCEPT }],
+        default: Decision::PASS,
+        metadata_map_fd: Some(100),
+        ..Default::default()
+    };
+    let t = ProcessTracker::attach(&k, &cfg, "linux").map_err(|(_, e)| e).unwrap();
+    let o = t.with_kernel_objects(|o| o.clone());
+    assert_eq!(o.programs.len(), 2);
+    assert_eq!(o.maps, [("owners", 110), ("stats", 111), ("policy", 112), ("metadata", 100)]);
+    // R29 c3b-M1: the metadata map's kernel id is recorded at attach (the fake names it by fd)
+    assert_eq!(o.metadata_map_id, Some(100));
+    t.close().unwrap();
+    // Close keeps `metadata` (the SelfBypass owns it)
+    assert_eq!(
+        t.with_kernel_objects(|o| o.clone()),
+        TrackerKernelObjects { programs: vec![], maps: vec![("metadata", 100)], metadata_map_id: Some(100) }
+    );
+
+    // a legacy attachment whose detach failed keeps its program (Go keeps `programs` then)
+    let t = ProcessTracker::with_links(vec![Box::new(MemoryLink::retryable(1))], false);
+    assert!(t.close().is_err());
+    assert_eq!(t.with_kernel_objects(|o| o.programs.clone()), [1000]);
+    t.close().unwrap();
+    assert!(t.with_kernel_objects(|o| o.programs.is_empty()));
+}

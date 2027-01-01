@@ -285,6 +285,9 @@ pub trait ProcessTrackerKernel: CgroupPrograms {
     /// sing-ebpf `checkLPMTriePolicyCompatibility(label, entries)` (6.6.0–6.6.46 rejection).
     fn check_lpm_policy(&self, label: &str, entries: usize) -> io::Result<()>;
     fn create_uid_policy_map(&self, max_entries: u32) -> io::Result<Box<dyn UidPolicyMap>>;
+    /// The kernel id of the map behind `fd` (cilium `Map.Info()` → `MapInfo.ID()`): the process
+    /// tracker records the shared metadata map's id at attach (R29 c3b-M1, §217).
+    fn map_id(&self, fd: i32) -> io::Result<u32>;
 }
 
 #[cfg(test)]
