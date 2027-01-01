@@ -21,7 +21,9 @@
 //! NetProxy sing-ebpf 57b271b policy_runtime.go:36-37, :259-283 and selection.go:174-184; reason:
 //! neither `batch` nor `per_key` was observed, and unknown is upstream's "not yet proven".
 
-use core_ebpf_maps::{CommandSupport, SupportMode};
+#[cfg(test)]
+use core_ebpf_maps::CommandSupport;
+use core_ebpf_maps::SupportMode;
 use core_ebpf_selfbypass::selection::{selected_backend, BackendSelection, BackendSelections};
 
 use crate::listener::{ListenerMode, TcListenerState};
@@ -63,8 +65,9 @@ pub fn batch_selection(mode: SupportMode) -> BackendSelection {
     selection
 }
 
-/// SR3 over a live command support.
-pub fn support_batch_selection(support: &CommandSupport) -> BackendSelection {
+/// SR3 over a live command support (test-only: production reads modes, not supports).
+#[cfg(test)]
+pub(crate) fn support_batch_selection(support: &CommandSupport) -> BackendSelection {
     batch_selection(support.mode())
 }
 
@@ -111,8 +114,9 @@ pub fn append_policy_selections_with(states: &mut BackendSelections, modes: Poli
     states.insert("policy_mac_update_batch".into(), batch_selection(modes.mac_update));
 }
 
-/// SR5 over the process-wide supports.
-pub fn append_policy_selections(states: &mut BackendSelections) {
+/// SR5 over the process-wide supports (test-only: production passes `PolicyBatchModes` explicitly).
+#[cfg(test)]
+pub(crate) fn append_policy_selections(states: &mut BackendSelections) {
     append_policy_selections_with(states, PolicyBatchModes::current())
 }
 
