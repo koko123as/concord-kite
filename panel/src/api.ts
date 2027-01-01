@@ -219,9 +219,6 @@ export interface LocalPlaneStatus {
   setting: 'socket_assign' | 'cgroup' | string;
   /** EBPF_LOCAL_ENABLED; absent = enabled (schema 6 default 1) */
   enabled?: boolean;
-  /** what the running core reported for the cgroup socket hooks; concordd does not send it since
-   * b3 (the kernel's view is in a=ebpf_diag), absent = not known */
-  state?: string;
 }
 /** The schema 6 data plane a status localPlane names (legacy `tc` → `socket_assign`). */
 export function localPlaneSetting(lp: LocalPlaneStatus): 'socket_assign' | 'cgroup' | string {

@@ -572,6 +572,9 @@ def main():
         n0 = applies()
         pick("网络", "数据面", "cgroup", "EBPF_LOCAL_DATA_PLANE", "cgroup")
         check(applies() > n0, "local data plane: cgroup regenerates the profile")
+        # A5: no 「cgroup 接管状态」 row: it read status localPlane.state, which concordd has not sent
+        # since b3 (no writer; the kernel's view is 工具 → eBPF 诊断)
+        check(page.locator(".row-title", has_text="cgroup 接管状态").count() == 0, "local data plane: no cgroup hook state row (status localPlane.state has no writer since b3)")
         pick("网络", "数据面", "socket_assign", "EBPF_LOCAL_DATA_PLANE", "socket_assign")
         # DNS of the phone (was DNS_HIJACK 1 / 0 on DNS): hijack / respect_policy / off per path
         n0 = applies()

@@ -783,3 +783,15 @@ CI：release.yml core 作业删「eBPF object (aarch64)」「Inspect the eBPF ob
 | `fake6::tests::status_from_files` | 从 state.json / ebpf.features / ebpf.probe.json 组出状态 | 改为 `fake6::tests::status_from_settings`（三个设置键）+ 反向 `no_kited_era_keys`、`reads_no_retired_files` |
 | `tests/panel/e2e.py` "fake6: current fake address shown"、"networks with the fake default route shown"、"dummy link support shown"、"feature state shown"、"pending address change shown" | 面板显示 kited 应用结果 | 改为 "fake6: configured fake address shown"、反向 "fake6: no kited-era rows"、"the address follows 优先 IPv6" |
 | `tests/api/golden/{status,status-running,status-wifi-hidden,status-wifi-policy,auth-localhost,auth-origin-ok}.body` 的 `fake6` 对象 | 十个键 | 三个键（只删键，不改其余） |
+
+## 面板：退役「cgroup 接管状态」读取者（fix/panel-overflow，A5）
+
+决定：删（不改接数据源），同 8b5d8e4（上一节 fake6）。`panel/src/pages/tools.tsx` 的 `localPlaneState` / `LocalPlaneState` 与
+`api.ts` `LocalPlaneStatus.state` 去掉；`a=status` 的 `localPlane` 仍只有 `setting`（b3 第 5 步起如此，api 金样不变）。
+参考：NetProxy 宿主 dfa07887 状态接口不读数据面状态，数据面事实来自核心预检（本仓 `a=ebpf_diag`）；钩子挂不上时核心
+监听器启动失败（`listener kite-ebpf is not started: …`），由状态卡与「上次错误」呈现。
+理由：读取者无写入者，该行恒隐藏。
+
+| 退役用例 / 期望 | 原锁定的行为 | 去向 |
+|---|---|---|
+| （无自动用例）`docs/device-check.md` S1-21「cgroup 生效时『已生效：本机流量由 cgroup 套接字钩子接管』，挂载失败时写原因」 | 面板显示 `localPlane.state` | S1-21 改为不检查该文字、确认无此行；`tests/panel/e2e.py` 新增反向 "local data plane: no cgroup hook state row" |

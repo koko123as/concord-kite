@@ -4,6 +4,8 @@
 
 ### 面板
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。
+- 「工具 → 网络 → 本机」去掉「cgroup 接管状态」行：它读状态接口 `localPlane.state`，concordd 自 b3 起不发这个字段，该行从未显示（钩子状态看「eBPF 诊断」；挂载失败时核心监听器启动失败，状态卡显示「监听器故障」/ 上次错误）。
+- 窄屏（360–412px）各页不再横向溢出：长路径 / URL / 节点名 / 错误换行；仪表盘「上次错误」长文本折叠（展开全部 / 复制）；核心在跑但监听器没有启动时徽章显示「监听器故障」而不是「运行中」。
 
 ## r10（2027-01-02）
 
