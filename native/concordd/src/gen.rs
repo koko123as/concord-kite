@@ -1355,7 +1355,9 @@ mod tests {
                 && rp.contains(r#""path":"./providers/kite-cn.txt""#),
             "{rp}"
         );
-        assert!(bypass.starts_with("223.5.5.5/32\n") && bypass.contains("10.0.0.0/8\n"), "{bypass}");
+        // private reserved ranges are left to bypass-private-address (fix/audit-config-bypass-private)
+        assert!(bypass.starts_with("223.5.5.5/32\n") && bypass.contains("192.0.0.0/24\n"), "{bypass}");
+        assert!(!bypass.contains("10.0.0.0/8\n"), "{bypass}");
     }
 
     #[test]

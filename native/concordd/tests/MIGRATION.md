@@ -796,6 +796,7 @@ settings.def 的两张表不改。参考：NetProxy dfa0788 `src/defaults/inboun
 | 用例 | 原期望 | 新期望 |
 |---|---|---|
 | `gen.rs::gen_kite_bypass_has_every_reserved_range` | 含 `10.0.0.0/8`、`::/128`、`fc00::/7` 等全部保留段 | 含四个非私有保留段，且不含 `10.0.0.0/8`、`::/128`、`fc00::/7` |
+| `gen.rs::gen_kite_providers_merge` | body 含 `10.0.0.0/8` | body 含 `192.0.0.0/24`、不含 `10.0.0.0/8` |
 | `gen.rs::gen_kite_providers` | body 含 `10.0.0.0/8` | body 含 `192.0.0.0/24`、不含 `10.0.0.0/8` |
 | `gen.rs::gen_kite_providers_empty_upstreams` | 上游为空时 body = RESERVED4 + RESERVED6 全部 | body = 两表中非私有的四项（逐项断言） |
 | 新增 `gen.rs::gen_bypass_private_off_is_not_undone_by_kite_bypass` | — | kite-bypass 没有任何一行落在 13 个私有前缀内；DNS_UPSTREAMS 照写；开关为 0 时 listener 仍写 `bypass-private-address: false` 并引用 kite-bypass |
