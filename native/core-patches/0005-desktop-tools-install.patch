@@ -95,7 +95,7 @@ index 79e217c..8481a29 100644
   "concord-engine",
   "concord-ipc",
   "concord-platform",
-@@ -1871,6 +1928,92 @@ dependencies = [
+@@ -1871,6 +1928,93 @@ dependencies = [
   "futures",
  ]
  
@@ -160,6 +160,7 @@ index 79e217c..8481a29 100644
 +dependencies = [
 + "aya",
 + "core-ebpf-abi",
++ "core-ebpf-asm",
 + "core-ebpf-config",
 + "core-ebpf-loader",
 + "core-ebpf-maps",
@@ -188,7 +189,7 @@ index 79e217c..8481a29 100644
  [[package]]
  name = "core-foundation"
  version = "0.10.1"
-@@ -4290,6 +4433,18 @@ dependencies = [
+@@ -4290,6 +4434,18 @@ dependencies = [
   "autocfg",
  ]
  
@@ -207,7 +208,7 @@ index 79e217c..8481a29 100644
  [[package]]
  name = "oid-registry"
  version = "0.8.1"
-@@ -4820,7 +4975,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -4820,7 +4976,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
  dependencies = [
   "heck",
