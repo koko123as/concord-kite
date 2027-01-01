@@ -380,14 +380,20 @@ def main():
         gen = sh(f"grep -c udp-fragment {DIR}/run/profile.gen.yaml")[1]
         items.append(setting("EBPF_UDP_FRAGMENT=0"))
         record("S1-19 UDP 分片 开→关（生成配置含 udp-fragment）", "PASS" if all(g for g, _ in items) and gen.strip() not in ("", "0") else "FAIL", f"gen count={gen}; " + "; ".join(d for _, d in items))
-        # the setting is saved and applied (200); this build loads no TC ICMP echo object, so the
-        # core refuses the eBPF listener's start (tc prepare_prod.rs ICMP_ECHO_REPLY_UNAVAILABLE),
-        # which the option's text says; the refusal is in the core's log
+        # the setting is saved and applied (200); with icmp_echo_reply.o embedded (emulator.yml builds
+        # it like release.yml) PrepareTC loads the ICMP echo-reply responder (sing-ebpf 57b271b
+        # tc.go:480-487) and the data plane attaches its local egress filter
+        # (runtime/tc_dataplane.go:508-519); back to off, the reconcile removes it (tc_reconcile.go:298)
+        def icmp_filters():
+            out = sh("for d in $(ls /sys/class/net); do tc filter show dev $d egress 2>&1; tc filter show dev $d ingress 2>&1; done")[1]
+            return [l.strip() for l in out.splitlines() if "icmp" in l]
         g, d = setting("EBPF_FAKEIP_ICMP=reply")
-        ilog = core_log("concord-fakeip-reply.log", ["ICMP echo reply"], 15)
-        hit = [l for l in ilog.splitlines() if "ICMP echo reply" in l]
-        setting("EBPF_FAKEIP_ICMP=off")
-        record("S1-19 FakeIP ICMP=reply 被拒（本构建无 ICMP 回应程序）", "PASS" if g and hit else "FAIL", f"{d}; core log: {hit[0] if hit else 'no ICMP echo reply refusal'}")
+        on = wait(lambda: icmp_filters() or None, 20) or []
+        ilog = core_log("concord-fakeip-reply.log")
+        refused = [l for l in ilog.splitlines() if "ICMP echo reply" in l and ("ERROR" in l or "error" in l)]
+        g_off, d_off = setting("EBPF_FAKEIP_ICMP=off")
+        off = wait(lambda: not icmp_filters() or None, 20)
+        record("S1-19 FakeIP ICMP=reply 加载回应程序、改回关闭后卸下", "PASS" if g and on and not refused and g_off and off else "FAIL", f"{d}; icmp filters: {on[:2] or 'none'}; core log: {refused[0] if refused else 'no ICMP echo reply error'}; {d_off}; removed after off: {bool(off)}")
     # S1-18 is on wip/feat/r28-s2 (empty DNS_UPSTREAMS); run it when this build takes an empty value
     ups = ["223.5.5.5", "119.29.29.29", "1.12.12.12"]
     kb_path = sh(f"ls {DIR}/run/providers/kite-bypass* 2>/dev/null | head -1")[1].strip()
