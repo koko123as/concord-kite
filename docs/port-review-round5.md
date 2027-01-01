@@ -4307,3 +4307,9 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 
 ### 结论
 - **7c4369f、9b24c4c：过，无须修**（确认）→ 以分支头 9b24c4c 并入批 58（预跑 jobs=all）。
+
+### 批 58 合入（确认）
+- ck22-m f56d6b7 → f6d0506（`merge: wip/feat/r26-c3 (9b24c4c) into batch58`，--no-ff；ext/src/tc_udp.rs `TcUdpDeps.sockets` 一处文本冲突：取 c3 的 `UdpReplySocketPool<TcReplySocket>`，保留批 57 的 `Recovery.LastError` 注释）→ d817060（`docs(baseline): B10 reply paths wired to the batch writer (review §209)`，B10 遗留改为已解决）。
+- 预跑 wip/ci/m-r28-1 @d817060，jobs=all，run 53121046801：panel、core、core-ebpf、core-ebpf-ext、concordd、core-ebpf-privileged-tc、build 七作业全 success，VERDICT: GREEN（第 1 轮）。
+- 推送：integrate/ebpf f56d6b7 → d817060（快进，只推一次）；integrate/ebpf 自身 run 53123248964（pull_request）。
+- 销项：§193 第 7 条 / SH9（无 sendmmsg 分支）与 port-baseline-diff.md B10 遗留——已解决，依据见 §209 第 4 小节。下一节 §210、批 59。
