@@ -241,6 +241,24 @@ pub fn policy_inputs(spec: &InboundSpec, local_policy: &LocalUidPolicy) -> Polic
     }
 }
 
+/// K2-1 inputs of `newSharedRewrite` from the inbound: shared_rewrite.go:47-67, with
+/// `bypass_private` for the `sharedBypassPrivate` term of 8fcc403 shared_rewrite.go:69-75 (K2-1a,
+/// E1-B1).
+pub fn shared_rewrite_options(spec: &InboundSpec) -> core_ebpf_tc::shared_rewrite::SharedRewriteOptions {
+    core_ebpf_tc::shared_rewrite::SharedRewriteOptions {
+        interfaces: spec.shared_options.interface.clone(),
+        android: cfg!(target_os = "android"),
+        bypass_private: spec.shared_bypass_private,
+        bypass_rule_sets: spec.shared_bypass_rule_set.len(),
+        include_source_cidr: spec.shared_options.include_source_cidr.len(),
+        exclude_source_cidr: spec.shared_options.exclude_source_cidr.len(),
+        include_mac: spec.shared_include_mac.len(),
+        exclude_mac: spec.shared_exclude_mac.len(),
+        tc_priority: spec.tc_priority,
+        enable_udp: spec.enable_udp,
+    }
+}
+
 fn plane_str(p: Option<KernelProbeDataPlane>) -> String {
     match p {
         Some(KernelProbeDataPlane::SocketAssign) => "socket_assign",
@@ -785,9 +803,7 @@ impl EbpfExecutor<'_> {
     /// hostAddresses)` over the production parts ([`crate::shared_rewrite_prod::ProdSharedParts`]);
     /// the hook events are applied on their own thread from here on (SR5).
     fn start_shared_rewrite_data_plane(&mut self, cfg: &StartConfig, resources: &mut Resources) -> Result<(), String> {
-        use core_ebpf_tc::shared_rewrite::{
-            SharedActiveFields, SharedBackendInputs, SharedRewrite, SharedRewriteOptions,
-        };
+        use core_ebpf_tc::shared_rewrite::{SharedActiveFields, SharedBackendInputs, SharedRewrite};
         if !cfg.shared_rewrite() {
             return Ok(());
         }
@@ -810,17 +826,7 @@ impl EbpfExecutor<'_> {
         let interfaces = self.interfaces();
         let ipv6 = crate::shared_rewrite_prod::shared_rewrite_ipv6_enabled(spec.shared_ipv6, &redirect);
         // K2-1: shared_rewrite.go:47-67
-        let options = SharedRewriteOptions {
-            interfaces: spec.shared_options.interface.clone(),
-            android: cfg!(target_os = "android"),
-            bypass_rule_sets: spec.shared_bypass_rule_set.len(),
-            include_source_cidr: spec.shared_options.include_source_cidr.len(),
-            exclude_source_cidr: spec.shared_options.exclude_source_cidr.len(),
-            include_mac: spec.shared_include_mac.len(),
-            exclude_mac: spec.shared_exclude_mac.len(),
-            tc_priority: spec.tc_priority,
-            enable_udp: spec.enable_udp,
-        };
+        let options = shared_rewrite_options(spec);
         let listeners = self.state.shared_listeners.clone();
         let port_of = listeners.clone();
         let conn = Arc::new(crate::shared_rewrite_prod::SharedConnDeps {
@@ -1455,5 +1461,49 @@ mod tc_accept_runtime_tests {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let _guard = rt.enter();
         assert!(tc_accept_runtime().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod shared_rewrite_options_tests {
+    use std::collections::HashSet;
+
+    use core_ebpf_config::inbound::{new_inbound, InboundEnv};
+    use core_ebpf_config::options::decode;
+
+    use super::*;
+
+    fn spec(v: serde_json::Value) -> InboundSpec {
+        let known = HashSet::new();
+        let env = InboundEnv {
+            goos: "linux",
+            fakeip_v4: None,
+            fakeip_v6: None,
+            rule_providers: &known,
+            network_manager: true,
+            self_bypass: true,
+        };
+        new_inbound(&decode(&v).unwrap(), &env).unwrap()
+    }
+
+    /// K2-1 / K2-1a (E1-B1): sing-box 8fcc403 shared_rewrite.go:55, :69-75 — the inbound's
+    /// `sharedBypassPrivate` (`bypass-private-address`, on unless set to false, inbound.go:344)
+    /// reaches `newSharedRewrite`, so bypass-private-address alone gives the bypass flow cache.
+    #[test]
+    fn k2_1a_shared_rewrite_options_carry_bypass_private() {
+        let on = spec(serde_json::json!({"shared": {"enabled": true, "interface": ["wlan0"]}}));
+        let options = shared_rewrite_options(&on);
+        assert!(options.bypass_private);
+        assert_eq!(options.interfaces, ["wlan0"]);
+        assert_eq!((options.bypass_rule_sets, options.include_source_cidr, options.include_mac), (0, 0, 0));
+        assert!(options.bypass_flow_cache_possible());
+        let off = spec(serde_json::json!({
+            "shared": {"enabled": true, "interface": ["wlan0"], "bypass-private-address": false}
+        }));
+        let options = shared_rewrite_options(&off);
+        assert!(!options.bypass_private);
+        assert!(!options.bypass_flow_cache_possible());
+        assert_eq!(options.enable_udp, off.enable_udp);
+        assert_eq!(options.tc_priority, off.tc_priority);
     }
 }

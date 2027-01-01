@@ -146,6 +146,36 @@ fn k2_1_new() {
     ] {
         assert_eq!(SharedRewrite::new(&o, parts()).map_capacity.bypass, SHARED_BYPASS_CAPACITY);
     }
+    // K2-1a (E1-B1): 8fcc403 shared_rewrite.go:55 — bypass-private-address alone, full capacity
+    let s = SharedRewrite::new(&SharedRewriteOptions { bypass_private: true, ..base.clone() }, parts());
+    assert_eq!(s.map_capacity, SharedMapCapacity { proxy: SHARED_PROXY_CAPACITY, bypass: SHARED_BYPASS_CAPACITY });
+    let s = SharedRewrite::new(&SharedRewriteOptions { bypass_private: true, android: true, ..base.clone() }, parts());
+    assert_eq!(s.map_capacity.bypass, COMPACT_SHARED_BYPASS_CAPACITY);
+}
+
+/// K2-1a (E1-B1): sing-box 8fcc403 protocol/ebpf/shared_rewrite.go:69-75
+/// `sharedBypassFlowCachePossible`'s `sharedBypassPrivate` term, with the e04d310
+/// shared_rewrite.go:52-57 terms (rule sets, source CIDR, source MAC); nothing else enables it.
+#[test]
+fn k2_1a_bypass_flow_cache_possible() {
+    let none = SharedRewriteOptions {
+        interfaces: vec!["wlan0".into()],
+        android: true,
+        tc_priority: 9,
+        enable_udp: true,
+        ..Default::default()
+    };
+    assert!(!none.bypass_flow_cache_possible(), "interfaces, Android, priority and UDP do not count");
+    for o in [
+        SharedRewriteOptions { bypass_private: true, ..none.clone() },
+        SharedRewriteOptions { bypass_rule_sets: 1, ..none.clone() },
+        SharedRewriteOptions { include_source_cidr: 1, ..none.clone() },
+        SharedRewriteOptions { exclude_source_cidr: 1, ..none.clone() },
+        SharedRewriteOptions { include_mac: 1, ..none.clone() },
+        SharedRewriteOptions { exclude_mac: 1, ..none.clone() },
+    ] {
+        assert!(o.bypass_flow_cache_possible(), "{o:?}");
+    }
 }
 
 /// K2-2: shared_rewrite.go:80-95.

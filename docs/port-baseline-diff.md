@@ -115,6 +115,18 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
   `:109` 用 `compiledPolicy`。
 - Rust：`config/src/events.rs`、`config/src/maintenance.rs` 引 shared_rewrite.go（packet_rewrite 后端本身尚未移植，B1c/B1d 范围）。
 - 决定：按钉住版条件；移植 shared 后端时照 :109-124。归属：b1b（B1d）。
+- E1 定案（A+B1，用户 2027-01-01 确认）：
+  - A：维持钉住 e04d310 的 `prepareBackend`（:98-127，用选项编译的策略准备后端，再套 starting policy）；不跟旧/上游
+    8fcc403 `prepareBackend`（:134-154，`currentCompiledPolicy()` 动态策略、无 starting policy 步骤）。偏离登记在
+    `native/core-ebpf/tc/src/shared_rewrite.rs` 模块头「Deviation E1」。
+  - B1：bypass flow cache 判定只追加 8fcc403 `sharedBypassFlowCachePossible`（:69-75，调用点 :55）中的
+    `sharedBypassPrivate` 一项：只开 shared `bypass-private-address`（默认开）时 bypass 流缓存不再只有 1 格
+    （此前私网目的地每包重走 LPM 判定）。preMatch 与路由静态规则项（:73-101）属动态策略，不跟。
+    实现：`SharedRewriteOptions::bypass_private` + `bypass_flow_cache_possible`（K2-1a），ext
+    `executor.rs::shared_rewrite_options`；单测 `k2_1a_*`，特权用例
+    `e2e_shared_bypass_private_caches_private_destinations_over_the_kernel`（BP1–BP3）。
+  - 参考 NetProxy：出货核心即 e04d310，不依赖动态编译策略，稳定优先。B2（整套动态策略，数千行；只删 starting policy
+    会把应 bypass 的流量误代理）另立项，不在第二十六轮。
 
 ## B6 sing-ebpf 端口「选中后丢弃」（a780119）钉住版没有（确认）
 
