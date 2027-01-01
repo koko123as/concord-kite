@@ -23,11 +23,11 @@ permissions:
   contents: write
 
 env:
-  # The nightly the BPF objects are built with (ebpf/ through build.rs, ebpf-progs), pinned so the
+  # The nightly the BPF objects are built with (ebpf-progs), pinned so the
   # objects are reproducible and tools/bpf-golden.sha256 / the loader fixtures can be compared byte
   # for byte (rustc 1.103.0-nightly 543beefeb 2026-12-28). Bumping it changes the code hashes: take
   # the new table from the failing "BPF objects" step and the new fixtures from the bpf-objects
-  # artifact. `cargo +nightly` (build.rs, the steps below) resolves to it through a symlink.
+  # artifact. `cargo +nightly` (the steps below) resolves to it through a symlink.
   BPF_NIGHTLY: nightly-2026-12-29
 
 concurrency:
@@ -92,19 +92,6 @@ jobs:
           echo "upstream toolchain: $ch"
           rustup toolchain install "$ch" --profile minimal --target "$TARGET"
 
-      # kite/core-ebpf is copied without ebpf/ (build.rs could not build the programs there):
-      # the object is built here, for the arch the core runs on, and handed to build.rs
-      - name: eBPF object (aarch64)
-        working-directory: native/core-ebpf/ebpf
-        env:
-          AYA_BPF_TARGET_ARCH: aarch64
-          CARGO_TARGET_DIR: ${{ runner.temp }}/bpf
-        run: |
-          cargo +nightly build --release -Z build-std=core --target bpfel-unknown-none
-          obj="$CARGO_TARGET_DIR/bpfel-unknown-none/release/core-ebpf-progs"
-          file "$obj"
-          echo "CORE_EBPF_BPF_OBJ=$obj" >> "$GITHUB_ENV"
-
       # N3: the TC objects core-ebpf-tc embeds (tc/build.rs reads CORE_EBPF_TC_OBJ_DIR): tc,
       # tc_storage (tc with tc-storage), private_lookup, shared_network and icmp_echo_reply from ebpf-progs, for the
       # core's arch, and (A3 CO) the eight cgroup variants
@@ -140,12 +127,6 @@ jobs:
           ls -l "$out"
           echo "CORE_EBPF_TC_OBJ_DIR=$out" >> "$GITHUB_ENV"
 
-      # the checks the kited job ran on its object, now on the object the core embeds
-      - name: Inspect the eBPF object
-        run: |
-          llvm-objdump -h "$CORE_EBPF_BPF_OBJ"
-          llvm-objdump -t "$CORE_EBPF_BPF_OBJ" | grep -E 'kited_|KITED_'
-
       - uses: actions/cache@v4
         with:
           path: |
@@ -153,7 +134,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/core-src/target
-          key: core-${{ hashFiles('tools/core.lock', 'native/core-patches/*.patch', 'native/core-ebpf/Cargo.toml', 'native/core-ebpf/src/**', 'native/core-ebpf/common/**', 'native/core-ebpf/config/**', 'native/core-ebpf/probe/**', 'native/core-ebpf/runtime-core/**', 'native/core-ebpf/selfbypass/**', 'native/core-ebpf/loader/**', 'native/core-ebpf/asm/**', 'native/core-ebpf/tools/**', 'native/core-ebpf/udp-nat/**', 'native/core-ebpf/abi/**', 'native/core-ebpf/maps/**', 'native/core-ebpf/tc/**', 'native/core-ebpf/ext/**') }}
+          key: core-${{ hashFiles('tools/core.lock', 'native/core-patches/*.patch', 'native/core-ebpf/Cargo.toml', 'native/core-ebpf/config/**', 'native/core-ebpf/probe/**', 'native/core-ebpf/runtime-core/**', 'native/core-ebpf/selfbypass/**', 'native/core-ebpf/loader/**', 'native/core-ebpf/asm/**', 'native/core-ebpf/tools/**', 'native/core-ebpf/udp-nat/**', 'native/core-ebpf/abi/**', 'native/core-ebpf/maps/**', 'native/core-ebpf/tc/**', 'native/core-ebpf/ext/**') }}
           restore-keys: core-
 
       - name: Build the core (static aarch64 musl)
@@ -172,20 +153,19 @@ jobs:
             dist-core/concord.sha256
           if-no-files-found: error
 
-      # every object the core embeds (the old object, the TC objects, the eight cgroup variants):
-      # no build-host path, no r11 (LLVM's stack-argument register, "R11 is invalid"), no read of
-      # unwritten stack bytes (Linux < 6.3 rejects them: r8-fix31, GKI 5.15), md5 pairwise
-      # distinct, and the code hashes of tools/bpf-golden.sha256: the same bytes the core-ebpf job
-      # tests (tools/bpf-objects-check.sh)
+      # every object the core embeds (the TC objects and the eight cgroup variants; the old kited
+      # object is gone with the r9 kited library, r30): no build-host path, no r11 (LLVM's
+      # stack-argument register, "R11 is invalid"), no read of unwritten stack bytes (Linux < 6.3
+      # rejects them: r8-fix31, GKI 5.15), md5 pairwise distinct, and the code hashes of
+      # tools/bpf-golden.sha256: the same bytes the core-ebpf job tests (tools/bpf-objects-check.sh)
       - name: BPF objects (paths, r11, stack, md5, golden)
-        if: ${{ !cancelled() && env.CORE_EBPF_TC_OBJ_DIR != '' && env.CORE_EBPF_BPF_OBJ != '' }}
+        if: ${{ !cancelled() && env.CORE_EBPF_TC_OBJ_DIR != '' }}
         run: |
-          cp "$CORE_EBPF_BPF_OBJ" "$RUNNER_TEMP/core-ebpf.bpf.o"
-          tools/bpf-objects-check.sh --golden tools/bpf-golden.sha256 --core "$RUNNER_TEMP/core-ebpf.bpf.o" "$CORE_EBPF_TC_OBJ_DIR"/*.o
+          tools/bpf-objects-check.sh --golden tools/bpf-golden.sha256 "$CORE_EBPF_TC_OBJ_DIR"/*.o
 
-  # concord-core-ebpf: kited's data plane as the library the concord core embeds (two-process
-  # layout); build.rs builds the eBPF object with nightly + bpf-linker, the tests include the
-  # stack check of the embedded object
+  # the native/core-ebpf workspace (the crates the concord core's eBPF inbound is built from) and
+  # every BPF object of ebpf-progs (nightly + bpf-linker): format, unprivileged and privileged
+  # workspace tests, test coverage, object checks
   core-ebpf:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || contains(format(',{0},', inputs.jobs), ',core-ebpf,') }}
     runs-on: ubuntu-24.04-arm
@@ -219,7 +199,6 @@ jobs:
       - name: Format
         run: |
           cargo +stable fmt --all --check
-          rustfmt +stable --edition 2021 --check ebpf/src/main.rs
           # ext is excluded from the workspace (Cargo.toml exclude), so cargo fmt skips it;
           # rustfmt follows its mod/#[path] modules from lib.rs.
           rustfmt +stable --edition 2021 --check ext/src/lib.rs
@@ -230,16 +209,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             native/core-ebpf/target
-          key: core-ebpf-${{ runner.arch }}-${{ hashFiles('native/core-ebpf/Cargo.lock', 'native/core-ebpf/ebpf/Cargo.lock') }}
-
-      # the object build.rs built and embeds (OUT_DIR/core-ebpf.bpf.o), for the checks below
-      - name: Build (eBPF object via build.rs)
-        run: |
-          cargo +stable build --release -j1 --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
-          out=$(jq -r 'select(.reason == "build-script-executed" and (.package_id | test("concord-core-ebpf[@#:]"))) | .out_dir' "$RUNNER_TEMP/build.json" | tail -1)
-          test -s "$out/core-ebpf.bpf.o" || { echo "no core-ebpf.bpf.o in '$out'" >&2; exit 1; }
-          cp "$out/core-ebpf.bpf.o" "$RUNNER_TEMP/core-ebpf.bpf.o"
-          echo "KITE_CORE_BPF_OBJ=$RUNNER_TEMP/core-ebpf.bpf.o" >> "$GITHUB_ENV"
+          key: core-ebpf-${{ runner.arch }}-${{ hashFiles('native/core-ebpf/Cargo.lock') }}
 
       # core-ebpf-progs (sing-ebpf native/*.bpf.c in aya-ebpf): every object the loader takes,
       # the 16 cgroup.bpf.c variants (cgroup_program.go::cgroupObjectVariants names) and tc_storage,
@@ -270,7 +240,7 @@ jobs:
           echo "KITE_EBPF_OBJ_DIR=$out" >> "$GITHUB_ENV"
           echo "CORE_EBPF_TC_OBJ_DIR=$out" >> "$GITHUB_ENV"
 
-      # every member of the native/core-ebpf workspace (the root package, common, config, probe,
+      # every member of the native/core-ebpf workspace (config, probe,
       # runtime-core, selfbypass, abi, asm, loader, tools, maps, udp-nat, tc: whatever its
       # Cargo.toml lists), all lib / bin / test targets and doctests, one test thread (the UDP NAT
       # timing tests need it; --locked: a Cargo.lock out of step with the manifests fails here instead
@@ -308,19 +278,19 @@ jobs:
         working-directory: .
         run: tools/cargo-test-coverage.sh native/core-ebpf "$RUNNER_TEMP/ws-test.log" "$RUNNER_TEMP/ws-test-priv.log"
 
-      # every BPF object: the 21 of "BPF objects (ebpf-progs, all variants)", the old object
-      # build.rs embeds and the loader's committed fixtures (also after a failed test step). No build-host path, no r11 (LLVM's stack-argument register, "R11 is
+      # every BPF object: the 21 of "BPF objects (ebpf-progs, all variants)" and the loader's
+      # committed fixtures (also after a failed test step). No build-host path, no r11 (LLVM's stack-argument register, "R11 is
       # invalid"), no read of unwritten stack bytes in any function (Linux < 6.3), md5 pairwise
       # distinct, the fixtures' code equal to the built objects', and every object's code hash in
       # tools/bpf-golden.sha256. The self-bypass programs (assembled at run time) are checked
-      # against their golden images by core-ebpf-asm's selfbypass_programs and the root
-      # package's stackcheck tests (r11 and stack) in the workspace tests above.
+      # against their golden images by core-ebpf-asm's selfbypass_programs in the workspace tests
+      # above, and for r11 and stack by xtask's stackcheck unit tests (concordd job).
       - name: BPF objects (paths, r11, stack, md5, fixtures, golden)
-        if: ${{ !cancelled() && env.KITE_EBPF_OBJ_DIR != '' && env.KITE_CORE_BPF_OBJ != '' }}
+        if: ${{ !cancelled() && env.KITE_EBPF_OBJ_DIR != '' }}
         working-directory: .
         run: >-
           tools/bpf-objects-check.sh --golden tools/bpf-golden.sha256
-          --fixtures native/core-ebpf/loader/tests/fixtures --core "$KITE_CORE_BPF_OBJ" "$KITE_EBPF_OBJ_DIR"/*.o
+          --fixtures native/core-ebpf/loader/tests/fixtures "$KITE_EBPF_OBJ_DIR"/*.o
 
       # the objects, to refresh the loader fixtures or the golden table without a local build
       - uses: actions/upload-artifact@v4
@@ -329,7 +299,6 @@ jobs:
           name: bpf-objects
           path: |
             ${{ env.KITE_EBPF_OBJ_DIR }}/*.o
-            ${{ env.KITE_CORE_BPF_OBJ }}
           if-no-files-found: warn
 
   # concord-core-ebpf-ext (what the core installs into concord_common::ext): excluded from the
@@ -483,7 +452,7 @@ jobs:
           grep -Eq '^test result: ok\. [1-9][0-9]* passed' /tmp/delivery-steps.log || { echo "no delivery hook / handle test ran"; exit 1; }
 
   # resident daemon (panel API, core supervision, auto update): static aarch64 musl; std, libc,
-  # saphyr-parser and concord-core-ebpf (path ../core-ebpf, cleanup only: no eBPF object, no nightly)
+  # saphyr-parser and core-ebpf-config (path ../core-ebpf/config, pure Rust: no eBPF object, no nightly)
   concordd:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || contains(format(',{0},', inputs.jobs), ',concordd,') }}
     runs-on: ubuntu-24.04-arm
@@ -520,7 +489,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             native/concordd/target
-          key: concordd-${{ runner.arch }}-${{ hashFiles('native/concordd/Cargo.lock', 'native/core-ebpf/Cargo.toml', 'native/core-ebpf/common/Cargo.toml') }}
+          key: concordd-${{ runner.arch }}-${{ hashFiles('native/concordd/Cargo.lock', 'native/core-ebpf/Cargo.toml', 'native/core-ebpf/config/Cargo.toml') }}
 
       - name: Unit tests
         # (the integration tests in tests/ need the pinned qjs / curl, the panel and Chromium:
@@ -701,7 +670,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             native/concordd/target
-          key: concordd-tests-${{ runner.arch }}-${{ hashFiles('native/concordd/Cargo.lock', 'native/core-ebpf/Cargo.toml', 'native/core-ebpf/common/Cargo.toml') }}
+          key: concordd-tests-${{ runner.arch }}-${{ hashFiles('native/concordd/Cargo.lock', 'native/core-ebpf/Cargo.toml', 'native/core-ebpf/config/Cargo.toml') }}
       - name: Integration tests (cargo, against the packed concordd)
         working-directory: native/concordd
         env:

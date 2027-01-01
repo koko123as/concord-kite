@@ -70,6 +70,12 @@ B1 的镜像类型保留。理由：`concord-common` 只存在于准备好的核
    protocol.md §14 已定逐个删除或改写（确认）。接线完成后 ext 不再 `use concord_core_ebpf as _`，改为
    依赖各 B1 crate；concordd 仍用根 crate 做清理（`Cargo.toml` 注释「cleanup only」，确认），删根 crate
    前要先把 concordd 那部分迁走（推断归 b3）。
+   **已完成（r30，wip/feat/r30-c1-root-retire）**：删前确认无人依赖——ext 已不 `use concord_core_ebpf`，
+   核心 `Cargo.lock`（0005）无 `concord-core-ebpf` / `core-ebpf-common`，concordd 只依赖 `core-ebpf-config`
+   （b3 step 5 已迁走清理），唯一残留是 `concordd/src/fake6.rs` 以 `include_str!` 读 `common/src/lib.rs`
+   的两个统计下标，改为本地常量。根 crate、`common/`、`ebpf/`、`build.rs` 删除，workspace 根改为虚拟
+   manifest；release.yml 的 core / core-ebpf 作业与 emulator.yml 不再编旧对象（`core-ebpf.bpf.o`，模拟器
+   的 `icmp_echo_reply.o` 等出自 `ebpf-progs/`，不受影响）。测试去向见 `native/concordd/tests/MIGRATION.md`。
 
 ext 的 `Cargo.toml` 届时依赖：`concord-common`（核心）、`core-ebpf-config`、`core-ebpf-runtime-core`、
 `core-ebpf-selfbypass`、`core-ebpf-probe`、`core-ebpf-abi`、`core-ebpf-asm`，以及 B1b/B1c/B1d 新 crate

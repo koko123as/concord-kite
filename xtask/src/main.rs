@@ -7,13 +7,13 @@
 //!   build-core [--prepare]       the concord core from source: tools/core.lock + native/core-patches
 //!                                (static aarch64 musl, files/bin/concord)
 //!   stackcheck OBJECT [PROG...]  reads of unwritten stack bytes in an eBPF object (the data plane's
-//!                                programs, native/core-ebpf; its tests carry the same check)
+//!                                programs, native/core-ebpf/ebpf-progs; tools/bpf-objects-check.sh)
 //!
 //! Each replaces a shell script of the same job with the same behaviour (download addresses,
 //! checks, output paths, arguments, messages): tools/build-panel.sh, tools/fetch-bins.sh,
 //! native/kited/tools/stackcheck.py. build-kited (was native/kited/build.sh) went with kited: the
-//! eBPF data plane is native/core-ebpf, whose build.rs builds its programs (or takes
-//! CORE_EBPF_BPF_OBJ, as the core job does).
+//! eBPF data plane is native/core-ebpf, whose programs (ebpf-progs/) CI builds and hands to
+//! core-ebpf-tc as CORE_EBPF_TC_OBJ_DIR.
 mod bins;
 mod core;
 mod panel;

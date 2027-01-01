@@ -36,11 +36,11 @@ shared between two of them. What the core installs comes from `native/core-ebpf/
 (`concord-core-ebpf-ext`, copied in as `kite/core-ebpf/ext`): `pub fn extensions() ->
 concord_common::ext::Extensions`. It depends on `concord-common` by path `../../../crates/common`, so it
 is excluded from the `native/core-ebpf` workspace and only built inside the prepared core; the rest of
-`native/core-ebpf` (and concordd, which uses it by path) stays independent of the core. Today it is a
+`native/core-ebpf` (and concordd, which uses core-ebpf-config by path) stays independent of the core. Today it is a
 stub that registers nothing; the listener factory, socket hook, `tools ebpf` and exit hook come from
 the B1 crates when they are wired in (their types: `concord_common::ext`). Built with
-`CORE_FEATURES=ebpf` and `CORE_EBPF_BPF_OBJ` (CI builds the eBPF object, since `kite/core-ebpf` is
-copied without `ebpf/`).
+`CORE_FEATURES=ebpf` and `CORE_EBPF_TC_OBJ_DIR` (CI builds the ebpf-progs objects core-ebpf-tc embeds,
+since `kite/core-ebpf` is copied without `ebpf-progs/`).
 
 Settled S0 decisions (Q1–Q12 "follow NetProxy", `docs/ebpf-config.md` §13) that shape the patches:
 

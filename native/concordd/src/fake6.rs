@@ -8,14 +8,14 @@ use std::path::Path;
 use crate::settings::{fake6_configured, Ini};
 use crate::util::{json_str, pid_alive, read_text, Paths};
 
-/// The data plane's statistics indices (native/core-ebpf/common, kited's indices unchanged:
-/// `pub const NAME: u32 = N;`), read from its source so the two never disagree.
-const KITED_COMMON: &str = include_str!("../../core-ebpf/common/src/lib.rs");
+/// The indices of kited's KITED_STATS map that this status reads. They were read from
+/// native/core-ebpf/common/src/lib.rs (`pub const FAKE6_DROP: u32 = 17;`, `REDIRECTED6 = 14`), which
+/// was retired with the r9 kited library in r30 (native/concordd/tests/MIGRATION.md): the layout is
+/// frozen, so the two values are kept here unchanged.
+const KITED_STATS_INDICES: &[(&str, u32)] = &[("REDIRECTED6", 14), ("FAKE6_DROP", 17)];
 
 fn stat_index(name: &str) -> Option<u32> {
-    let pat = format!("pub const {name}: u32 = ");
-    let rest = &KITED_COMMON[KITED_COMMON.find(&pat)? + pat.len()..];
-    rest[..rest.find(';')?].trim().parse().ok()
+    KITED_STATS_INDICES.iter().find(|(n, _)| *n == name).map(|(_, i)| *i)
 }
 
 // ------------------------------------------------------------------ a small JSON reader

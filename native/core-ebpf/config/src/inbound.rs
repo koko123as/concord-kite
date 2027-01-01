@@ -106,7 +106,7 @@ pub fn validate_ebpf_listeners<'a>(listeners: impl IntoIterator<Item = (&'a str,
     Ok(())
 }
 
-/// The one fake6 address rule (docs/ebpf-config.md §5): `core-ebpf` `fake6::fake_addr_ok` and concordd
+/// The one fake6 address rule (docs/ebpf-config.md §5): the `local.fake6` listener field and concordd
 /// `settings::fake6_ok` call this. Refuses ::/96, ::ffff:0:0/96, link-local, multicast and real global
 /// addresses (2000::/3 outside 2001:db8::/32).
 pub fn fake6_addr_ok(a: &Ipv6Addr) -> std::result::Result<(), &'static str> {
@@ -306,6 +306,22 @@ pub fn new_inbound(options: &EbpfListenerOptions, env: &InboundEnv<'_>) -> Resul
 mod tests {
     use super::*;
     use crate::options::{decode, OptPrefix};
+
+    // the address cases of the retired r9 kited library's `fake6::tests::fake_address_rules`
+    // (native/core-ebpf/src/fake6.rs, which only forwarded to fake6_addr_ok), moved here unchanged
+    // in r30 (native/concordd/tests/MIGRATION.md): both built-in fake addresses (FAKE6_PREFER ipv4
+    // fd00:c0c0::1, ipv6 2001:db8:c0c0::1) and the refused ranges
+    #[test]
+    fn fake6_address_rule_cases() {
+        for a in ["fd00:c0c0::1", "2001:db8:c0c0::1", "fd12:3456::1", "2001:db8::1", "100::1"] {
+            assert!(fake6_addr_ok(&a.parse().unwrap()).is_ok(), "{a}");
+        }
+        for a in
+            ["::", "::1", "::1.2.3.4", "::ffff:1.2.3.4", "fe80::1", "febf::1", "ff02::1", "2408:8207::5", "3fff::1"]
+        {
+            assert!(fake6_addr_ok(&a.parse().unwrap()).is_err(), "{a}");
+        }
+    }
 
     fn env(known: &HashSet<String>) -> InboundEnv<'_> {
         InboundEnv {

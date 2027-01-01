@@ -91,8 +91,6 @@ jobs:
         env:
           AYA_BPF_TARGET_ARCH: x86_64
         run: |
-          (cd native/core-ebpf/ebpf && CARGO_TARGET_DIR=$RUNNER_TEMP/bpf cargo +nightly build --release -Z build-std=core --target bpfel-unknown-none)
-          echo "CORE_EBPF_BPF_OBJ=$RUNNER_TEMP/bpf/bpfel-unknown-none/release/core-ebpf-progs" >> "$GITHUB_ENV"
           out="$RUNNER_TEMP/tc-objs"; mkdir -p "$out"
           cd native/core-ebpf/ebpf-progs
           export CARGO_TARGET_DIR=$RUNNER_TEMP/bpf-progs
