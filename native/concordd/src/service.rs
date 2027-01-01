@@ -13,7 +13,9 @@
 //! goes down with the core (NetProxy: no helper rules, no data plane state of its own). A listener
 //! the core cannot start does not fail its `PUT /configs` (it answers 204 and keeps the fault in
 //! its service state, which only its log shows: docs/open-questions.md Q-G), so apply / reload /
-//! rollback read the core's log after the reload as NetProxy reads sing-box's (listener_faults).
+//! rollback read the core's log after the reload as NetProxy reads sing-box's (listener_faults),
+//! and `service start` reads it once the core has started: a fault there fails the start and the
+//! core is stopped, as sing-box exits and NetProxy fails the start (Q-G ④).
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -480,6 +482,15 @@ impl<'a> Svc<'a> {
             self.log(&format!("ERROR: controller port {ctl} not listening"));
             return false;
         }
+        // Q-G ④: a listener the core could not start fails the start, as it fails sing-box's
+        // (NetProxy dfa0788 lifecycle.go:247-251: the core exits before it is ready, startCore
+        // fails with the log evidence and failServiceStart stops it). concord keeps running and
+        // only logs the fault, so read the log (cleared above) once the core has started
+        if let Some(why) = self.start_listener_faults() {
+            self.log(&format!("ERROR: the core started but its listeners did not: {why}"));
+            let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
+            return false;
+        }
         let m = format!("core started (pid {})", cat(&self.pidf()));
         self.log(&m);
         // remember what the core accepted; a later bad profile falls back to it
@@ -764,6 +775,22 @@ impl<'a> Svc<'a> {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Q-G ④: the services faults of a core just started (its log was cleared before the start).
+    /// Its controller answers before the engine has started (bins/desktop standalone.rs run: the
+    /// controller first, then start, which ends with `[INFO] started`), so wait for that line
+    /// (at most START_FAULT_WAIT; a core that exits meanwhile has nothing more to say), then read
+    /// as after a reload (FAULT_SETTLE: the fault lines are printed on a task of their own).
+    fn start_listener_faults(&self) -> Option<String> {
+        let until = Instant::now() + START_FAULT_WAIT;
+        while Instant::now() < until
+            && self.is_running()
+            && !read_text(&self.logf()).unwrap_or_default().lines().any(|l| l.trim() == "[INFO] started")
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.listener_faults_since(&LogMark::default())
     }
 
     /// Put the running profile (run/profile.gen.yaml, not replaced yet) back into the core after a
@@ -1056,6 +1083,9 @@ fn cap(secs: u64, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> crate::uti
 // ------------------------------------------------------------------ listener faults (Q-G)
 /// How long after the core's answer a fault line may still arrive (listener_faults_since).
 const FAULT_SETTLE: Duration = Duration::from_millis(300);
+/// How long `service start` waits for the core's `[INFO] started` before it reads the faults
+/// (start_listener_faults); the core's readiness itself is its controller port, as before.
+const START_FAULT_WAIT: Duration = Duration::from_secs(10);
 /// At most this much of the log is read after the mark (NetProxy dfa0788
 /// internal/host/lifecycle_diagnostics.go:19 lifecycleEvidenceLimit = 16 << 10).
 const FAULT_EVIDENCE: u64 = 16 << 10;

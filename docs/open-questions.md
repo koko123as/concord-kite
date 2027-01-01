@@ -114,7 +114,23 @@ sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sin
     把「配置已换、listener 没起」报成「已热重载」。读日志是核心不改时唯一能对齐 NetProxy 结果的办法。
   - 测试：tests/service.rs 八个同意图用例（替身核心 204listen / 204ebpf / 204late）、service.rs 单测
     `listener_faults_are_the_cores_service_faults`、`log_since_reads_what_came_after_the_mark`、tests/core_listener.rs。
-  - 未决：`service start` 时 listener 失败是否按 NetProxy 算启动失败——队列 ④。
+  - **④ `service start` 时 listener 失败（第二十九轮 c2）— 决定：按 NetProxy 算启动失败。**
+    - 参考（确认打开）：NetProxy dfa0788 `src/netproxyd/internal/host/lifecycle.go:172-265` startCore（:247-251
+      `waitForServiceReady` 失败 → `failServiceStart(..., "service.ready_failed", checkpoint.failure(log, err))`）、
+      `lifecycle_process.go:80-131`（进程就绪前退出 → `service.core_exit`，:104、:122）、`lifecycle.go:604-630` failServiceStart
+      （终止进程、清运行文件、状态写 failed、错误带日志证据）；sing-box e04d310 `box.go:626-633` Start 出错即 Close 返回、
+      `cmd/sing-box/cmd_run.go:176-180, :203-205, :29-36` `start service` 错误 → `log.Fatal` 退出——inbound（含 eBPF
+      入站）起不来时 sing-box 进程退出，NetProxy 启动失败。
+    - 决定：`start_core` 在控制器端口起来后，等核心日志出现 `[INFO] started`（bins/desktop standalone.rs：控制器先于
+      引擎启动；至多 10 s，核心退出则不再等），再用与热重载相同的 `listener_faults`（FAULT_SETTLE 300 ms）读本次启动的
+      run/concord.log（启动前已清空）。有故障 → service.log 记 `ERROR: the core started but its listeners did not: …`、
+      写 run/last_error `监听器没有启动：…`、不更新 profile.good.yaml、不存 start 修订；`start` 随后停核心、返回 1。
+      不退回内置 DNS / 上一份可用配置（NetProxy 启动失败不换配置；那两个回退只针对核心拒绝配置）。
+    - 理由：concord 核心起不来 listener 仍继续运行、只记日志（tests/core_listener.rs），不读日志就会把「核心在跑、
+      eBPF 入站没起」报成「running」；NetProxy 的结果是启动失败并停掉核心，读日志是核心不改时对齐它的唯一办法。
+    - 测试：tests/service.rs「start: a listener the core did not start fails the start」「start: listener fault: in
+      run/last_error, core stopped, no revision, last good profile kept」「start: listeners started: running, last_error
+      cleared」（替身核心 `core.listenfault`：`[INFO] started` 后 120 ms 再打故障行）。
 
 ## Q-D2（第四轮 d2fix）：默认接口查找里没法照搬 Go 的三处（只登记，不改行为）
 

@@ -459,6 +459,48 @@ fn service() {
     s.ini("SUB_DNS", "0");
     rm(s.t.join("ctl.log"));
     s.svc(&["stop"]);
+    // Q-G ④ (docs/open-questions.md Q-G): a listener the core cannot start at `service start`
+    // fails the start, as it fails NetProxy's (sing-box exits before it is ready, lifecycle.go
+    // :247-251 startCore → failServiceStart stops it): the core keeps running and only logs the
+    // fault (tests/core_listener.rs), so concordd reads its log once it has started: exit 1, the
+    // fault in run/last_error, the core stopped, no start revision and the last good profile
+    // kept. Outside the golden transcript.
+    let listenfault = s.t.join("core.listenfault");
+    let revs = |d: &std::path::Path| std::fs::read_dir(d.join("revisions")).map(|it| it.count()).unwrap_or(0);
+    let (revs0, good0) = (revs(&d), read(d.join("run/profile.good.yaml")));
+    rm(d.join("run/last_error"));
+    write(&listenfault, "");
+    let o = s.svc(&["start"]);
+    c.check(
+        o.rc == 1
+            && o.out.contains(
+                "ERROR: the core started but its listeners did not: listener kite-ebpf is not started: attach tc ingress",
+            )
+            && !o.out.contains("running. Panel"),
+        "start: a listener the core did not start fails the start",
+        format!("start (listener fault): rc {} {}", o.rc, o.both()),
+    );
+    c.check(
+        read(d.join("run/last_error")).contains("监听器没有启动：listener kite-ebpf is not started")
+            && !s.core_up()
+            && revs(&d) == revs0
+            && read(d.join("run/profile.good.yaml")) == good0,
+        "start: listener fault: in run/last_error, core stopped, no revision, last good profile kept",
+        format!(
+            "start (listener fault): last_error {} core {} revisions {revs0}->{}",
+            read(d.join("run/last_error")),
+            s.core_up(),
+            revs(&d)
+        ),
+    );
+    rm(&listenfault);
+    let o = s.svc(&["start"]);
+    c.check(
+        o.rc == 0 && s.core_up() && !exists(d.join("run/last_error")),
+        "start: listeners started: running, last_error cleared",
+        format!("start (no fault): rc {} {}", o.rc, o.both()),
+    );
+    s.svc(&["stop"]);
     s.setenv("CONCORD_EBPF_PROBE_FILE", None);
     rm(d.join("run/ebpf.probe.json"));
     match le_keep {

@@ -431,7 +431,7 @@ fn gidrun(args: &[String]) -> i32 {
 /// (`core PATH ARGS`), then becomes
 /// the fake core (STUB_CORE=listen: a TProxy listener; =controller: the
 /// listener and a controller). tests/service.rs's flags: $STUB_DIR/core.exit dies at once,
-/// core.reject rejects the profile once.
+/// core.reject rejects the profile once, core.listenfault logs a listener not started (Q-G ④).
 /// a passing `concord tools ebpf status --json` (the shape ebpfdiag.rs parses)
 const EBPF_STATUS_OK: &str = concat!(
     r#"{"platform":"android","kernel_release":"5.10","architecture":"arm64","mode":"local","#,
@@ -495,6 +495,16 @@ fn fake_core() -> i32 {
     if cfg("STUB_CORE") == "controller" {
         let cp: u16 = cfg("STUB_CP").parse().unwrap_or(0);
         http::serve(cp, controller);
+        // the real core's controller answers before its engine has started, which ends with
+        // `[INFO] started` (bins/desktop standalone.rs run); Q-G ④: with $STUB_DIR/core.listenfault
+        // a listener it could not start is logged just after (its log task prints it), and the
+        // core keeps running (tests/core_listener.rs)
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        out("[INFO] started\n");
+        if flag("core.listenfault") {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            out("[ERROR] listener kite-ebpf is not started: attach tc ingress: Operation not permitted (os error 1)\n");
+        }
     }
     std::thread::sleep(std::time::Duration::from_secs(3600));
     0
