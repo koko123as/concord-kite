@@ -357,10 +357,10 @@ fn it2_enabled_follows_the_responder() {
 /// the data plane's [`BackendPrograms`] (O1) the ICMP roles take them.
 #[test]
 fn it3_reply_program_fds_by_framing() {
+    use crate::attach::{LinkFraming, ProgramFds};
     use crate::dataplane_ops_prod::BackendPrograms;
     use crate::icmp_echo_reply::LinkFraming as F;
     use core_ebpf_config::tc_cleanup::TcFilterRole;
-    use crate::attach::{LinkFraming, ProgramFds};
     let s = Shared::default();
     let b = TcBackend::assemble(&prepared(), loaded(&s), || Ok(())).unwrap();
     assert_eq!(b.icmp_echo_local_reply_program_fd(F::Ethernet), -1);
