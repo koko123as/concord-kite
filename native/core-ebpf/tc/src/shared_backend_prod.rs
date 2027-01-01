@@ -713,6 +713,8 @@ pub struct AyaSharedRuntime {
     host: [FdPrefixSet; 2],
     /// BO1: `shared_flow_by_token` / `shared_flow_by_original` by fd.
     flows: crate::shared_backend_ops::FdSharedFlowMaps,
+    /// SH4: `runtimeState.mapMetadata` (shared_network_backend.go:287, 355).
+    metadata: BTreeMap<String, MapMetadata>,
 }
 
 fn need(maps: &BTreeMap<String, OwnedFd>, name: &str) -> Result<MapFd, TcError> {
@@ -785,7 +787,26 @@ impl AyaSharedRuntime {
             token: need(&maps, "shared_flow_by_token")?,
             original: need(&maps, "shared_flow_by_original")?,
         };
-        Ok(Self { maps, programs, control, include_source, exclude_source, macs, targets, bypass, host, flows })
+        Ok(Self {
+            maps,
+            programs,
+            control,
+            include_source,
+            exclude_source,
+            macs,
+            targets,
+            bypass,
+            host,
+            flows,
+            metadata: BTreeMap::new(),
+        })
+    }
+
+    /// SH4: `runtimeState.mapMetadata = mapMetadataFromOverrides(overrides)` plus the fallback
+    /// bypass tries' (shared_network_backend.go:287, 355).
+    pub(crate) fn with_map_metadata(mut self, metadata: BTreeMap<String, MapMetadata>) -> Self {
+        self.metadata = metadata;
+        self
     }
 
     /// A new descriptor of the map `name` (`runtimeState.maps[name]`).
@@ -892,7 +913,29 @@ pub fn load_shared_runtime(
     }
     drop(ebpf);
     let programs = load_program_set(object, &shared_programs_plan(inputs), &maps, pin_dir, &SHARED_PROGRAMS)?;
-    AyaSharedRuntime::from_maps(maps, &plan.maps, Some(programs))
+    // SH4: the metadata of what loaded (divergence BL3: the fallback bypass tries always load)
+    Ok(AyaSharedRuntime::from_maps(maps, &plan.maps, Some(programs))?.with_map_metadata(shared_map_metadata(inputs)))
+}
+
+/// SH1/SH4: runtime_resources.go:118 `add(b.runtime.programs, b.runtime.maps,
+/// b.runtime.mapMetadata)`: the two loaded classifiers' infos and every map's by C name.
+impl crate::owner_resources::RuntimeInfos for AyaSharedRuntime {
+    fn runtime_infos(&self) -> crate::owner_resources::OwnerInfos {
+        use crate::runtime_resources_prod::{map_info_by_fd, program_info_by_fd};
+        let mut infos = crate::owner_resources::OwnerInfos::default();
+        if let Some(set) = &self.programs {
+            for (_, kernel) in SHARED_PROGRAMS {
+                if let Some(fd) = set.ebpf.program(kernel).and_then(|p| p.fd().ok()) {
+                    infos.programs.push(program_info_by_fd(fd.as_fd()));
+                }
+            }
+        }
+        infos.maps = self.maps.iter().map(|(n, fd)| (n.clone(), map_info_by_fd(fd.as_fd()))).collect();
+        infos
+    }
+    fn map_metadata(&self) -> BTreeMap<String, MapMetadata> {
+        self.metadata.clone()
+    }
 }
 
 impl SharedRuntimeLoader for AyaSharedLoader<'_> {

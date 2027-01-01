@@ -156,6 +156,18 @@ struct Runtime {
     tries: [NoTrie; 2],
     targets: NoTargets,
     flows: Flows,
+    /// SH1: the kernel objects the runtime reports.
+    objects: crate::owner_resources::OwnerInfos,
+    metadata: BTreeMap<String, core_ebpf_loader::plan::MapMetadata>,
+}
+
+impl crate::owner_resources::RuntimeInfos for Runtime {
+    fn runtime_infos(&self) -> crate::owner_resources::OwnerInfos {
+        self.objects.clone()
+    }
+    fn map_metadata(&self) -> BTreeMap<String, core_ebpf_loader::plan::MapMetadata> {
+        self.metadata.clone()
+    }
 }
 
 impl SharedLoadedRuntime for Runtime {
@@ -201,7 +213,14 @@ impl SharedFlowRuntime for Runtime {
 fn backend(flows: Flows) -> (SharedRewriteBackend<Runtime>, std::sync::Arc<std::sync::Mutex<Vec<u32>>>) {
     let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let control = SharedControl { listener_port: 7895, ..Default::default() };
-    let runtime = Runtime { control: Control(writes.clone()), tries: Default::default(), targets: NoTargets, flows };
+    let runtime = Runtime {
+        control: Control(writes.clone()),
+        tries: Default::default(),
+        targets: NoTargets,
+        flows,
+        objects: Default::default(),
+        metadata: Default::default(),
+    };
     let b = SharedRewriteBackend::for_tests(control, SharedMapCapacity { proxy: 64, bypass: 1 }, runtime);
     (b, writes)
 }
@@ -557,8 +576,14 @@ fn bo10_reserve_udp_reply_flow() {
         token_ipv4_prefix_bits: 16,
         ..Default::default()
     };
-    let runtime =
-        Runtime { control: Control(writes), tries: Default::default(), targets: NoTargets, flows: Flows::default() };
+    let runtime = Runtime {
+        control: Control(writes),
+        tries: Default::default(),
+        targets: NoTargets,
+        flows: Flows::default(),
+        objects: Default::default(),
+        metadata: Default::default(),
+    };
     let b = SharedRewriteBackend::for_tests(control, SharedMapCapacity { proxy: 64, bypass: 1 }, runtime);
     let mut client_addr = [0u8; 16];
     client_addr[..4].copy_from_slice(&[10, 0, 0, 2]);
@@ -616,4 +641,70 @@ fn bo10_reserve_udp_reply_flow() {
         fn release_flow(&self, _: &FlowHandle) {}
     }
     assert!(Nil.reserve_udp_reply_flow(Some(&base), reply, &[]).unwrap_err().is_errno(libc::EBADF));
+}
+
+// ---- SH (crate::owner_resources) ----
+
+fn shared_objects(b: &mut SharedRewriteBackend<Runtime>) {
+    use crate::runtime_resources::{RuntimeMapInfo, RuntimeProgram};
+    use core_ebpf_loader::plan::MapMetadata;
+    let rt = b.runtime().expect("open");
+    let prog = |id: u32| Ok(Some(RuntimeProgram { id, name: format!("sb_sh_{id}"), program_type: 3, map_ids: vec![] }));
+    let map = |id: u32| {
+        let info = RuntimeMapInfo {
+            name: format!("sb_m{id}"),
+            map_type: 1,
+            key_size: 4,
+            value_size: 4,
+            max_entries: 8,
+            flags: 0,
+        };
+        Ok(Some((id, info)))
+    };
+    rt.objects.programs = vec![prog(1), prog(2)];
+    rt.objects.maps = vec![
+        ("shared_flow_by_token".into(), map(10)),
+        ("shared_bypass_ipv4".into(), map(11)),
+        ("shared_unclassified".into(), map(12)),
+        ("shared_broken".into(), Err("get map info: bad file descriptor".into())),
+    ];
+    rt.metadata = BTreeMap::from([
+        ("shared_flow_by_token".to_owned(), MapMetadata::CRITICAL_RUNTIME),
+        ("shared_bypass_ipv4".to_owned(), MapMetadata::CONFIGURED_POLICY),
+    ]);
+}
+
+/// SH1 — runtime_resources.go:111-122 (add :118, merge of the never-loaded ICMP echo-reply part
+/// :120); shared_network_backend.go:287, 355: through the plane's handle (under the backend's
+/// lock) the runtime's programs and maps, each map with its metadata (an unclassified name the
+/// zero metadata), a failing info joined and skipped.
+#[test]
+fn sh1_shared_runtime_programs_and_maps_with_their_metadata() {
+    use core_ebpf_loader::plan::MapMetadata;
+    let (mut b, _) = backend(Flows::default());
+    shared_objects(&mut b);
+    let plane = SharedBackendRef::new(b);
+    let r = SharedRewriteBackendOps::runtime_resources(&plane);
+    let progs: Vec<u32> = r.programs.iter().map(|p| p.id).collect();
+    let maps: Vec<(u32, MapMetadata)> = r.maps.iter().map(|m| (m.id, m.metadata())).collect();
+    assert_eq!(progs, vec![1, 2]);
+    assert_eq!(
+        maps,
+        vec![(10, MapMetadata::CRITICAL_RUNTIME), (11, MapMetadata::CONFIGURED_POLICY), (12, MapMetadata::UNKNOWN)]
+    );
+    assert_eq!(r.errors, vec!["get map info: bad file descriptor"]);
+}
+
+/// SH2 — runtime_resources.go:117: once closed (`b.runtime == nil`) nothing, no error.
+#[test]
+fn sh2_closed_shared_backend_reports_nothing() {
+    let (mut b, _) = backend(Flows::default());
+    shared_objects(&mut b);
+    let mut plane = SharedBackendRef::new(b);
+    assert!(!SharedRewriteBackendOps::runtime_resources(&plane).programs.is_empty());
+    SharedRewriteBackendOps::close(&mut plane).expect("close");
+    assert_eq!(
+        SharedRewriteBackendOps::runtime_resources(&plane),
+        crate::runtime_resources::RuntimeResources::default()
+    );
 }

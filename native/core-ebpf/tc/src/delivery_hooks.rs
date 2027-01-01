@@ -62,6 +62,11 @@ pub trait HookResource: std::fmt::Debug {
     fn fd(&self) -> i32;
     /// `Info()`; `Ok(None)` for a link that is neither TCX nor netkit.
     fn info(&mut self) -> Result<Option<HookLinkInfo>, KernelError>;
+    /// RD1/RD2 ([`crate::owner_resources`]): the programs and maps this object holds, as
+    /// `DeliveryResources` reads them (runtime_resources.go:87-96); nothing for a link or filter.
+    fn runtime_infos(&self) -> crate::owner_resources::OwnerInfos {
+        crate::owner_resources::OwnerInfos::default()
+    }
 }
 
 /// `Send`: the data plane holding it is handed to the interface loop's thread.

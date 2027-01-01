@@ -62,6 +62,11 @@ pub trait SharedKernelRuntime {
     fn flow_backend(&self) -> Option<std::sync::Arc<dyn crate::shared_backend_ops::SharedFlowBackend>> {
         None
     }
+    /// SH3 ([`crate::owner_resources`]): diagnostics_api.go:90-92 `shared.sharedBackendInstance()`
+    /// as a kernel-runtime owner: its resources, nothing without a backend (a nil owner).
+    fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        Default::default()
+    }
 }
 
 /// K2-8: the shared data plane as both its owners see it: `sharedRewrite` ([`SharedKernelRuntime`])
@@ -94,6 +99,9 @@ where
     }
     fn flow_backend(&self) -> Option<std::sync::Arc<dyn crate::shared_backend_ops::SharedFlowBackend>> {
         self.plane.backend.as_ref().and_then(|b| b.flow_backend())
+    }
+    fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        self.plane.backend.as_ref().map(|b| b.runtime_resources()).unwrap_or_default()
     }
 }
 

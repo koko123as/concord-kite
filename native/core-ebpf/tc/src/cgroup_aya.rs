@@ -106,6 +106,8 @@ pub struct AyaCgroupMaps {
     reader: Option<RingBuf<MapData>>,
     /// The overrides the maps were created with (the program loads plan the same maps).
     overrides: BTreeMap<String, MapOverride>,
+    /// CG1: `runtimeState.mapMetadata` (cgroup_maps.go:152).
+    metadata: BTreeMap<String, core_ebpf_loader::plan::MapMetadata>,
 }
 
 impl AyaCgroupMaps {
@@ -128,6 +130,14 @@ impl AyaCgroupMaps {
     /// The overrides the maps were created with.
     pub fn overrides(&self) -> &BTreeMap<String, MapOverride> {
         &self.overrides
+    }
+    /// CG1: every map by C name with its info (`Map.Info()`), the self-bypass clone included.
+    pub fn map_infos(&self) -> Vec<(String, crate::owner_resources::MapInfo)> {
+        self.maps.iter().map(|(n, fd)| (n.clone(), crate::runtime_resources_prod::map_info_by_fd(fd.as_fd()))).collect()
+    }
+    /// CG1: `runtimeState.mapMetadata`.
+    pub fn map_metadata(&self) -> &BTreeMap<String, core_ebpf_loader::plan::MapMetadata> {
+        &self.metadata
     }
 }
 
@@ -165,7 +175,15 @@ impl CgroupMapOps for AyaCgroupMapOps<'_> {
                 ebpf.map(&o.name).ok_or_else(|| TcError::invalid(format!("eBPF object is missing map {c_name}")))?;
             maps.insert(c_name.clone(), dup(map_data(m).fd().as_fd(), &c_name)?);
         }
-        Ok(AyaCgroupMaps { maps, reader: None, overrides: overrides.clone() })
+        Ok(AyaCgroupMaps { maps, reader: None, overrides: overrides.clone(), metadata: BTreeMap::new() })
+    }
+
+    fn record_map_metadata(
+        &mut self,
+        maps: &mut AyaCgroupMaps,
+        metadata: BTreeMap<String, core_ebpf_loader::plan::MapMetadata>,
+    ) {
+        maps.metadata = metadata;
     }
 
     fn has(&self, maps: &AyaCgroupMaps, name: &str) -> bool {

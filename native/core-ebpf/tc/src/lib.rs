@@ -100,6 +100,7 @@ pub mod monitor;
 pub mod native_load;
 pub mod netlink;
 pub mod outcome_history;
+pub mod owner_resources;
 pub mod pin_dir;
 pub mod policy;
 pub mod policy_update;

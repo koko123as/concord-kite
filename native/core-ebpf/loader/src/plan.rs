@@ -275,6 +275,60 @@ pub fn cgroup_maps(capacity: CgroupMapCapacity, inputs: &CgroupMapInputs) -> BTr
     m
 }
 
+/// `cgroup_maps.go:152` `mapMetadataFromOverrides(overrides)` of [`cgroup_maps`] (sing-ebpf
+/// @57b271b cgroup_maps.go:71-136; loader.go:276-293 `configuredPolicyMap` / `criticalRuntimeMap` /
+/// `runtimeCacheMap`; policy_runtime.go:148-151): what the cgroup runtime reports per C map name.
+/// The keys are Go's overrides: `cgroup_udp_release_events` only when the ring buffer is planned
+/// (the aya placeholder of [`cgroup_maps`] is not one of the runtime's maps).
+pub fn cgroup_map_metadata(inputs: &CgroupMapInputs) -> BTreeMap<String, MapMetadata> {
+    let mut m = BTreeMap::new();
+    let mut set = |md: MapMetadata, names: &[&str]| {
+        for n in names {
+            m.insert((*n).to_owned(), md);
+        }
+    };
+    // :72 `cgroup_control`, :89-91 `cgroup_udp_release_stats`: no metadata
+    set(MapMetadata::UNKNOWN, &["cgroup_control", "cgroup_udp_release_stats"]);
+    set(MapMetadata::RUNTIME_CACHE, &["cgroup_tcp_redirect", "cgroup_udp_recovery", "cgroup_udp_flow"]);
+    set(
+        MapMetadata::CRITICAL_RUNTIME,
+        &["cgroup_udp_redirect", "cgroup_udp_token", "cgroup_udp_token_reverse", "cgroup_socket_bypass"],
+    );
+    set(
+        MapMetadata::CONFIGURED_POLICY,
+        &[
+            "cgroup_bypass_port",
+            "cgroup_uid_policy",
+            "cgroup_bypass_ipv4",
+            "cgroup_bypass_ipv6",
+            "cgroup_host_ipv4",
+            "cgroup_host_ipv6",
+            // :109 addForceMapOverrides
+            "cgroup_force4",
+            "cgroup_force6",
+        ],
+    );
+    // :136 (and :146 on the retry): always plain runtime
+    set(MapMetadata::RUNTIME, &["cgroup_udp_release_watch"]);
+    if inputs.sk_storage {
+        // :100
+        set(MapMetadata::RUNTIME, &["cgroup_socket_peer_storage"]);
+    } else {
+        // :106-107
+        set(MapMetadata::RUNTIME_CACHE, &["cgroup_tcp_peer"]);
+        set(MapMetadata::CRITICAL_RUNTIME, &["cgroup_udp_peer"]);
+    }
+    if inputs.shared_self_bypass {
+        // :110-116
+        set(MapMetadata::SELF_BYPASS, &["cgroup_socket_bypass"]);
+    }
+    if cgroup_release_observer(inputs) {
+        // :130-133: planned without metadata
+        set(MapMetadata::UNKNOWN, &["cgroup_udp_release_events"]);
+    }
+    m
+}
+
 /// `cgroup_program.go::cgroupObjectVariants`: the object for a feature set.
 pub fn cgroup_object_variant(direct_tgid: bool, bypass_mark: bool, sk_storage: bool, coarse_time: bool) -> String {
     let mut n = String::from("cgroup");

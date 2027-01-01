@@ -162,6 +162,14 @@ pub struct RuntimeMapResource {
     info: Option<RuntimeMapInfo>,
 }
 
+impl RuntimeMapResource {
+    /// Tests of the owners ([`crate::owner_resources`]): the metadata an owner classified.
+    #[cfg(test)]
+    pub(crate) fn metadata(&self) -> MapMetadata {
+        self.metadata
+    }
+}
+
 /// runtime_resources.go:17-21 `RuntimeResources`: what one owner holds (`Error` is `errors.Join`
 /// of its info reads, kept as the joined lines).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

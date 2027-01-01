@@ -176,6 +176,27 @@ impl CgroupNetworkRuntime for ProdCgroupRuntime {
     }
 }
 
+/// CG1 ([`crate::owner_resources`]): runtime_resources.go:107 `add(b.runtime.programs,
+/// b.runtime.maps, b.runtime.mapMetadata)`: each loaded program's info (an empty slot is Go's
+/// nil), each map's by C name; closed objects report nothing.
+impl crate::owner_resources::RuntimeInfos for ProdCgroupRuntime {
+    fn runtime_infos(&self) -> crate::owner_resources::OwnerInfos {
+        use std::os::fd::AsFd;
+        crate::owner_resources::OwnerInfos {
+            programs: self
+                .programs
+                .iter()
+                .flatten()
+                .map(|p| crate::runtime_resources_prod::program_info_by_fd(p.0.as_fd()))
+                .collect(),
+            maps: self.maps.as_ref().map(AyaCgroupMaps::map_infos).unwrap_or_default(),
+        }
+    }
+    fn map_metadata(&self) -> std::collections::BTreeMap<String, core_ebpf_loader::plan::MapMetadata> {
+        self.maps.as_ref().map(|m| m.map_metadata().clone()).unwrap_or_default()
+    }
+}
+
 impl CgroupRuntimeClose for ProdCgroupRuntime {
     fn close_release_reader(&mut self) -> Option<Result<(), String>> {
         let reader = self.maps.as_mut()?.take_release_reader()?;

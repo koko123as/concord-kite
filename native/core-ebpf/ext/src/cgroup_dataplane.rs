@@ -74,7 +74,14 @@ impl CurrentCgroupBackend {
 #[derive(Clone)]
 pub struct CgroupDiagnosticsReader(
     pub Arc<dyn Fn() -> Option<core_ebpf_tc::cgroup_diagnostics::CgroupDiagnostics> + Send + Sync>,
+    /// K5 (diagnostics_snapshot.rs): `i.cgroupBackendInstance()` as a kernel-runtime owner
+    /// (diagnostics_api.go:83); None without a published backend.
+    pub CgroupOwnerReader,
 );
+
+/// K5: the current cgroup backend as a `kernelRuntimeOwner`.
+pub type CgroupOwnerReader =
+    Arc<dyn Fn() -> Option<Arc<dyn core_ebpf_tc::runtime_resources::KernelRuntimeOwner>> + Send + Sync>;
 
 impl std::fmt::Debug for CgroupDiagnosticsReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -89,10 +96,16 @@ pub fn cgroup_diagnostics_reader(
     current: CurrentCgroupBackend,
     udp: Option<Arc<core_ebpf_tc::cgroup_udp_prod::ProdCgroupUdp>>,
 ) -> CgroupDiagnosticsReader {
-    CgroupDiagnosticsReader(Arc::new(move || match &udp {
-        Some(u) => Some(u.diagnostics(&path)),
-        None => current.get().map(|b| b.diagnostics(&path, false)),
-    }))
+    let owner_current = current.clone();
+    CgroupDiagnosticsReader(
+        Arc::new(move || match &udp {
+            Some(u) => Some(u.diagnostics(&path)),
+            None => current.get().map(|b| b.diagnostics(&path, false)),
+        }),
+        Arc::new(move || {
+            owner_current.get().map(|b| b as Arc<dyn core_ebpf_tc::runtime_resources::KernelRuntimeOwner>)
+        }),
+    )
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

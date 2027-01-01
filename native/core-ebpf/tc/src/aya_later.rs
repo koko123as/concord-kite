@@ -178,6 +178,14 @@ impl HookResource for AyaProgram {
     fn info(&mut self) -> Result<Option<HookLinkInfo>, KernelError> {
         Ok(None)
     }
+    /// RD1: runtime_resources.go:87 — the program's `Info()`; a closed one is Go's nil.
+    fn runtime_infos(&self) -> crate::owner_resources::OwnerInfos {
+        let mut infos = crate::owner_resources::OwnerInfos::default();
+        if let Some(fd) = &self.fd {
+            infos.programs.push(crate::runtime_resources_prod::program_info_by_fd(fd.as_fd()));
+        }
+        infos
+    }
 }
 
 fn program_fd(ebpf: &aya::Ebpf, name: &str) -> Result<OwnedFd, TcError> {
@@ -308,6 +316,29 @@ impl HookResource for PrivateLookupResource {
     fn info(&mut self) -> Result<Option<HookLinkInfo>, KernelError> {
         Ok(None)
     }
+    /// RD2: runtime_resources.go:89-92 — `lookup.Programs` (the loaded ones) and `lookup.Maps`
+    /// by their C names (the plan's kernel names mapped back, `plan::private_lookup`).
+    fn runtime_infos(&self) -> crate::owner_resources::OwnerInfos {
+        use crate::runtime_resources_prod::{map_info_by_fd, program_info_by_fd};
+        let mut infos = crate::owner_resources::OwnerInfos::default();
+        let Some(ebpf) = &self._ebpf else { return infos };
+        for (_, program) in ebpf.programs() {
+            if let Ok(fd) = program.fd() {
+                infos.programs.push(program_info_by_fd(fd.as_fd()));
+            }
+        }
+        let names = private_lookup_c_names();
+        for (kernel_name, map) in ebpf.maps() {
+            let c_name = names.get(kernel_name).cloned().unwrap_or_else(|| kernel_name.to_owned());
+            infos.maps.push((c_name, map_info_by_fd(crate::aya_load::map_data(map).fd().as_fd())));
+        }
+        infos
+    }
+}
+
+/// RD2: the private lookup object's kernel map names back to their C names.
+fn private_lookup_c_names() -> std::collections::BTreeMap<String, String> {
+    core_ebpf_loader::plan::private_lookup().maps.into_iter().map(|(c, o)| (o.name, c)).collect()
 }
 
 /// K3: cilium `Map.Freeze` (map.go:1604-1616): `BPF_MAP_FREEZE`, `can't freeze map: <errno>`.

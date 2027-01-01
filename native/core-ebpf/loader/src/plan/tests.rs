@@ -497,3 +497,55 @@ fn tc_overrides_return_maps() {
         }
     }
 }
+
+/// R28 c1 CM1 — cgroup_maps.go:71-152 (sing-ebpf @57b271b), loader.go:276-301: the cgroup runtime's
+/// metadata per C map name, keyed as Go's overrides (the aya `cgroup_udp_release_events`
+/// placeholder has none).
+#[test]
+fn cgroup_overrides_metadata() {
+    let c = CgroupMapCapacity::DEFAULT;
+    for inputs in [
+        full_inputs(),
+        CgroupMapInputs { ringbuf_failed: true, ..full_inputs() },
+        CgroupMapInputs { sk_storage: true, ..full_inputs() },
+        CgroupMapInputs { shared_self_bypass: false, ringbuf_supported: false, ..full_inputs() },
+    ] {
+        let md = cgroup_map_metadata(&inputs);
+        let mut planned: Vec<String> = cgroup_maps(c, &inputs).into_keys().collect();
+        if !cgroup_release_observer(&inputs) {
+            planned.retain(|n| n != "cgroup_udp_release_events");
+        }
+        assert_eq!(md.keys().cloned().collect::<Vec<_>>(), planned, "{inputs:?}");
+    }
+    let md = cgroup_map_metadata(&full_inputs());
+    for n in [
+        "cgroup_bypass_port",
+        "cgroup_uid_policy",
+        "cgroup_bypass_ipv4",
+        "cgroup_bypass_ipv6",
+        "cgroup_host_ipv4",
+        "cgroup_host_ipv6",
+        "cgroup_force4",
+        "cgroup_force6",
+    ] {
+        assert_eq!(md[n], MapMetadata::CONFIGURED_POLICY, "{n}");
+    }
+    for n in ["cgroup_udp_redirect", "cgroup_udp_token", "cgroup_udp_token_reverse", "cgroup_udp_peer"] {
+        assert_eq!(md[n], MapMetadata::CRITICAL_RUNTIME, "{n}");
+    }
+    for n in ["cgroup_tcp_redirect", "cgroup_udp_recovery", "cgroup_udp_flow", "cgroup_tcp_peer"] {
+        assert_eq!(md[n], MapMetadata::RUNTIME_CACHE, "{n}");
+    }
+    for n in ["cgroup_control", "cgroup_udp_release_stats", "cgroup_udp_release_events"] {
+        assert_eq!(md[n], MapMetadata::UNKNOWN, "{n}");
+    }
+    assert_eq!(md["cgroup_udp_release_watch"], MapMetadata::RUNTIME);
+    // :110-116 the shared owner's map; without it :79 critical runtime
+    assert_eq!(md["cgroup_socket_bypass"], MapMetadata::SELF_BYPASS);
+    let own = cgroup_map_metadata(&CgroupMapInputs { shared_self_bypass: false, ..full_inputs() });
+    assert_eq!(own["cgroup_socket_bypass"], MapMetadata::CRITICAL_RUNTIME);
+    // :94-100 storage variant
+    let st = cgroup_map_metadata(&CgroupMapInputs { sk_storage: true, ..full_inputs() });
+    assert_eq!(st["cgroup_socket_peer_storage"], MapMetadata::RUNTIME);
+    assert!(!st.contains_key("cgroup_tcp_peer") && !st.contains_key("cgroup_udp_peer"));
+}

@@ -31,7 +31,7 @@ fn inputs(ringbuf: bool) -> CgroupMapInputs {
 }
 
 fn empty_maps() -> AyaCgroupMaps {
-    AyaCgroupMaps { maps: BTreeMap::new(), reader: None, overrides: BTreeMap::new() }
+    AyaCgroupMaps { maps: BTreeMap::new(), reader: None, overrides: BTreeMap::new(), metadata: BTreeMap::new() }
 }
 
 fn sel(section: &str, kernel: &str) -> (CgroupSlot, ProgramSelection) {

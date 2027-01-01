@@ -89,6 +89,14 @@ pub trait CgroupMapOps {
     fn remove(&mut self, maps: &mut Self::Maps, name: &str);
     /// `closeMaps(maps)` (the reader with them).
     fn close_maps(&mut self, maps: Self::Maps);
+    /// cgroup_maps.go:152 `runtimeState.mapMetadata = mapMetadataFromOverrides(overrides)` for the
+    /// overrides the maps were created from (CG1, [`crate::owner_resources`]).
+    fn record_map_metadata(
+        &mut self,
+        _maps: &mut Self::Maps,
+        _metadata: BTreeMap<String, core_ebpf_loader::plan::MapMetadata>,
+    ) {
+    }
 }
 
 /// What `prepareCgroupMaps` reads besides the load state.
@@ -181,17 +189,20 @@ pub fn prepare_cgroup_maps<O: CgroupMapOps>(
     }
     let inputs = map_inputs(state, req, ringbuf, false);
     let overrides = cgroup_maps(req.capacity, &inputs);
-    let mut maps = match ops.load_object_maps(&object, &overrides) {
-        Ok(m) => m,
+    let (mut maps, loaded) = match ops.load_object_maps(&object, &overrides) {
+        Ok(m) => (m, inputs),
         // MP4
         Err(e) if core_ebpf_loader::plan::cgroup_release_observer(&inputs) => {
             state.reject_at("udp_release", "ringbuf", "map_create", "ringbuf_map_load_failed", &e.message);
             state.udp_release_fallback_reason = "ringbuf_map_load_failed".to_owned();
-            let retry = cgroup_maps(req.capacity, &map_inputs(state, req, ringbuf, true));
-            ops.load_object_maps(&object, &retry)?
+            let retry_inputs = map_inputs(state, req, ringbuf, true);
+            let retry = cgroup_maps(req.capacity, &retry_inputs);
+            (ops.load_object_maps(&object, &retry)?, retry_inputs)
         }
         Err(e) => return Err(e),
     };
+    // CG1: cgroup_maps.go:152, the metadata of the overrides that loaded
+    ops.record_map_metadata(&mut maps, core_ebpf_loader::plan::cgroup_map_metadata(&loaded));
     // MP5
     match ops.replace_socket_bypass(&mut maps) {
         None => {
