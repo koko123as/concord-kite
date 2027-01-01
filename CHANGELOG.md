@@ -2,6 +2,9 @@
 
 ## 未发布（r10 之后）
 
+### 核心 eBPF
+- 内核能力检查不通过时，kite-ebpf 的启动错误写出是哪一项、为什么（`eBPF capability FAIL: <项目> (<原因>)`，与 sing-box / NetProxy 相同），不再只有「1 required failure(s)」。
+
 ### 面板
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。
 

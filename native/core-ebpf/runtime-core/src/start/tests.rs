@@ -270,6 +270,35 @@ fn kernel_check_fails_on_required_issue_only() {
     assert_eq!(err, "probe eBPF kernel capabilities: no bpf");
 }
 
+// fix/audit-probe-text: sing-ebpf 57b271b kernel_probe_plan.go:195-203 RequiredError (the first
+// required FAIL / UNKNOWN finding in report order, `eBPF capability %s: %s (%s)`) under sing-box
+// e04d310 lifecycle_start.go checkKernelCapabilities' E.Cause
+#[test]
+fn kernel_check_error_names_the_first_required_finding() {
+    let c = cfg(LocalDataPlane::Cgroup, SharedDataPlane::Off);
+    let err = check_kernel_capabilities(&c, "", |_| {
+        let mut r = ProbeReport::default();
+        r.add(ProbeStatus::Pass, "common", ProbeLevel::Required, "hash map", "available");
+        r.add(ProbeStatus::Fail, "local", ProbeLevel::Performance, "perf", "slow");
+        r.add(ProbeStatus::Fail, "local", ProbeLevel::Required, "cgroup path", "/sys/fs/cgroup/x: no such file");
+        r.add(ProbeStatus::Unknown, "local", ProbeLevel::Required, "TC hook", "permission required");
+        Ok(r)
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "probe eBPF kernel capabilities: eBPF capability FAIL: cgroup path (/sys/fs/cgroup/x: no such file)"
+    );
+    let err = check_kernel_capabilities(&c, "", |_| {
+        let mut r = ProbeReport::default();
+        r.add(ProbeStatus::Warn, "common", ProbeLevel::Required, "memlock", "raised");
+        r.add(ProbeStatus::Unknown, "local", ProbeLevel::Required, "TC hook", "permission required");
+        Ok(r)
+    })
+    .unwrap_err();
+    assert_eq!(err, "probe eBPF kernel capabilities: eBPF capability UNKNOWN: TC hook (permission required)");
+}
+
 // inbound_lifecycle_test.go::TestNeedsLPMPolicyUsesCompiledEntries
 #[test]
 fn needs_lpm_policy_uses_compiled_entries() {
