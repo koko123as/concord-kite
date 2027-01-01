@@ -763,3 +763,23 @@ CI：release.yml core 作业删「eBPF object (aarch64)」「Inspect the eBPF ob
 | `lib.rs` tests（14 个：`cgroup_plane_options`、`cgroup_feature_line`、`defaults_match_concord_kite`、`flags`、`direct_tables_*`、`cn_exclude_file_from_the_section`、`direct_changes_are_compared_per_family`、`direct_cn_falls_back_to_the_bypass_list`、`a_missing_direct_file_never_fails_the_options`、`backoff_and_pace`、`repeated_log_lines_are_held_back`、`stale_exit_flag`、`bad_flags`） | kited 命令行 / 选项 / 日志限流 | 无（kited 进程与其参数退役） |
 | `steer::tests::*`（10 个）、`sys::tests::*`（10 个）、`netlink::tests::*`（6 个）、`cgroup::tests::*`（4 个）、`caps::tests::*`（5 个）、`cidr::tests::*`（6 个）、`cnx::tests::*`（3 个）、`probe::tests::probe_reports_the_capabilities`、`sink::tests::events_keep_kiteds_shape_and_the_last_32` | kited 的 tc filter / 网卡选择 / netlink / cgroup 挂载 / 能力探测 / CIDR / CN 表 / 事件 | 无（kited 数据面退役；现行对应实现各有用例：tc filter 与 slot → `tc`，cgroup 挂载 → `config::cgroup_mount`，能力探测 → `probe`，CIDR 前缀 → `config::prefix`——推断为同意图，未逐条比对） |
 | `tests/settings.rs` 检查「core-ebpf: DEFAULT_BYPASS generated from settings.def」（`native/core-ebpf/build.rs` 含 `settings.def`） | 保留地址表没有第二份拷贝 | 同处改为检查 `native/core-ebpf/build.rs` 与 `src/` 不存在（根 crate 的第二个消费者已退役；kite-bypass 读 RESERVED4/6 的检查不变） |
+
+## concordd：状态接口 `fake6` 去掉 kited 时代的读取（wip/feat/r30-c2-fake6，第三十轮 c2，r10 之后）
+
+决定：删（不改接数据源）。`a=status` 的 `fake6` 只留设置投影 `enabled` / `prefer` / `configured`，去掉 `address`、`state`、
+`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`；concordd 不再读 `run/kited/state.json`、`run/ebpf.features`、
+`run/ebpf.probe.json`，也不再对 `KITED_STATS` 发 bpf(2)。面板「虚拟 IPv6 状态」只显示假地址与优先级。
+参考：NetProxy 宿主 dfa07887 没有 fake6，其状态接口不读任何数据面状态，数据面事实只来自核心的
+`sing-box tools ebpf status`（`src/netproxyd/internal/inbound/diagnostic.go`，本仓 `a=ebpf_diag`）；docs/ebpf-config.md §5
+（fake6 归核心，「concordd 不碰 fake6」；Q6 不保留 `FAKE6_DROP`）。
+理由：这四样的写入者（kited、supervisor 的功能事件、`concordd ebpf probe`、r9 kited 库）都已退役（本文件 b3 第 5 步与
+上一节），字段恒为空 / null；核心也没有可读的 fake6 状态，没有可改接的数据源，保留只会让面板永远显示「未生效」。
+
+| 退役用例 | 原锁定的行为 | 去向 |
+|---|---|---|
+| `fake6::tests::stat_indices_from_kited` | `KITED_STATS` 下标 REDIRECTED6=14、FAKE6_DROP=17 | 无（计数读取退役） |
+| `fake6::tests::json_reader` | fake6.rs 自带的小 JSON 读取器 | 无（读取器随 state.json 读取退役；concordd 的 JSON 在 `json.rs`，有自己的用例） |
+| `fake6::tests::cpus` | `/sys/devices/system/cpu/possible` 解析（per-CPU 计数用） | 无（计数读取退役） |
+| `fake6::tests::status_from_files` | 从 state.json / ebpf.features / ebpf.probe.json 组出状态 | 改为 `fake6::tests::status_from_settings`（三个设置键）+ 反向 `no_kited_era_keys`、`reads_no_retired_files` |
+| `tests/panel/e2e.py` "fake6: current fake address shown"、"networks with the fake default route shown"、"dummy link support shown"、"feature state shown"、"pending address change shown" | 面板显示 kited 应用结果 | 改为 "fake6: configured fake address shown"、反向 "fake6: no kited-era rows"、"the address follows 优先 IPv6" |
+| `tests/api/golden/{status,status-running,status-wifi-hidden,status-wifi-policy,auth-localhost,auth-origin-ok}.body` 的 `fake6` 对象 | 十个键 | 三个键（只删键，不改其余） |

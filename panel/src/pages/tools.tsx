@@ -334,26 +334,15 @@ function Fake6Prefer() {
   );
 }
 
-function fake6State(st: string): string {
-  if (!st) return '还没有状态（数据面未运行）';
-  if (st === 'active') return '已生效';
-  if (st.startsWith('failed')) return `失败：${st.replace(/^failed:?\s*/, '')}`;
-  return `未生效：${st.replace(/^inactive:?\s*/, '') || st}`;
-}
-
-/** Read-only view of what the core applied for fake IPv6 (status API fake6). */
+/** Read-only view of the fake IPv6 settings (status API fake6). Since r30 the core applies fake6
+ * itself (listener local.fake6) and reports no fake6 state of its own; the kited-era view (applied
+ * address, networks, counters) had nothing left writing it and is gone. */
 function Fake6Status() {
   const f = useStore((s) => s.status?.fake6);
   if (!f || !f.enabled) return null;
-  const n = (x: number | null) => (x === null || x === undefined ? '—' : String(x));
   return (
-    <Section title="虚拟 IPv6 状态" icon="activity" footer="fake6_drop 是没被接管、在虚拟网卡里丢掉的包，正常应为 0；redirected6 是交给核心的 IPv6 包。">
-      <ListItem title="状态" subtitle={fake6State(f.state)} />
-      <ListItem title="内核支持 dummy 网卡" value={f.dummyLink === null ? '未检测' : f.dummyLink ? '支持' : '不支持'} />
-      <ListItem title="当前假地址" subtitle={f.address || '（未生效）'} value={f.configured && f.address && f.configured !== f.address ? `设置为 ${f.configured}，重新应用后生效` : undefined} />
-      <ListItem title="带假默认路由的网络" subtitle={f.nets.length ? f.nets.join('，') : f.tables.length ? f.tables.join('，') : '无（都有真实 IPv6，或没有网络）'} />
-      <ListItem title="fake6_drop" value={n(f.fake6Drop)} />
-      <ListItem title="redirected6" value={n(f.redirected6)} />
+    <Section title="虚拟 IPv6 状态" icon="activity" footer="假地址随本机 eBPF 接管交给核心（listener 的 local.fake6），改动在重新应用后生效；核心是否接管成功请看「eBPF 诊断」与核心日志。">
+      <ListItem title="假地址" subtitle={f.configured || '（无有效地址）'} value={f.prefer === 'ipv6' ? '优先 IPv6' : '优先 IPv4'} />
     </Section>
   );
 }

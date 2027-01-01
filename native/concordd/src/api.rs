@@ -327,7 +327,7 @@ fn status(c: &Ctx) -> R {
             json_str(&c.ini.get("EBPF_SHARED_DNS_MODE")),
             json_str(&wd),
             json_str(&up),
-            crate::fake6::status_json(p, &c.ini),
+            crate::fake6::status_json(&c.ini),
             // Wi-Fi policy (docs/ebpf-config.md §12.4): enabled, mode, wifi, ssid, active,
             // defaultMode, note (wifipolicy.rs)
             crate::wifipolicy::status_json(p, &c.ini),
