@@ -783,3 +783,15 @@ CI：release.yml core 作业删「eBPF object (aarch64)」「Inspect the eBPF ob
 | `fake6::tests::status_from_files` | 从 state.json / ebpf.features / ebpf.probe.json 组出状态 | 改为 `fake6::tests::status_from_settings`（三个设置键）+ 反向 `no_kited_era_keys`、`reads_no_retired_files` |
 | `tests/panel/e2e.py` "fake6: current fake address shown"、"networks with the fake default route shown"、"dummy link support shown"、"feature state shown"、"pending address change shown" | 面板显示 kited 应用结果 | 改为 "fake6: configured fake address shown"、反向 "fake6: no kited-era rows"、"the address follows 优先 IPv6" |
 | `tests/api/golden/{status,status-running,status-wifi-hidden,status-wifi-policy,auth-localhost,auth-origin-ok}.body` 的 `fake6` 对象 | 十个键 | 三个键（只删键，不改其余） |
+
+## concordd：生成配置不再持久化假 IP 池（fix/c6-store-fake-ip，ck32 C6）
+
+决定 + NetProxy 引用见 docs/open-questions.md「C6」：NetProxy dfa0788 `src/defaults/config/singbox/config.json:6` 只开
+`cache_file.enabled`、不设 `store_fakeip`；`tests/module_scripts_test.sh:70-72` 禁止默认配置出现 `store_fakeip`。
+无用例删除或跳过，只改期望：
+
+| 用例 | 原期望 | 新期望 |
+|---|---|---|
+| tests/gen/golden 下 28 份金样 | `"store-fake-ip": true` | `"store-fake-ip": false`（只改这一值） |
+| tests/entries/golden.txt 的 `./profile.yaml`、`./scripts/profile.default.yaml` 哈希（12 行） | `df98b2ce4f39`（模板 `store-fake-ip: true`） | `2cde0e05bda3`（模板 `store-fake-ip: false`，文件其余不变） |
+| 新增 `gen::tests::gen_profile_section_keeps_selected_not_fake_ip` | — | `{"store-selected":true,"store-fake-ip":false}` |
