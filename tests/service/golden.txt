@@ -99,7 +99,7 @@ out: REJECTED 核心没有接受这份修订
 log: [<time>] <svc> rollback <ts>: by (not set); parents: <p>
 ctl: PUT /configs?force=true auth=Bearer <tok> {"path":"<T>/data/run/profile.next.yaml"}
 == service revisions (exit 0)
-out: [{"ts":<ts>,"how":"start","profile":"","size":3279,"current":true}]
+out: [{"ts":<ts>,"how":"start","profile":"","size":3314,"current":true}]
 == service apply (controller does not answer: restart) (exit 0)
 out: [<time>] controller did not take the profile (no answer), restarting the core
 out: OK 已重启核心；还没有配置，核心先以直连模式运行；在面板「配置」里添加订阅后自动生效
