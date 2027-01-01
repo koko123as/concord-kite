@@ -9,7 +9,8 @@
 //! data plane's `LocalEgressProgramFD(Ethernet)`, and its ICMP echo-reply filter when enabled) on
 //! concord6 as a clsact egress filter, so apps' IPv6 routed into the dummy is taken over like on
 //! the uplink; without it the packets would just be dropped by the dummy. The filter goes with the
-//! resource (before the link), and is put back when a network change finds concord6 re-created.
+//! resource (before the link; the link goes even when a filter does not detach), and is put back
+//! when a network change finds concord6 re-created or one of its filters missing.
 //! Not done: the diagnostics' own `fake6` attachment role (docs §5) is not reported yet.
 
 use std::net::Ipv6Addr;
@@ -17,12 +18,14 @@ use std::sync::{Arc, Mutex};
 
 use concord_common::ext::{ListenerDeps, Subscription};
 use core_ebpf_config::config::DataPlaneKind;
+use core_ebpf_config::tc_cleanup::TcFilterRole;
 use core_ebpf_runtime_core::lifecycle::Resource;
 use core_ebpf_tc::attach::{
     close_filters, update_interface_attachment, InterfaceAttachment, InterfaceRole, LinkFraming, ProgramFds, TcLinkOps,
 };
 use core_ebpf_tc::backend::TcBackend;
 use core_ebpf_tc::dataplane_ops_prod::BackendPrograms;
+use core_ebpf_tc::dataplane_reconcile::{clear_stale_attachments, filters_attached, TcFilterQuery};
 use core_ebpf_tc::fake6_runtime::{Fake6, SysFake6Kernel, FAKE6_IFNAME};
 use core_ebpf_tc::netlink::{AttachedFilter, NetlinkTcOps};
 use core_ebpf_tc::TcError;
@@ -68,20 +71,57 @@ pub fn attach_fake6_egress<O: TcLinkOps + ?Sized, P: ProgramFds + ?Sized>(
 }
 
 /// After a network change: the attachment again when concord6 has another index now (the old
-/// link and its filters are gone), else nothing. A missing concord6 is an error (the fake6
-/// reconcile has just ensured it).
-pub fn refresh_fake6_egress<O: TcLinkOps + ?Sized, P: ProgramFds + ?Sized>(
+/// link and its filters are gone); with the same index, the filters the role needs are checked
+/// and a missing one is put back (§261: sing-ebpf 57b271b `runtime/tc_reconcile.go:284-382`
+/// filtersAttached, then `:384` clearStaleAttachments and the incremental attach, as
+/// dataplane_reconcile.rs does for the uplinks). `Ok(true)` when anything was attached. A missing
+/// concord6 is an error (the fake6 reconcile has just ensured it).
+pub fn refresh_fake6_egress<O: TcFilterQuery + ?Sized, P: ProgramFds + ?Sized>(
     ops: &mut O,
     attachment: &mut Option<InterfaceAttachment<O::Filter>>,
     programs: &P,
     priority: u16,
 ) -> Result<bool, TcError> {
     let index = ops.link_index(FAKE6_IFNAME).map_err(|e| e.cause(format!("local.fake6: find {FAKE6_IFNAME}")))?;
-    if attachment.as_ref().is_some_and(|a| a.interface_index == index) {
-        return Ok(false);
+    if let Some(a) = attachment.as_mut().filter(|a| a.interface_index == index) {
+        let icmp = programs.icmp_echo_reply_enabled(TcFilterRole::LocalIcmp);
+        let inspect = format!("local.fake6: inspect TC eBPF interface {FAKE6_IFNAME}");
+        if filters_attached(ops, a, priority, icmp).map_err(|e| e.cause(inspect.clone()))? {
+            return Ok(false);
+        }
+        clear_stale_attachments(ops, a, priority, icmp).map_err(|e| e.cause(inspect))?;
+        let role = InterfaceRole { local: true, shared: false };
+        update_interface_attachment(ops, a, role, programs, false, priority)
+            .map_err(|e| e.cause(format!("local.fake6: attach TC eBPF interface {FAKE6_IFNAME}")))?;
+        return Ok(true);
     }
     *attachment = Some(attach_fake6_egress(ops, programs, priority)?);
     Ok(true)
+}
+
+/// Closing fake6: the egress filters first (they live on the link), then the link and its routes
+/// even when a filter could not be detached (§261: deleting concord6 takes its clsact and filters
+/// with it; leaving the link would black-hole apps' IPv6 until the next close). Both errors are
+/// returned together. The attachment is forgotten once its filters are detached or the link is
+/// gone; when neither worked it stays for the next close (§247: what cannot be removed is kept).
+pub fn close_fake6_egress_then_link<O: TcLinkOps + ?Sized>(
+    ops: &mut O,
+    attachment: &mut Option<InterfaceAttachment<O::Filter>>,
+    close_link: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let filters = match attachment.as_mut() {
+        Some(a) => close_filters(ops, a).map_err(|e| e.message),
+        None => Ok(()),
+    };
+    let link = close_link();
+    if filters.is_ok() || link.is_ok() {
+        *attachment = None;
+    }
+    match (filters, link) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+        (Err(f), Err(l)) => Err(format!("({f} | {l})")),
+    }
 }
 
 /// The TC data plane's backend and priority the concord6 egress filter is attached with.
@@ -104,14 +144,13 @@ struct Fake6State {
 
 impl Fake6State {
     /// the egress filters first (they live on the link), then the link and its routes
+    /// (`close_fake6_egress_then_link`: the link goes even when a filter did not)
     fn close(&mut self) -> Result<(), String> {
-        if let Some((_, Some(a))) = self.egress.as_mut() {
-            close_filters(&mut NetlinkTcOps, a).map_err(|e| e.message)?;
+        let fake6 = &mut self.fake6;
+        match self.egress.as_mut() {
+            Some((_, a)) => close_fake6_egress_then_link(&mut NetlinkTcOps, a, || fake6.close(&mut SysFake6Kernel)),
+            None => fake6.close(&mut SysFake6Kernel),
         }
-        if let Some((_, a)) = self.egress.as_mut() {
-            *a = None;
-        }
-        self.fake6.close(&mut SysFake6Kernel)
     }
 }
 
@@ -174,8 +213,9 @@ impl Resource for Fake6Resource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_ebpf_config::tc_cleanup::{tc_slot_filter, TcFilterRole};
+    use core_ebpf_config::tc_cleanup::tc_slot_filter;
     use core_ebpf_tc::attach::{FilterSpec, RolePrograms};
+    use core_ebpf_tc::dataplane_reconcile::LinkInfo;
 
     /// kite Q8 (docs/ebpf-config.md §5; no upstream counterpart, NetProxy dfa0788 has no fake6)
     #[test]
@@ -191,6 +231,9 @@ mod tests {
     struct Ops {
         index: i32,
         fail_attach: Option<String>,
+        fail_detach: bool,
+        /// filters removed from outside: `filter_attached` says false for these names
+        gone: Vec<String>,
         log: Vec<String>,
     }
 
@@ -215,8 +258,25 @@ mod tests {
             Ok(spec.clone())
         }
         fn detach_filter(&mut self, f: &FilterSpec) -> Result<(), TcError> {
+            if self.fail_detach {
+                return Err(TcError::kernel("EBUSY"));
+            }
             self.log.push(format!("detach {}", f.name));
             Ok(())
+        }
+    }
+
+    impl TcFilterQuery for Ops {
+        fn link_lookup(&mut self, _: &str) -> Result<Option<LinkInfo>, TcError> {
+            Ok((self.index != 0).then(|| LinkInfo {
+                index: self.index,
+                encap_type: "ether".into(),
+                hardware_addr_len: 6,
+            }))
+        }
+        fn filter_attached(&mut self, _: i32, _: u32, name: &str, _: u16, _: u16) -> Result<bool, TcError> {
+            self.log.push(format!("query {name}"));
+            Ok(!self.gone.iter().any(|g| g == name))
         }
     }
 
@@ -281,5 +341,71 @@ mod tests {
         assert!(refresh_fake6_egress(&mut ops, &mut none, &PROGS, 1).unwrap());
         ops.index = 0;
         assert!(refresh_fake6_egress(&mut ops, &mut a, &PROGS, 1).is_err());
+    }
+
+    /// §261 (sing-ebpf 57b271b runtime/tc_reconcile.go:284-382 filtersAttached, :384
+    /// clearStaleAttachments): with concord6's index unchanged, a filter removed from outside is
+    /// found and only that filter is attached again; with every filter in place nothing is.
+    #[test]
+    fn refresh_puts_back_a_removed_filter() {
+        let progs = RolePrograms { local_icmp: Some(11), ..PROGS };
+        let mut ops = Ops { index: 9, ..Default::default() };
+        let mut a = Some(attach_fake6_egress(&mut ops, &progs, 2).unwrap());
+        let (local, icmp) = (
+            tc_slot_filter(FAKE6_SLOT, 0, TcFilterRole::Local),
+            tc_slot_filter(FAKE6_SLOT, 0, TcFilterRole::LocalIcmp),
+        );
+        ops.log.clear();
+        assert!(!refresh_fake6_egress(&mut ops, &mut a, &progs, 2).unwrap());
+        assert!(ops.log.contains(&format!("query {}", local.name)));
+        assert!(ops.log.contains(&format!("query {}", icmp.name)));
+        assert!(!ops.log.iter().any(|l| l.starts_with("attach")));
+        // the ICMP filter was deleted (tc filter del): it alone comes back, same index
+        ops.gone = vec![icmp.name.clone()];
+        ops.log.clear();
+        assert!(refresh_fake6_egress(&mut ops, &mut a, &progs, 2).unwrap());
+        let attached: Vec<_> = ops.log.iter().filter(|l| l.starts_with("attach")).cloned().collect();
+        assert_eq!(attached, [format!("attach 9 {} fd=11 prio=2", icmp.name)]);
+        assert!(!ops.log.iter().any(|l| l.starts_with("detach")));
+        let a = a.unwrap();
+        assert_eq!(a.interface_index, 9);
+        assert!(a.local.is_some() && a.local_icmp.is_some());
+    }
+
+    /// §261: a filter that cannot be detached does not keep concord6: the link is still closed
+    /// and both errors come back together; with the link gone the attachment is forgotten, and
+    /// when the link stays too the attachment is kept for the next close (§247).
+    #[test]
+    fn close_removes_the_link_even_when_a_filter_stays() {
+        let mut ops = Ops { index: 9, ..Default::default() };
+        let mut a = Some(attach_fake6_egress(&mut ops, &PROGS, 1).unwrap());
+        ops.fail_detach = true;
+        let mut link_closed = false;
+        let e = close_fake6_egress_then_link(&mut ops, &mut a, || {
+            link_closed = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(link_closed);
+        assert!(e.contains("EBUSY"), "{e}");
+        assert!(a.is_none());
+        // neither worked: both errors, the attachment kept
+        let mut a = Some(attach_fake6_egress(&mut ops, &PROGS, 1).unwrap());
+        let e = close_fake6_egress_then_link(&mut ops, &mut a, || Err("local.fake6: delete concord6: EBUSY".into()))
+            .unwrap_err();
+        assert!(e.starts_with('(') && e.contains(" | local.fake6: delete concord6"), "{e}");
+        assert!(a.is_some());
+        // all fine: filters detached first, then the link
+        ops.fail_detach = false;
+        ops.log.clear();
+        let mut order = Vec::new();
+        close_fake6_egress_then_link(&mut ops, &mut a, || {
+            order.push("link");
+            Ok(())
+        })
+        .unwrap();
+        assert!(ops.log.iter().any(|l| l.starts_with("detach")));
+        assert_eq!(order, ["link"]);
+        assert!(a.is_none());
     }
 }
