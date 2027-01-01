@@ -1132,8 +1132,8 @@ mod tests {
 
     /// A started UDP listener bound to loopback, its batch slot published (`published`) or not.
     fn udp_listener(published: bool) -> core_ebpf_tc::tc_listeners::ProdListener {
-        use core_ebpf_tc::tc_listeners::{ListenerNetwork, ProdListener};
-        let l = ProdListener::open_at(ListenerNetwork::Udp, false, 0, "127.0.0.1".parse().unwrap()).unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let l = core_ebpf_tc::tc_listeners::ProdListener::udp_from_bound(socket).unwrap();
         if published {
             let slot = l.udp_receiver().unwrap().batch_slot();
             *slot.lock().unwrap() = Some(Arc::new(core_ebpf_tc::udp_oob_batch::OobPacketBatchCounters::default()));

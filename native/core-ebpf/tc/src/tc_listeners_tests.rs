@@ -710,12 +710,18 @@ fn lc7_set_udp_read_diagnostics_order_and_skips() {
     assert_eq!(got[0].listener, "packet_rewrite/udp6");
 }
 
-/// LC7 over production listeners: a started UDP listener reports nothing until its read loop
-/// publishes a batch reader (common/listener/listener_udp.go:221-229), then its reader's counters.
+/// LC7 over production listeners (`ProdListener::udp_from_bound`, unprivileged): a started UDP
+/// listener reports nothing until its read loop publishes a batch reader
+/// (common/listener/listener_udp.go:221-229), then its reader's counters.
 #[test]
 fn lc7_prod_set_reports_only_published_batch_readers() {
     let mut set: InternalListenerSet<ProdListener> = InternalListenerSet::default();
-    set.udp4 = Some(ProdListener::open_at(ListenerNetwork::Udp, false, 0, "127.0.0.1".parse().unwrap()).unwrap());
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    set.udp4 = Some(ProdListener::udp_from_bound(socket).unwrap());
+    // the listener over the bound socket reports its port and gives a read side
+    assert_eq!(set.udp4.as_ref().unwrap().local_port().unwrap(), port);
+    assert_eq!(set.udp4.as_ref().unwrap().udp_receiver().unwrap().local().port(), port);
     assert!(set.udp_read_diagnostics("cgroup").is_empty());
     let slot = set.udp4.as_ref().unwrap().udp_receiver().unwrap().batch_slot();
     *slot.lock().unwrap() = Some(Arc::new(crate::udp_oob_batch::OobPacketBatchCounters::default()));

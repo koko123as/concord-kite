@@ -447,6 +447,20 @@ impl ProdListener {
         })
     }
 
+    /// A UDP listener over an already bound datagram socket, without the listener options (L7 needs
+    /// CAP_NET_ADMIN): tests of what reads the listener (LC7/LC8) run unprivileged over it.
+    pub fn udp_from_bound(socket: std::net::UdpSocket) -> std::io::Result<Self> {
+        let local = socket.local_addr()?;
+        Ok(Self {
+            network: ListenerNetwork::Udp,
+            ipv6: local.is_ipv6(),
+            fd: Some(Arc::new(OwnedFd::from(socket))),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            listen: local.ip(),
+            udp_batch: Default::default(),
+        })
+    }
+
     /// The socket, for the accept / read loop (b.4).
     pub fn socket(&self) -> Option<&OwnedFd> {
         self.fd.as_deref()
