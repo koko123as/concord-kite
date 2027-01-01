@@ -13,7 +13,7 @@ name = "core_ebpf_tc"
 # `cargo test -p core-ebpf-tc` needs no nightly / bpf-linker.
 # Kernel effects (map writes, rtnetlink) sit behind traits; the system implementations are in
 # `sys` and `netlink`, the decisions and their rollback are pure and tested here. Nothing here
-# depends on the concord core: the FlowHandler glue is ext's (see `flow`).
+# depends on the concord core: the FlowHandler glue is ext's.
 [dependencies]
 # aya_load: the TcObjectLoader over aya and the object rewriter (b.2)
 aya = { version = "0.16", default-features = false }

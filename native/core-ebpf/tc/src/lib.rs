@@ -33,7 +33,6 @@
 //! - [`rtnl_monitor`]: the listener's own rtnetlink network-update and default-interface monitors
 //!   (sing-tun `monitor_linux.go`, `monitor_shared.go`).
 //! - [`monitor`]: the interface-monitor loop wiring and the bypass rule-set retry bridge.
-//! - [`flow`]: the original-destination record ext turns into concord's `FlowMeta`.
 //! - [`sys`]: the `tc_control` map writer over raw bpf(2).
 //! - [`aya_load`]: the [`load::TcObjectLoader`] over aya and the object rewriter (b.2).
 //! - [`aya_later`]: the later loads over a runtime's maps over aya (B7 kernel side: private lookup,
@@ -85,7 +84,6 @@ pub mod delivery_netlink;
 pub mod delivery_prod;
 pub mod destination_backend;
 pub mod error;
-pub mod flow;
 pub mod host_policy;
 pub mod icmp_echo_reply;
 pub mod icmp_echo_reply_prod;
