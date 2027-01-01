@@ -145,9 +145,10 @@
 //!   [`TcConnWarnings`] per listener.
 //!
 //! Not wired yet (left at their zero value until their owners report them):
-//! - the kernel-runtime owners' own resources other than the TC data plane's (R27 B 遗留; K4 wires
-//!   the TC one): K1 snapshots which owners run, K2 lists each other present one as unwired
-//!   (`status: unknown` naming them), K3 runs the scan
+//! - the kernel-runtime owners' own resources other than the TC data plane's and the cgroup
+//!   backend's (R27 B 遗留; K4 wires the TC one, K5 the cgroup one): K1 snapshots which owners
+//!   run, K2 lists each other present one as unwired (`status: unknown` naming them), K3 runs the
+//!   scan
 //!   (`core_ebpf_tc::runtime_resources`) inside the S10 gate; a provider registered without owners
 //!   still answers [`OWNERS_NOT_WIRED`].
 
@@ -1006,14 +1007,20 @@ impl ListenerRuntime {
     /// K1: diagnostics_api.go:81-93 — under the listener's locks, which owners run: the cgroup
     /// backend (`cgroupBackendInstance`), the TC data plane (`tcDataPlaneInstance`), the
     /// self-bypass, the process tracker (when it is a `kernelRuntimeOwner`) and the shared
-    /// packet-rewrite backend (`sharedBackendInstance`). The TC data plane reports its resources
-    /// (K4); the others do not yet (R27 B 遗留), so each present one is listed as unwired (K2).
+    /// packet-rewrite backend (`sharedBackendInstance`). The cgroup backend (K5) and the TC data
+    /// plane (K4) report their resources; the others do not yet (R27 B 遗留), so each present one
+    /// is listed as unwired (K2).
     pub fn kernel_owners(&self) -> KernelOwners {
         let mut owners = KernelOwners::default();
         if let Some(interfaces) = &self.interfaces {
             let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
+            // K5: the cgroup backend reports its own resources (`i.cgroupBackendInstance()`): the
+            // owner is taken here, its resources are read later by the scan under its own lock
             if i.cgroup.is_some() {
-                owners.unwired.push("cgroup");
+                match self.cgroup.as_ref().and_then(|r| (r.1)()) {
+                    Some(owner) => owners.wired.push(owner),
+                    None => owners.unwired.push("cgroup"),
+                }
             }
             // K4: the TC data plane reports its own resources (`i.tcDataPlaneInstance()`)
             if let Some(tc) = &i.tc {
@@ -1421,6 +1428,76 @@ mod tests {
         assert_eq!((d.map_occupancy.status.as_str(), d.map_occupancy.error.as_str()), ("pass", ""));
         assert_eq!((d.programs[0].id, d.programs[0].type_.as_str()), (9, "SchedCLS"));
         assert_eq!(reads.load(Ordering::SeqCst), 1, "the scan reads the snapshot, not the plane");
+    }
+
+    /// K5 — diagnostics_api.go:83 `i.cgroupBackendInstance()`: with the listener's cgroup backend
+    /// published, the current backend is a wired owner (its resources read by the scan, under
+    /// its own lock); without a backend to read it stays listed as unwired.
+    #[test]
+    fn k5_cgroup_backend_is_a_wired_owner() {
+        use core_ebpf_config::cgroup_network::CgroupNetworkBackend;
+        use core_ebpf_tc::runtime_resources::RuntimeProgram;
+        struct Backend;
+        impl CgroupNetworkBackend for Backend {
+            fn update_host_addresses(&self, _: &[std::net::IpAddr]) -> Result<(), String> {
+                Ok(())
+            }
+            fn reset_network_state(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        struct Owner;
+        impl KernelRuntimeOwner for Owner {
+            fn runtime_resources(&self) -> RuntimeResources {
+                let mut r = RuntimeResources::default();
+                r.add_program(Ok(Some(RuntimeProgram {
+                    id: 11,
+                    name: "sb_cg_connect4".into(),
+                    program_type: 18,
+                    map_ids: vec![],
+                })));
+                r
+            }
+        }
+        let runtime = |owner: Option<Arc<dyn KernelRuntimeOwner>>| {
+            let interfaces: SharedInterfaces = Arc::new(Mutex::new(crate::interfaces::Interfaces {
+                state: core_ebpf_tc::interfaces::TcInterfaceState::new(false, Vec::new(), false, false),
+                tc: None,
+                shared: None,
+                maintenance: None,
+                tc_backend: Default::default(),
+                shared_reconcile_failures: Default::default(),
+                udp_resets: Default::default(),
+                cgroup: Some(Arc::new(Backend)),
+                cgroup_recovery: Default::default(),
+                fakeip_icmp_route: Default::default(),
+            }));
+            let reader =
+                crate::cgroup_dataplane::CgroupDiagnosticsReader(Arc::new(|| None), Arc::new(move || owner.clone()));
+            ListenerRuntime {
+                interfaces: Some(interfaces),
+                workers: Arc::new(Mutex::new(InboundWorkers::default())),
+                local_socket_assign: false,
+                shared_socket_assign: false,
+                udp: TcUdpStats::default(),
+                self_bypass: None,
+                sweep: None,
+                cgroup_overflow: Arc::default(),
+                cgroup_stats: None,
+                shared_udp: Default::default(),
+                cgroup: Some(reader),
+                process_tracker: None,
+                warnings: Default::default(),
+                receive: Default::default(),
+            }
+        };
+        let r = runtime(Some(Arc::new(Owner)));
+        let owners = r.kernel_owners();
+        assert_eq!((owners.wired.len(), owners.unwired.len()), (1, 0));
+        let d = inspect_kernel_owners(&CancelToken::default(), &ProdRuntimeKernel, move || r.kernel_owners());
+        assert_eq!((d.map_occupancy.status.as_str(), d.programs[0].id), ("pass", 11));
+        let owners = runtime(None).kernel_owners();
+        assert_eq!((owners.wired.len(), owners.unwired), (0, vec!["cgroup"]));
     }
 
     /// K1 — diagnostics_api.go:81-93 over a listener with nothing running: no owner.
