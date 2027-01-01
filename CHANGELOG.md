@@ -1,10 +1,8 @@
 # Changelog
 
-## 下一版（草稿，版本号与日期待定，未发版）
+## r10（2027-01-02）
 
-> 发版准备草稿（wip）：module.prop / update.json 仍是 r9-fix3，版本号等用户点头后再改，步骤见 `docs/release-prep.md`。
-> 发版前还要：原挡发版项（默认 TCP+UDP + socket_assign 下 eBPF 入站的 UDP NAT / reply sweeper）已修（批 69），待模拟器 / 真机确认；真机按 `docs/device-check.md` §8a（S1-1…S1-22）点按。
-> 以下全部未在真机验证。
+> 模块版本 v0.1.2（versionCode 1000）。本版经 CI 与 Android 模拟器（API 34）验证；真机点按清单见 `docs/device-check.md` §8a。
 
 ### 架构
 - **eBPF 数据面对齐 NetProxy 出货核心**（reF1nd/sing-box e04d310 + sing-ebpf 57b271b，宿主 NetProxy dfa07887）：核心里的 eBPF 入站（`native/core-ebpf`，Rust 移植，仓库内不含 Go）按 sing-box 的 `ebpf` 入站字段工作，分本机（local）与共享 / 热点（shared）两条路径；本机接管方式 `EBPF_LOCAL_DATA_PLANE`（默认 `socket_assign`，可选 `cgroup`）；共享路径 `EBPF_SHARED_DATA_PLANE`（默认关；默认 `socket_assign`，可选 `packet_rewrite`）。不再有 TProxy 端口、iptables / ip6tables 辅助规则和按网卡拦截。
