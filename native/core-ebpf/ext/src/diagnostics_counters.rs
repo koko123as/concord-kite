@@ -31,8 +31,8 @@
 //!   `shared_stat(index)`, sing-ebpf shared_network_flow.go:521-566). The `shared_rewrite.`
 //!   selections (:384) are not reachable from the listener and stay absent.
 //! - `fakeip_icmp` reads the TC backend itself (its `ICMPEchoReplyEnabled` and responder
-//!   counts, icmp-reply); the shared backend's source is [`IcmpEchoReplyNotLoaded`] until the
-//!   shared packet-rewrite backend holds a responder (shared BO5).
+//!   counts, icmp-reply) and the shared packet-rewrite backend through the listener's
+//!   [`SharedFlowBackend`] ([`FlowBackendIcmp`], tc shared_backend_ops SI9).
 
 use core_ebpf_config::runtime_diagnostics::{CounterSampleRecorder, EbpfCounters, EbpfRuntimeDiagnostics, SampleOwner};
 use core_ebpf_selfbypass::process_tracker::ProcessTrackerStats;
@@ -144,7 +144,7 @@ pub trait FakeIpIcmpCounterSource {
     fn icmp_echo_rewrite_failure_count(&self) -> Result<u64, String>;
 }
 
-/// CR2 for a backend without ICMP echo reply (the shared backend until it loads one): the counts
+/// CR2 for a backend without ICMP echo reply: the counts
 /// are `errBackendClosed` (tc_icmp_echo_reply.go:77-91 with a nil `icmpEchoReply`) and never read.
 pub struct IcmpEchoReplyNotLoaded;
 
@@ -177,6 +177,26 @@ impl FakeIpIcmpCounterSource for core_ebpf_tc::backend::TcBackend {
     }
     fn icmp_echo_rewrite_failure_count(&self) -> Result<u64, String> {
         core_ebpf_tc::backend::TcBackend::icmp_echo_rewrite_failure_count(self).map_err(|e| e.to_string())
+    }
+}
+
+/// CR2 for the shared packet-rewrite backend, read through the listener's [`SharedFlowBackend`]
+/// (shared_network_backend.go:578-585, 607-630; tc shared_backend_ops SI9): its
+/// `ICMPEchoReplyEnabled` and the responder's three counts (`errBackendClosed` without one).
+pub struct FlowBackendIcmp<'a>(pub &'a dyn SharedFlowBackend);
+
+impl FakeIpIcmpCounterSource for FlowBackendIcmp<'_> {
+    fn icmp_echo_reply_enabled(&self) -> bool {
+        self.0.icmp_echo_reply_enabled()
+    }
+    fn icmp_echo_reply_count(&self) -> Result<u64, String> {
+        self.0.icmp_echo_reply_count().map_err(|e| e.to_string())
+    }
+    fn icmp_echo_pass_through_count(&self) -> Result<u64, String> {
+        self.0.icmp_echo_pass_through_count().map_err(|e| e.to_string())
+    }
+    fn icmp_echo_rewrite_failure_count(&self) -> Result<u64, String> {
+        self.0.icmp_echo_rewrite_failure_count().map_err(|e| e.to_string())
     }
 }
 
@@ -429,6 +449,58 @@ mod tests {
         let r = read_shared_rewrite(1u64, &FlowBackendCounters(&Nil));
         assert_eq!(r.value, SharedRewriteCounters::default());
         assert_eq!(r.error.unwrap().lines().count(), 4);
+    }
+
+    /// CR2 over a listener's shared backend — shared_network_backend.go:578-585, 607-630 (tc
+    /// shared_backend_ops SI9): [`FlowBackendIcmp`] is the backend's enabled flag and the
+    /// responder's three counts (a failed read adds 0 and joins the error); a nil backend is not
+    /// enabled, so no sample.
+    #[test]
+    fn cr2_flow_backend_icmp_reads_the_shared_responder() {
+        use core_ebpf_tc::shared_network::FlowHandle;
+        use core_ebpf_tc::TcError;
+        struct Responder;
+        impl SharedFlowBackend for Responder {
+            fn lookup_flow(
+                &self,
+                _: u8,
+                _: std::net::SocketAddr,
+                _: std::net::SocketAddr,
+            ) -> Result<(std::net::SocketAddr, Vec<u8>, FlowHandle), TcError> {
+                Err(TcError::kernel("unused"))
+            }
+            fn release_flow(&self, _: &FlowHandle) {}
+            fn icmp_echo_reply_enabled(&self) -> bool {
+                true
+            }
+            fn icmp_echo_reply_count(&self) -> Result<u64, TcError> {
+                Ok(41)
+            }
+            fn icmp_echo_pass_through_count(&self) -> Result<u64, TcError> {
+                Err(TcError::kernel("read icmp_echo_reply_stats"))
+            }
+            fn icmp_echo_rewrite_failure_count(&self) -> Result<u64, TcError> {
+                Ok(43)
+            }
+        }
+        struct Nil;
+        impl SharedFlowBackend for Nil {
+            fn lookup_flow(
+                &self,
+                _: u8,
+                _: std::net::SocketAddr,
+                _: std::net::SocketAddr,
+            ) -> Result<(std::net::SocketAddr, Vec<u8>, FlowHandle), TcError> {
+                Err(TcError::kernel("unused"))
+            }
+            fn release_flow(&self, _: &FlowHandle) {}
+        }
+        let r = read_fakeip_icmp(None, icmp_source(2u64, &FlowBackendIcmp(&Responder))).unwrap();
+        assert_eq!((r.value.replies, r.value.pass_through, r.value.rewrite_failure_drops), (41, 0, 43));
+        assert!(r.error.unwrap().contains("read icmp_echo_reply_stats"));
+        assert!(!FlowBackendIcmp(&Nil).icmp_echo_reply_enabled());
+        assert!(FlowBackendIcmp(&Nil).icmp_echo_reply_count().is_err());
+        assert!(read_fakeip_icmp(None, icmp_source(2u64, &FlowBackendIcmp(&Nil))).is_none());
     }
 
     struct Icmp {

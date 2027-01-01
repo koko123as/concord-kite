@@ -818,14 +818,14 @@ pub fn read_counters(
     tracker: Option<&Arc<core_ebpf_selfbypass::process_tracker::ProcessTracker>>,
 ) -> crate::diagnostics_counters::CounterReads {
     use crate::diagnostics_counters as dc;
-    let not_loaded = dc::IcmpEchoReplyNotLoaded;
-    let shared_owner = shared.map(dc::owner_of);
+    let shared_icmp = shared.map(|b| dc::FlowBackendIcmp(&**b));
     dc::CounterReads {
         shared_rewrite: shared.map(|b| dc::read_shared_rewrite(dc::owner_of(b), &dc::FlowBackendCounters(&**b))),
         fakeip_icmp: dc::read_fakeip_icmp(
             // CR2: the TC backend's own responder (tc_icmp_echo_reply.go:19-26, 77-91)
             tc.and_then(|b| dc::icmp_source(dc::owner_of(b), &**b)),
-            shared_owner.and_then(|o| dc::icmp_source(o, &not_loaded)),
+            // CR2: the shared backend's responder through the listener's handle (tc SI9)
+            shared.zip(shared_icmp.as_ref()).and_then(|(b, s)| dc::icmp_source(dc::owner_of(b), s)),
         ),
         tc: tc.map(|b| dc::read_tc(dc::owner_of(b), b.stats().map_err(|e| e.to_string()))),
         process: tracker.map(|t| dc::read_process(dc::owner_of(t), t.stats().map_err(|e| e.to_string()))),
@@ -2117,7 +2117,7 @@ mod tests {
         let shared = reads.shared_rewrite.clone().unwrap();
         assert_eq!(shared.owner, crate::diagnostics_counters::owner_of(&flows));
         assert_eq!(shared.value.token_reservation_failures, Some(4));
-        assert!(reads.fakeip_icmp.is_none(), "ICMP echo reply is not loaded by this port");
+        assert!(reads.fakeip_icmp.is_none(), "no responder: ICMPEchoReplyEnabled is false");
         let d = build_snapshot(
             &spec(DataPlaneKind::Disabled, DataPlaneKind::PacketRewrite),
             "",

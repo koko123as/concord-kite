@@ -334,6 +334,39 @@ fn bo5_icmp_echo_reply_follows_the_responder() {
     assert_eq!(SharedRewriteBackendOps::icmp_program_fd(&b), -1);
 }
 
+/// SI9 — shared_network_backend.go:578-585, 607-630; sing-box diagnostics_snapshot.go:412-413:
+/// the listeners' handle (the plane's `flow_backend()`) answers the responder's enabled flag and
+/// counters; a nil backend (the trait's defaults) is not enabled and its counts are
+/// `errBackendClosed`.
+#[test]
+fn si9_icmp_through_the_listeners_handle() {
+    let (mut b, _) = backend(Flows::default());
+    b.icmp_echo_reply = Some(Box::new(Icmp::default()));
+    let plane = SharedBackendRef::new(b);
+    let flows = SharedRewriteBackendOps::flow_backend(&plane).expect("the listeners' handle");
+    assert!(flows.icmp_echo_reply_enabled());
+    assert_eq!(flows.icmp_echo_reply_count(), Ok(300 + u64::from(core_ebpf_abi::icmp::STAT_REPLY)));
+    assert_eq!(flows.icmp_echo_pass_through_count(), Ok(300 + u64::from(core_ebpf_abi::icmp::STAT_PASS_THROUGH)));
+    assert_eq!(flows.icmp_echo_rewrite_failure_count(), Ok(300 + u64::from(core_ebpf_abi::icmp::STAT_REWRITE_FAILURE)));
+
+    struct Nil;
+    impl SharedFlowBackend for Nil {
+        fn lookup_flow(
+            &self,
+            _: u8,
+            _: std::net::SocketAddr,
+            _: std::net::SocketAddr,
+        ) -> Result<(std::net::SocketAddr, Vec<u8>, FlowHandle), TcError> {
+            Err(TcError::kernel("unused"))
+        }
+        fn release_flow(&self, _: &FlowHandle) {}
+    }
+    assert!(!Nil.icmp_echo_reply_enabled());
+    for r in [Nil.icmp_echo_reply_count(), Nil.icmp_echo_pass_through_count(), Nil.icmp_echo_rewrite_failure_count()] {
+        assert_eq!(r.unwrap_err().kind, crate::TcErrorKind::Closed);
+    }
+}
+
 /// SI7 — shared_network_backend.go:578-595, 607-630 (each under `b.access.RLock()`): through the
 /// plane's handle ([`SharedBackendRef`], BO9) the same enabled flag, program and counters, and the
 /// handle's close closes the responder.
