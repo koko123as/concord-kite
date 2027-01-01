@@ -651,3 +651,77 @@ fn l11j_prod_listener_close_ends_its_accept_loop() {
     handle.join().unwrap();
     assert!(logs.lock().unwrap().is_empty(), "{:?}", logs.lock().unwrap());
 }
+
+// ---- R26 ②c LC7 (sing-box 8fcc403 protocol/ebpf/listener.go:233-265) ----
+
+struct DiagFake(Option<crate::udp_oob_batch::OobPacketBatchReadDiagnostics>);
+
+impl UdpReadDiagnosticsSource for DiagFake {
+    fn udp_read_diagnostics(&self) -> Option<crate::udp_oob_batch::OobPacketBatchReadDiagnostics> {
+        self.0
+    }
+}
+
+fn read_diag(seed: u64) -> crate::udp_oob_batch::OobPacketBatchReadDiagnostics {
+    crate::udp_oob_batch::OobPacketBatchReadDiagnostics {
+        gro_enabled: seed % 2 == 1,
+        batch_size: 64,
+        read_buffer: 212992,
+        kernel_drops: seed,
+        read_batches: seed + 1,
+        full_batches: seed + 2,
+        max_batch: seed + 3,
+        partial_batches: seed + 4,
+        received_messages: seed + 5,
+        datagrams: seed + 6,
+        gro_packets: seed + 7,
+        gro_segments: seed + 8,
+        truncated: seed + 9,
+    }
+}
+
+/// LC7 — listener.go:246-260: every counter copied, the listener named as given.
+#[test]
+fn lc7_udp_receive_entry_copies_every_counter() {
+    let e = udp_receive_entry("cgroup/udp4".into(), &read_diag(11));
+    assert_eq!(e.listener, "cgroup/udp4");
+    assert!(e.gro_enabled);
+    assert_eq!((e.batch_size, e.read_buffer, e.kernel_drops), (64, 212992, 11));
+    assert_eq!((e.read_batches, e.full_batches, e.max_batch, e.partial_batches), (12, 13, 14, 15));
+    assert_eq!((e.received_messages, e.datagrams, e.gro_packets, e.gro_segments, e.truncated), (16, 17, 18, 19, 20));
+}
+
+/// LC7 — listener.go:233-265: udp4 then udp6; TCP slots, missing listeners and listeners without
+/// a batch reader (`loaded == false`) give no entry.
+#[test]
+fn lc7_set_udp_read_diagnostics_order_and_skips() {
+    let mut set: InternalListenerSet<DiagFake> = InternalListenerSet::default();
+    assert!(set.udp_read_diagnostics("socket_assign").is_empty());
+    set.tcp4 = Some(DiagFake(Some(read_diag(1))));
+    set.udp6 = Some(DiagFake(Some(read_diag(2))));
+    set.udp4 = Some(DiagFake(Some(read_diag(4))));
+    let got = set.udp_read_diagnostics("socket_assign");
+    let names: Vec<&str> = got.iter().map(|e| e.listener.as_str()).collect();
+    assert_eq!(names, ["socket_assign/udp4", "socket_assign/udp6"]);
+    assert_eq!((got[0].kernel_drops, got[1].kernel_drops), (4, 2));
+    set.udp4 = Some(DiagFake(None));
+    let got = set.udp_read_diagnostics("packet_rewrite");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].listener, "packet_rewrite/udp6");
+}
+
+/// LC7 over production listeners: a started UDP listener reports nothing until its read loop
+/// publishes a batch reader (common/listener/listener_udp.go:221-229), then its reader's counters.
+#[test]
+fn lc7_prod_set_reports_only_published_batch_readers() {
+    let mut set: InternalListenerSet<ProdListener> = InternalListenerSet::default();
+    set.udp4 = Some(ProdListener::open_at(ListenerNetwork::Udp, false, 0, "127.0.0.1".parse().unwrap()).unwrap());
+    assert!(set.udp_read_diagnostics("cgroup").is_empty());
+    let slot = set.udp4.as_ref().unwrap().udp_receiver().unwrap().batch_slot();
+    *slot.lock().unwrap() = Some(Arc::new(crate::udp_oob_batch::OobPacketBatchCounters::default()));
+    let got = set.udp_read_diagnostics("cgroup");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].listener, "cgroup/udp4");
+    assert_eq!(got[0].read_batches, 0);
+    set.udp4.as_mut().unwrap().close().unwrap();
+}

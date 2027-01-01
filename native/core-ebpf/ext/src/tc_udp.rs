@@ -488,6 +488,9 @@ pub struct UdpStatsView {
     pub nat: EbpfUdpNatDiagnostics,
     /// `i.udpReplySockets.snapshot()`
     pub reply_sockets: EbpfUdpReplySocketDiagnostics,
+    /// LC8: `udp.receive` (diagnostics_snapshot.go:326-327, :331 at 8fcc403), filled by
+    /// `crate::diagnostics_snapshot::UdpReceiveListeners`
+    pub receive: Vec<core_ebpf_config::runtime_diagnostics::EbpfUdpReceiveDiagnostics>,
 }
 
 impl TcUdpStats {

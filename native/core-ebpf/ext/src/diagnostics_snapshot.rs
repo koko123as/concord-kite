@@ -88,6 +88,11 @@
 //! - N14 with a started shared packet-rewrite UDP path, its client table's count is added to
 //!   `udp.session_count` and its NAT's diagnostics to `udp.nat` (diagnostics_snapshot.go:329-333;
 //!   `crate::shared_udp` SU-E7), before the snapshot is built.
+//! - LC8 (R26 ②c, sing-box 8fcc403 diagnostics_snapshot.go:326-327, :331): `udp.receive` lists
+//!   the batch readers of the cgroup listeners (`cgroup/udp4`, `cgroup/udp6`), then the TC
+//!   listeners (`socket_assign/…`), then the shared packet-rewrite listeners (`packet_rewrite/…`),
+//!   each set read under its own lock (`core_ebpf_tc::tc_listeners` LC7); a listener reading one
+//!   datagram at a time, or none started, lists nothing.
 //!
 //! Wired (review §135, then B1d, diag-extra, the cgroup UDP and shared UDP batches, batch 46):
 //! the TC and shared packet-rewrite attachments, the monitored default interface, the rule-set scopes, the TC
@@ -126,7 +131,6 @@
 //!
 //! Not wired yet (left at their zero value until their owners report them):
 //! - the `cgroup.` selections (:103; decision in `core_ebpf_tc::cgroup_diagnostics`);
-//! - `udp.receive` (the read loops keep no batch statistics yet, :326-327, :331);
 //! - the last error from the warning limiters (:170-204);
 //! - the kernel-runtime owners (S10, [`OWNERS_NOT_WIRED`]).
 
@@ -431,6 +435,8 @@ pub fn build_snapshot_sampled(
     d.udp.session_count = view.udp.session_count;
     d.udp.nat.add(&view.udp.nat);
     d.udp.reply_sockets = view.udp.reply_sockets;
+    // LC8: diagnostics_snapshot.go:326-327, :331 (8fcc403)
+    d.udp.receive = view.udp.receive.clone();
     // N9: diagnostics_snapshot.go:252-256; N10: :334-363 (the scheduler's part)
     view.cgroup_overflow.apply(&mut d.recovery);
     if let Some(state) = &view.cgroup_recovery {
@@ -689,6 +695,29 @@ pub fn read_counters(
     }
 }
 
+/// LC8: the listener sets `udp.receive` reads (diagnostics_snapshot.go:326-327, :331 at 8fcc403):
+/// `i.listeners` (here the cgroup set), `i.tcListeners`, `shared.listeners`.
+#[derive(Clone, Default)]
+pub struct UdpReceiveListeners {
+    pub cgroup: Option<crate::cgroup_dataplane::CgroupListeners>,
+    pub socket_assign: Option<crate::tc_dataplane::TcListeners>,
+    pub packet_rewrite: Option<crate::shared_rewrite_prod::SharedListeners>,
+}
+
+impl UdpReceiveListeners {
+    /// LC8: `cgroup`, `socket_assign`, then `packet_rewrite`; each set's lock taken alone.
+    pub fn read(&self) -> Vec<core_ebpf_config::runtime_diagnostics::EbpfUdpReceiveDiagnostics> {
+        let mut receive = Vec::new();
+        for (prefix, set) in
+            [("cgroup", &self.cgroup), ("socket_assign", &self.socket_assign), ("packet_rewrite", &self.packet_rewrite)]
+        {
+            let Some(set) = set else { continue };
+            receive.extend(set.lock().unwrap_or_else(|e| e.into_inner()).udp_read_diagnostics(prefix));
+        }
+        receive
+    }
+}
+
 /// The running listener's parts the snapshot reads (S13). Each lock is taken alone and released
 /// before the next, so a snapshot never holds two of them.
 #[derive(Clone)]
@@ -713,6 +742,8 @@ pub struct ListenerRuntime {
     pub cgroup: Option<crate::cgroup_dataplane::CgroupDiagnosticsReader>,
     /// CR4: `i.processTracker` (None: the listener keeps no slot).
     pub process_tracker: Option<crate::tc_dataplane::SharedTracker>,
+    /// LC8: the listener sets whose batch readers `udp.receive` lists.
+    pub receive: UdpReceiveListeners,
 }
 
 impl ListenerRuntime {
@@ -756,6 +787,8 @@ impl ListenerRuntime {
         };
         parts.scopes = bypass.map(|b| b.lock().0.clone());
         parts.udp = self.udp.read();
+        // LC8: each listener set's own lock, taken alone
+        parts.udp.receive = self.receive.read();
         // N14: diagnostics_snapshot.go:329-333
         self.shared_udp.add_to(&mut parts.udp.session_count, &mut parts.udp.nat);
         parts.self_bypass = self.self_bypass.as_ref().map(|r| r.diagnostics());
@@ -1050,6 +1083,7 @@ mod tests {
             shared_udp: Default::default(),
             cgroup: None,
             process_tracker: None,
+            receive: Default::default(),
         };
         let v = r.view();
         assert_eq!(v.attachments.len(), 0);
@@ -1088,11 +1122,68 @@ mod tests {
             shared_udp: shared,
             cgroup: None,
             process_tracker: None,
+            receive: Default::default(),
         };
         let v = r.view();
         assert_eq!(v.udp.session_count, 1);
         assert_eq!(v.udp.nat, nat.diagnostics());
         assert!(v.udp.nat.queue_byte_capacity > 0);
+    }
+
+    /// A started UDP listener bound to loopback, its batch slot published (`published`) or not.
+    fn udp_listener(published: bool) -> core_ebpf_tc::tc_listeners::ProdListener {
+        use core_ebpf_tc::tc_listeners::{ListenerNetwork, ProdListener};
+        let l = ProdListener::open_at(ListenerNetwork::Udp, false, 0, "127.0.0.1".parse().unwrap()).unwrap();
+        if published {
+            let slot = l.udp_receiver().unwrap().batch_slot();
+            *slot.lock().unwrap() = Some(Arc::new(core_ebpf_tc::udp_oob_batch::OobPacketBatchCounters::default()));
+        }
+        l
+    }
+
+    /// LC8 — sing-box 8fcc403 diagnostics_snapshot.go:326-327, :331: `udp.receive` lists the
+    /// cgroup set's batch readers, then the TC set's, then the shared packet-rewrite set's; a set
+    /// that is absent or whose listener reads one datagram at a time lists nothing.
+    #[test]
+    fn lc8_udp_receive_order_and_prefixes() {
+        use core_ebpf_tc::tc_listeners::InternalListenerSet;
+        let set = |l: Option<core_ebpf_tc::tc_listeners::ProdListener>| {
+            let mut s = InternalListenerSet::default();
+            s.udp4 = l;
+            Arc::new(Mutex::new(s))
+        };
+        assert!(UdpReceiveListeners::default().read().is_empty());
+        let listeners = UdpReceiveListeners {
+            cgroup: Some(set(Some(udp_listener(true)))),
+            socket_assign: Some(set(Some(udp_listener(false)))),
+            packet_rewrite: Some(set(Some(udp_listener(true)))),
+        };
+        let names: Vec<String> = listeners.read().into_iter().map(|e| e.listener).collect();
+        assert_eq!(names, ["cgroup/udp4", "packet_rewrite/udp4"]);
+        let listeners =
+            UdpReceiveListeners { socket_assign: Some(set(Some(udp_listener(true)))), ..Default::default() };
+        let r = ListenerRuntime {
+            interfaces: None,
+            workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            local_socket_assign: true,
+            shared_socket_assign: false,
+            udp: TcUdpStats::default(),
+            self_bypass: None,
+            sweep: None,
+            cgroup_overflow: Arc::default(),
+            cgroup_stats: None,
+            shared_udp: Default::default(),
+            cgroup: None,
+            process_tracker: None,
+            receive: listeners,
+        };
+        let v = r.view();
+        assert_eq!(v.udp.receive.len(), 1);
+        assert_eq!(v.udp.receive[0].listener, "socket_assign/udp4");
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", v);
+        assert_eq!(d.udp.receive.len(), 1);
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(json["udp"]["receive"][0]["listener"], "socket_assign/udp4");
     }
 
     fn nat(write_packets: u64) -> core_ebpf_config::runtime_diagnostics::EbpfUdpNatDiagnostics {
@@ -1178,6 +1269,7 @@ mod tests {
             shared_udp: Default::default(),
             cgroup: None,
             process_tracker: None,
+            receive: Default::default(),
         };
         assert!(r.view().cgroup_recovery.is_none());
     }
@@ -1383,6 +1475,7 @@ mod tests {
             shared_udp: Default::default(),
             cgroup: None,
             process_tracker: None,
+            receive: Default::default(),
         };
         let view = r.view();
         assert_eq!(view.shared_reconcile_failures, 2);

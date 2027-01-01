@@ -157,6 +157,12 @@ impl Inner {
             }),
             // CR4: diagnostics_snapshot.go:438 `i.processTracker`
             process_tracker: Some(owned.start.process_tracker.clone()),
+            // LC8: diagnostics_snapshot.go:326-327, :331 (8fcc403)
+            receive: crate::diagnostics_snapshot::UdpReceiveListeners {
+                cgroup: Some(owned.start.cgroup_listeners.clone()),
+                socket_assign: Some(owned.start.tc_listeners.clone()),
+                packet_rewrite: Some(owned.start.shared_listeners.clone()),
+            },
         }
     }
 
