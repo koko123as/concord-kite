@@ -3,8 +3,8 @@
 //!
 //! sing-ebpf @c897f17 `internal/core/tc_assignment.go::{makeTCAssignKey (160), sameTCAssignment
 //! (320), TCBackend.assignmentReclaimable (332)}` and the constants at lines 44-58. The map I/O
-//! builds on these in [`crate::assignment_store`] (`LookupAssignment`, `RemoveAssignmentIfMatch`;
-//! TODO(b.1): the sweep, restore and released-record reclaim of `SweepFlows`).
+//! builds on these in [`crate::assignment_store`] (`LookupAssignment`, `RemoveAssignmentIfMatch`,
+//! and `SweepFlows` with its restore and released-record reclaim: `flow_sweep.rs`).
 
 use std::net::{IpAddr, SocketAddr};
 

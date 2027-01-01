@@ -6,8 +6,8 @@
 //! Filters this call added are detached again when a later step fails; filters of a role the
 //! interface no longer has are detached last. The filter identity (parent, name, handle) is
 //! `core-ebpf-config::tc_cleanup::tc_slot_filter(slot, 0, role)`, the same table `cleanup-tc`
-//! matches stale filters by. TCX attachments (`updateTCXInterfaceAttachment`) are not ported yet:
-//! an interface recorded as `tcx` is refused here (TODO(b.2): TCX links via BPF_LINK_CREATE).
+//! matches stale filters by. TCX attachments (`updateTCXInterfaceAttachment`) are not ported (user
+//! decision: TCX is not done): an interface recorded as `tcx` is refused here.
 
 use core_ebpf_config::tc_cleanup::{tc_slot_filter, TcFilterRole};
 
@@ -186,7 +186,7 @@ pub fn update_interface_attachment<O: TcLinkOps + ?Sized, P: ProgramFds + ?Sized
         )));
     }
     if attachment.attachment_type == Some(AttachmentType::Tcx) {
-        // TODO(b.2): updateTCXInterfaceAttachment
+        // updateTCXInterfaceAttachment: not ported (TCX is not done, user decision)
         return Err(TcError::invalid(format!("TC eBPF TCX attachment on interface {name} is not supported yet")));
     }
     ops.ensure_clsact(index).map_err(|e| e.cause(format!("ensure TC clsact on interface {name}")))?;
