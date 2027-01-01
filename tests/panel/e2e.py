@@ -227,7 +227,16 @@ def main():
         page.locator(".group-head", has_text="PROXY").first.locator("[aria-label='延迟测试']").click()
         check(wait_for(lambda: ctl(lambda c: c.get("p") == "/group/PROXY/delay")), "proxies: group delay test")
         check(wait_for(lambda: page.locator(".proxy-card", has_text="JP-02").locator(".delay.bad").count() > 0), "proxies: timeout shown for a node without delay")
-        page.locator(".proxy-card", has_text="HK 01").locator(".delay").click()
+        # S1 F3: a group where no member answers (the core's 504 "all proxies timeout") shows its
+        # members as timed out, not an error banner, as a single node's 504 does
+        page.locator(".group-head", has_text="FB").first.click()
+        page.wait_for_selector('.proxy-card[data-proxy^="FB"]')
+        page.locator(".group-head", has_text="FB").first.locator("[aria-label='延迟测试']").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("p") == "/group/FB/delay")), "proxies: group delay test (all members time out)")
+        check(wait_for(lambda: page.locator('.proxy-card[data-proxy^="FB"]', has_text="US 03").locator(".delay.bad").count() > 0), "proxies: group 504 marks every member timed out")
+        check(page.locator(".banner", has_text="all proxies timeout").count() == 0, "proxies: group 504 is no error banner")
+        page.locator(".group-head", has_text="FB").first.click()
+        page.locator(".proxy-card", has_text="HK 01").first.locator(".delay").click()
         check(wait_for(lambda: ctl(lambda c: c.get("p") == "/proxies/HK 01/delay")), "proxies: single node delay test")
         check(wait_for(lambda: page.locator(".proxy-card", has_text="HK 01").locator(".delay", has_text="88 ms").count() > 0), "proxies: delay value shown")
         page.locator(".proxy-card", has_text="US 03").click()
