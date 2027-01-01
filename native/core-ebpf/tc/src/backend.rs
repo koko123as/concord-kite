@@ -479,6 +479,28 @@ impl TcBackend {
         self.lock().selections.clone()
     }
 
+    /// selection.go:62-125 `Selections` (`selectionsLocked`): the recorded selections with the
+    /// runtime's effective state ([`crate::selection_registry::tc_effective_selections`] SR6); a
+    /// closed backend answers its record (:73-75). The sweep scratch's mode is read before
+    /// `access` (lock order sweep → access).
+    pub fn effective_selections(&self) -> BackendSelections {
+        let assignment_batch = self.store.assignment_batch_mode();
+        let g = self.lock();
+        let Some(objects) = g.objects.as_ref() else { return g.selections.clone() };
+        let flags = g.control.flags();
+        let inputs = crate::selection_registry::TcSelectionInputs {
+            tcp_flag: flags & flag::TCP != 0,
+            udp_flag: flags & flag::UDP != 0,
+            consume: self.store.consume_support().mode(),
+            listener: &g.listener,
+            udp_sk_lookup_loaded: objects.program_fd(crate::prepare::kernel_name::UDP_SK_LOOKUP).is_some(),
+            self_storage_active: g.self_storage_external,
+            assignment_batch,
+            policy: crate::selection_registry::PolicyBatchModes::current(),
+        };
+        crate::selection_registry::tc_effective_selections(&g.selections, &inputs)
+    }
+
     /// tc.go:1424-1435 `programFD`: -1 (`None`) once closed or when the object did not load it;
     /// handing a descriptor out marks the programs exposed.
     pub fn program_fd(&self, kernel_name: &str) -> Option<i32> {

@@ -83,3 +83,120 @@ fn sr5_append_policy_selections() {
     append_policy_selections(&mut live);
     assert_eq!(live.len(), 4);
 }
+
+fn unknown_policy() -> PolicyBatchModes {
+    PolicyBatchModes {
+        uid_update: SupportMode::Unknown,
+        cidr_update: SupportMode::Unknown,
+        cidr_delete: SupportMode::Unknown,
+        mac_update: SupportMode::Unknown,
+    }
+}
+
+fn inputs(listener: &TcListenerState) -> TcSelectionInputs<'_> {
+    TcSelectionInputs {
+        tcp_flag: true,
+        udp_flag: true,
+        consume: SupportMode::Unknown,
+        listener,
+        udp_sk_lookup_loaded: false,
+        self_storage_active: false,
+        assignment_batch: SupportMode::Unknown,
+        policy: unknown_policy(),
+    }
+}
+
+/// SR6: selection_test.go::TestTCSelectionRequiresListenerRegistration (selection.go:76-113) —
+/// an unregistered enabled family keeps its listener unverified; once every enabled family is
+/// registered the listener is activated with the lookup mode at `registration`.
+#[test]
+fn test_tc_selection_requires_listener_registration() {
+    let mut l = TcListenerState {
+        tcp_map: true,
+        udp_map: true,
+        udp_enabled_path: true,
+        tcp_enabled: [true, true],
+        udp_enabled: [true, false],
+        ..Default::default()
+    };
+    let recorded = BackendSelections::new();
+    let states = tc_effective_selections(&recorded, &inputs(&l));
+    for name in ["tcp_listener", "udp_listener", "udp_sk_lookup"] {
+        assert!(!states[name].verified, "unregistered listener reported as verified: {name}");
+    }
+    l.tcp_modes[0] = ListenerMode::InSockmap;
+    assert!(!tc_effective_selections(&recorded, &inputs(&l))["tcp_listener"].verified, "IPv4 hid IPv6");
+    l.tcp_modes[1] = ListenerMode::InSockmap;
+    l.udp_modes[0] = ListenerMode::ByPort;
+    let states = tc_effective_selections(&recorded, &inputs(&l));
+    assert_eq!(states["tcp_listener"].selected, "sockmap");
+    assert_eq!(states["udp_listener"].selected, "direct");
+    assert_eq!(states["tcp_listener"].stage, "registration");
+}
+
+/// SR6: selection.go:76-92, :93-113 — without a transport flag its entries are dropped (even
+/// recorded ones); with it the consume selection and `udp_sk_lookup` from the loaded program;
+/// recorded rejections are kept.
+#[test]
+fn sr6_flags_consume_and_sk_lookup() {
+    let l = TcListenerState { tcp_map: false, udp_map: false, ..Default::default() };
+    let mut recorded = BackendSelections::new();
+    reject_backend(&mut recorded, "tcp_listener", "sockmap", "object_load", "tcp_sockmap_unavailable", None);
+    reject_backend(&mut recorded, "udp_sk_lookup", "sk_lookup", "object_load", "sockmap_unavailable", None);
+    let mut i = inputs(&l);
+    i.tcp_flag = false;
+    i.udp_flag = false;
+    let states = tc_effective_selections(&recorded, &i);
+    for name in ["tcp_listener", "tcp_assignment_consume", "udp_listener", "udp_sk_lookup"] {
+        assert!(!states.contains_key(name), "{name} kept without its flag");
+    }
+    let mut i = inputs(&l);
+    i.consume = SupportMode::Unsupported;
+    i.udp_sk_lookup_loaded = true;
+    let states = tc_effective_selections(&recorded, &i);
+    assert_eq!(states["tcp_assignment_consume"].selected, "lookup_only");
+    // no listener map: registered by definition, the direct lookup
+    assert_eq!(states["tcp_listener"].selected, "direct");
+    assert_eq!(states["tcp_listener"].fallback_reason, "tcp_sockmap_unavailable");
+    let sk = &states["udp_sk_lookup"];
+    assert_eq!((sk.selected.as_str(), sk.stage.as_str()), ("sk_lookup", "object_load"));
+    assert_eq!(sk.fallback_attempts.len(), 1);
+}
+
+/// SR6: selection.go:114-123 — a recorded `self_visibility` follows the storage in use; none is
+/// added when not recorded; `assignment_batch` and the policy entries are always there.
+#[test]
+fn sr6_self_visibility_batch_and_policy() {
+    let l = TcListenerState::default();
+    let mut i = inputs(&l);
+    i.tcp_flag = false;
+    i.udp_flag = false;
+    i.assignment_batch = SupportMode::Supported;
+    let states = tc_effective_selections(&BackendSelections::new(), &i);
+    assert!(!states.contains_key("self_visibility"));
+    assert_eq!(states["assignment_batch"].selected, "batch");
+    assert_eq!(states.len(), 5);
+    let mut recorded = BackendSelections::new();
+    recorded.insert(
+        "self_visibility".into(),
+        BackendSelection { requested: "sk_storage".into(), probed: "unknown".into(), ..Default::default() },
+    );
+    let s = tc_effective_selections(&recorded, &i);
+    assert_eq!(
+        (s["self_visibility"].selected.as_str(), s["self_visibility"].stage.as_str()),
+        ("cookie_hash", "object_load")
+    );
+    i.self_storage_active = true;
+    assert_eq!(tc_effective_selections(&recorded, &i)["self_visibility"].selected, "sk_storage");
+    // the record itself is not changed (Snapshot, :72)
+    assert!(!recorded["self_visibility"].verified);
+}
+
+/// SR7: selection.go:134-146 — closed: nil; open: only the four policy entries.
+#[test]
+fn sr7_shared_rewrite_selections() {
+    assert!(shared_rewrite_selections(false, unknown_policy()).is_none());
+    let s = shared_rewrite_selections(true, unknown_policy()).unwrap();
+    assert_eq!(s.len(), 4);
+    assert!(s.keys().all(|k| k.starts_with("policy_")));
+}

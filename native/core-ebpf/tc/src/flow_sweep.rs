@@ -94,6 +94,11 @@ impl SweepState {
     pub(super) fn new() -> Self {
         Self { sweep_removed: 0, scratch: MapScanScratch::new(), candidates: Vec::new() }
     }
+
+    /// `sweepScratch.lookupSupport` as a mode (selection.go:122 `assignment_batch`).
+    pub(super) fn lookup_mode(&self) -> core_ebpf_maps::SupportMode {
+        self.scratch.lookup_support.mode()
+    }
 }
 
 /// An [`ElemMap`] as the scan's [`ScanSource`].

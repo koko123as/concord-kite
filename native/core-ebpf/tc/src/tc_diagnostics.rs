@@ -19,12 +19,11 @@
 //! | T8 | `udp_sk_lookup` is always dropped from the result | api.go:213-216 |
 //! | T9 | counts of attachments, retired attachments and retired deliveries, and the plane's priority | api.go:218-229 |
 //!
-//! Not ported (registered): the backend's derived selection entries `selectionsLocked` adds on
-//! top of the load's record (`tcp_assignment_consume`, the registration activation of
-//! `tcp_listener` / `udp_listener`, `udp_sk_lookup` from the loaded program, `self_visibility`,
-//! `assignment_batch` and the policy batch entries; internal/core/selection.go:71-127). T4 reads
-//! [`TcBackend::selections`], the load's record with the listener's rejections, and the
-//! backend's own lookup modes.
+//! T4's selections are the backend's effective ones ([`TcBackend::effective_selections`],
+//! `selectionsLocked`, internal/core/selection.go:71-125; M5, c1 r27): the load's record with the
+//! listener's rejections plus the derived entries (`tcp_assignment_consume`, the registration
+//! activation of `tcp_listener` / `udp_listener`, `udp_sk_lookup`, `self_visibility`,
+//! `assignment_batch`, the policy batch entries; `crate::selection_registry` SR6).
 
 use core_ebpf_selfbypass::selection::{BackendSelection, BackendSelections};
 
@@ -76,7 +75,7 @@ impl BackendSnapshot {
             return BackendSnapshot::default();
         }
         BackendSnapshot {
-            selections: backend.selections(),
+            selections: backend.effective_selections(),
             tcp_listener_lookup_mode: backend.tcp_listener_lookup_mode(),
             udp_listener_lookup_mode: backend.udp_listener_lookup_mode(),
             requires_rebuild: backend.requires_rebuild(),
