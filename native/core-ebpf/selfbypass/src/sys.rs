@@ -93,6 +93,23 @@ fn bpf(command: i32, attr: &mut Attr, size: usize) -> io::Result<i64> {
     }
 }
 
+/// cilium's wrapper over a bpf(2) errno, with Go's `Errno.Error()` text (not Rust's
+/// "Operation not permitted (os error 1)"): link/link_other.go:60 `create link: %w`,
+/// link/program.go:65 `attach program: %w`. The errno stays reachable through
+/// [`crate::cgroup_attach::errno_of`] (`errors.Is` upstream). An error without an errno is kept.
+pub(crate) fn cilium_errno(e: io::Error, what: &str) -> io::Error {
+    match e.raw_os_error() {
+        Some(code) => io::Error::new(
+            e.kind(),
+            crate::cgroup_attach::ErrnoMessage {
+                code,
+                message: format!("{what}: {}", core_ebpf_probe::go_errno::go_errno_text(i64::from(code))),
+            },
+        ),
+        None => e,
+    }
+}
+
 fn bpf_fd(command: i32, attr: &mut Attr, size: usize) -> io::Result<OwnedFd> {
     let fd = bpf(command, attr, size)? as RawFd;
     // SAFETY: the kernel returned a new descriptor we own.
@@ -354,13 +371,13 @@ impl CgroupOps for SysCgroupOps {
     fn link_create(&self, target: Fd, program: Fd, attach: AttachType) -> io::Result<Fd> {
         let mut attr = Attr::new();
         attr.u32(0, program as u32).u32(4, target as u32).u32(8, attach.kernel_value());
-        bpf(cmd::LINK_CREATE, &mut attr, 48).map(|fd| fd as Fd)
+        bpf(cmd::LINK_CREATE, &mut attr, 48).map(|fd| fd as Fd).map_err(|e| cilium_errno(e, "create link"))
     }
 
     fn prog_attach(&self, target: Fd, program: Fd, attach: AttachType, flags: u32) -> io::Result<()> {
         let mut attr = Attr::new();
         attr.u32(0, target as u32).u32(4, program as u32).u32(8, attach.kernel_value()).u32(12, flags);
-        bpf(cmd::PROG_ATTACH, &mut attr, 20).map(drop)
+        bpf(cmd::PROG_ATTACH, &mut attr, 20).map(drop).map_err(|e| cilium_errno(e, "attach program"))
     }
 
     fn prog_detach(&self, target: Fd, program: Fd, attach: AttachType) -> io::Result<()> {
@@ -424,6 +441,36 @@ mod tests {
 
     fn spec(map_type: u32, max_entries: u32, flags: u32) -> MapSpec {
         MapSpec { name: "t", map_type, key_size: 8, value_size: 4, max_entries, flags, btf: None }
+    }
+
+    // fix/cgroup-mark-fallback (device: "attach cgroup SO_MARK probe: Operation not permitted
+    // (os error 1)"): the SO_MARK probe's attach errors carry cilium's wrappers with Go's errno
+    // text, as sing-ebpf internal/core/cgroup_mark_probe.go:74-76 reports them through
+    // cgroup_attachment.go:99-119 (cilium link/link_other.go:60 `create link: %w`,
+    // link/program.go:65 `attach program: %w`, sing exceptions/multi.go:15 `(a | b)`).
+    #[test]
+    fn cgroup_attach_errors_have_cilium_wrappers_and_go_errno_text() {
+        use crate::cgroup_attach::errno_of;
+        let link = cilium_errno(io::Error::from_raw_os_error(libc::EPERM), "create link");
+        assert_eq!(link.to_string(), "create link: operation not permitted");
+        assert_eq!(errno_of(&link), Some(libc::EPERM));
+        assert!(crate::cgroup_attach::cgroup_link_unavailable(&link));
+        let attach = cilium_errno(io::Error::from_raw_os_error(libc::EPERM), "attach program");
+        assert_eq!(attach.to_string(), "attach program: operation not permitted");
+        assert!(crate::cgroup_attach::cgroup_multi_attach_unavailable(&attach));
+        let joined = crate::error::join([Some(link), Some(attach)]).unwrap();
+        assert_eq!(
+            joined.to_string(),
+            "(create link: operation not permitted | attach program: operation not permitted)"
+        );
+        let probe = crate::error::cause(joined, "attach cgroup SO_MARK probe");
+        assert_eq!(
+            probe.to_string(),
+            "attach cgroup SO_MARK probe: (create link: operation not permitted | attach program: operation not permitted)"
+        );
+        assert!(!probe.to_string().contains("os error"));
+        // an error without an errno is kept as it is
+        assert_eq!(cilium_errno(io::Error::other("x"), "create link").to_string(), "x");
     }
 
     // cilium map.go:383 "creating map: %w" + :678-680 EPERM memlock hint; the self-bypass socket

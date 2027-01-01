@@ -1342,6 +1342,28 @@ mod tests {
         assert!(v.contains(r#""bypass-mark":[{"mark":256,"mask":256},{"mark":16,"mask":48}]"#), "{v}");
     }
 
+    /// The reported device's settings (EBPF_LOCAL_DATA_PLANE=socket_assign, IPV6_FAKE=1,
+    /// EBPF_LOCAL_IPV6=1, quoted as the panel writes them) give a socket_assign local plane with
+    /// no bypass-mark, so the core's cgroup SO_MARK probe (only PrepareCgroup runs it) cannot run
+    /// from this profile. NetProxy dfa0788 src/defaults/inbound/android.json:18 (data_plane
+    /// socket_assign, no bypass_mark).
+    #[test]
+    fn gen_device_socket_assign_settings_never_reach_cgroup() {
+        let d = std::env::temp_dir().join(format!("concordd-gen-dev-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let lay = Layout::at(d.clone(), |_, v| PathBuf::from(v));
+        let ini = "EBPF_LOCAL_DATA_PLANE=\"socket_assign\"\nIPV6_FAKE=\"1\"\nEBPF_LOCAL_IPV6=\"1\"\n";
+        let s = eb_spec(&lay, &Ini::parse(ini));
+        assert_eq!(s.local.data_plane, "socket_assign");
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        // shared is off by default, so the one data-plane is local's
+        assert!(v.contains(r#""data-plane":"socket_assign""#), "{v}");
+        assert!(!v.contains(r#""data-plane":"cgroup""#) && !v.contains("cgroup-path"), "{v}");
+        assert!(!v.contains("bypass-mark"), "{v}");
+        assert!(v.contains(r#""fake6":"fd00:c0c0::1""#), "{v}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn gen_settings_to_listener_defaults() {
         let d = std::env::temp_dir().join(format!("concordd-gen-eb-{}", std::process::id()));
