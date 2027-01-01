@@ -4918,3 +4918,13 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - run 53193663344（d4c62fd）：除 build 外全 success；build 红在 tests/service.rs「service revisions」size 期望 3279、实得 3160（确认，作业日志）——与 §259 同因（本分支含 6fe7be0，未同步 service 金样），cargo 在 service.rs 停止，其后 settings.rs / static_checks 未跑。api.rs（6 份 API 金样）、gen.rs、entries 在该 run 通过（确认）。
 ### 结论
 - **e35be13：可合**（确认；问题 1–2 建议下一提交修，非阻断）。**09ad9eb：可合**（确认）。**d4c62fd：有条件**——需本分支补一行 tests/service/golden.txt 3279→3160（同 f0900ae）并有含 build 的 run GREEN；`fake6_projected` 空串分歧建议同批修（非阻断）。
+
+## §262 审查：settings.ini 值按 shell 赋值读 + fake6 注释去 kited（origin/fix/settings-ini-trim @d2421af，基于 4f7dcae）（非作者审）
+- B5 实现（确认，读码）：`unquote_ini` 对双 / 单引号取到同种闭合引号为止（其后空白 / `# 注释` 丢弃；不闭合沿用旧读法去掉开引号并去尾空白）；不加引号的值截到第一个「空白 + #」前并去尾空白，`https://h/p#frag` 这种非空白前导的 # 保留——与 POSIX sh 对这几种写法一致。Ini::parse 先去 \r，take_key（迁移）同用 unquote_ini，读法一致。单测 `b5_ini_values_like_shell_assignments` 覆盖 10 种写法。上游：NetProxy 无 settings.ini（host 读 config.json），按 concord.sh 曾 source 此文件定 shell 语义，注释已写明（确认）。
+- 非阻断（推断）：① take_key 的文档注释仍写「one leading / trailing quote off」，已过时，顺手改；② `A="x"y`、`\"` 转义、同键多次取首个（shell 取末个，既有行为，tests/entries.sh:220 有意为之）不在本次范围；③ ini_set 整行替换会丢掉用户行尾注释（既有行为）。
+- B6（确认）：settings.def / settings.ini 一行注释 kited → the core；6 份 tests/settings/*.out 同行同改。v4-direct-cn-{strict,true}.out 仍含旧注释——来自输入 .ini 原样保留（迁移逐字保留用户文件），不应改（确认，输入 .ini 也含该行）。settings.def 的 @retired 说明里的 kited 是历史说明，保留合理。
+- entries 哈希（确认，本地 sha256sum 复算，不编译）：settings.def 1f3488c64949、settings.ini 6e9c903cf5fa 与 golden 15 处替换一致。**但漏了 4 处由模板派生的哈希**：按 tests/entries.sh:83 set_ini 复算，WEB_AUTO_START=0 安装 7e92967f7944→**5cf34ef31377**（golden 第 278 行）、boot AUTO_START=0 050bd0e1d34a→**8926b5b4ec0b**（303 行）、boot WEB_AUTO_START=0+AUTO_START 引号 b1b358c30998→**03c1cd550dee**（311 行）；升级 r7 / r8-fix28 迁移产物 e4e7caeb4cab→**a9b348fafcc2**（208 行，取自 CI 日志）。09ad9eb（cgroup-mark-fallback）同类改动就是 19 行，这里只改了 15 行。
+- **CI（确认）：run 53194499250 build 作业 FAIL**「Module manager entries」：22 项过 21，失败即上述 4 行（日志前三个实得值与本地复算一致）。build 在该步停止，后续 Integration tests（tests/settings 金样、service/daemon）**未跑**。concordd / panel / core success。日志存 /tmp/r2-settings-build.txt（临时）。
+- 合并冲突（确认，merge-tree）：tests/entries/golden.txt 与 cgroup-mark-fallback、c6、batch76b 同行冲突（都改 settings.def / settings.ini 哈希）；CHANGELOG 同位追加。因哈希取决于合并后的文件内容，合并时不能取任一侧，须按合并后的 settings.def / settings.ini 用 sha256sum（派生 4 行按 set_ini 复算，迁移行看 CI）重写。
+### 结论
+- **d2421af：问题**（确认）——补 tests/entries/golden.txt 上述 4 行哈希后重触发含 build 的 run，绿且 Integration tests（settings 金样）过后即可合；代码部分通过。
