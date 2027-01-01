@@ -17,6 +17,7 @@ concordd 真二进制 + `tests/common/doubles.rs` MockController，CI build job 
 - 界面 46 个：一级 5（登录、仪表盘、代理、配置、工具）、二级 23、三级 15（sheet / dialog）、面板外入口 3（webroot 两按钮、action.sh）。
 - 控件按组列 82 行（同类开关合并一行，如 网络 页 20 个开关 / 7 个枚举 / 14 个文本）。
 - API：concordd `a=` 动作 27 个，面板全部有入口，api.rs 路由表（:241-270）无缺失；核心 Clash 控制器路径 17 个，均在 routes.rs 有路由。
+- （P1/P2 定案后，2027-01-01）P2 两键由「未接（前端）」改为已接；P1 由待定改为已定。
 - 状态（82 行）：OK 56；需真机 20；不一致→已修 4（F1 F2 F3，其中网络文本行含待定 P1）；死链→已修 2（F4）；未接（stub handler）0。
   另有后端有、前端无入口 5 项（§5）。
 
@@ -86,9 +87,9 @@ concordd 真二进制 + `tests/common/doubles.rs` MockController，CI build job 
 | 工具 / 资源 | 外部资源列表 | GET `a=resources` | api.rs:977-986 | OK | 确认 |
 | 工具 / 资源 | 规则集合 更新（仅 HTTP） | 核心 GET `/providers/rules`、PUT `/providers/rules/{n}` | routes.rs:463-481 | OK | 确认；e2e |
 | 工具 / 日志 | 等级分段、暂停、清空、搜索 | WS `/logs?level=` | routes.rs:99-107 | OK | 确认：debug/info/warning/error 均为核心可解析等级；e2e「level change reconnects」 |
-| 工具 / 网络 | 20 个 Bool 开关 | POST `a=settings` `KEY=0\|1` | api.rs:604-697（+validate_ebpf、check_before_save:705） | 需真机 | 确认：每个键在 settings.def 为 edit（脚本核对 43/43）；regen 键保存前生成+核心检查、保存后 apply；实际接管需真机 |
-| 工具 / 网络 | 7 个枚举行（→ 三级 sheet） | 同上 | 同上 | OK | 确认：选项集合与 settings.def enum 完全一致，fallback = 默认值 |
-| 工具 / 网络 | 14 个文本行（→ 三级输入框） | 同上 | 同上 + settings.rs:171-287 | 不一致→已修 | 确认：可选列表键（绕过排除/端口/端口范围、来源网段、MAC、共享网卡）前端校验曾拒绝空值，确定按钮禁用，清不空；后端空值合法（settings.rs:229-266）。F1 8a78dcc，e2e 清空 EBPF_LOCAL_BYPASS_EXCLUDE。`DNS_UPSTREAMS` 同样拒空但是否允许空属行为取舍，列待定 P1 |
+| 工具 / 网络 | 21 个 Bool 开关（含 P2「数据面（本机与共享共用）」的 UDP 分片 `EBPF_UDP_FRAGMENT`） | POST `a=settings` `KEY=0\|1` | api.rs:604-697（+validate_ebpf、check_before_save:705） | 需真机 | 确认：每个键在 settings.def 为 edit（脚本核对 45/45，P2 后）；regen 键保存前生成+核心检查、保存后 apply；实际接管需真机 |
+| 工具 / 网络 | 8 个枚举行（→ 三级 sheet，含 P2 的 FakeIP ICMP `EBPF_FAKEIP_ICMP` off/reply） | 同上 | 同上 | OK | 确认：选项集合与 settings.def enum 完全一致，fallback = 默认值；P2 两控件 e2e 覆盖默认值显示、保存与 regen apply。FakeIP ICMP=reply 在本构建 TC 启动被拒（prepare_prod.rs:209-211 `ICMP_ECHO_REPLY_UNAVAILABLE`、shared_backend_prod.rs:678-680），选项说明里写明（确认） |
+| 工具 / 网络 | 14 个文本行（→ 三级输入框） | 同上 | 同上 + settings.rs:171-287 | 不一致→已修 | 确认：可选列表键（绕过排除/端口/端口范围、来源网段、MAC、共享网卡）前端校验曾拒绝空值，确定按钮禁用，清不空；后端空值合法（settings.rs:229-266）。F1 8a78dcc，e2e 清空 EBPF_LOCAL_BYPASS_EXCLUDE。`DNS_UPSTREAMS`：P1 已定（允许空，每项点分四段 0-255 无前导零，前后端同一规则），见 §6 P1 |
 | 工具 / 网络 | cgroup 接管状态、虚拟 IPv6 状态、Wi-Fi 状态 | 只读 status | api.rs:280 | 需真机 | 确认：`localPlane.state` 后端不再发，行不显示（推断为有意，b3 注释） |
 | 工具 / DNS | 使用订阅的 DNS | POST `a=settings` `SUB_DNS` | api.rs:604 | OK | 确认 |
 | 工具 / 访问控制 | 黑/白名单分段、搜索、显示系统应用、行勾选、用户芯片、保存、放弃 | GET `a=apps`；POST `a=settings` APP_MODE/BYPASS_PACKAGES/PROXY_PACKAGES | api.rs:728-779；settings.rs:200-208 | 需真机 | 确认：`{apps:[{p,u,s,us}]}` 与 AppEntry 一致；`user:package` 两端同语义；空名单后端合法；`pm` / packages.list 需真机 |
@@ -139,7 +140,7 @@ concordd 真二进制 + `tests/common/doubles.rs` MockController，CI build job 
 |---|---|---|---|
 | GET `a=mode` | `{defaultMode,actualMode,available,coreMode}` | 未接（前端） | 确认：面板读核心 GET /configs 显示模式；默认模式 vs 实际模式（Wi-Fi 策略）只由 status.wifiPolicy 间接显示 |
 | GET `a=ebpf_diag&scope=&raw=1` | 范围选择与原始 JSON | 未接（前端） | 确认：面板只用默认 scope 的可读文本 |
-| settings 键 `EBPF_UDP_FRAGMENT`、`EBPF_FAKEIP_ICMP` | settings.def 标 edit，面板无控件 | 未接（前端） | 确认（脚本核对 def 的 45 个 edit 键 vs 面板 43 个）；是否加控件属产品取舍，列待定 P2 |
+| settings 键 `EBPF_UDP_FRAGMENT`、`EBPF_FAKEIP_ICMP` | 网络 → 数据面（本机与共享共用）→ UDP 分片 / FakeIP ICMP | 已接（P2） | 确认：面板 45/45 edit 键；取值/默认值同 settings.def（bool 0；enum off/reply，"off"），走 `a=settings`，e2e 覆盖 |
 | 核心 `/ebpf`（补丁 0004 扩展诊断）、`/version` | clash.ts 有 `getEbpf` / `getVersion`，无页面调用 | — | 确认：e2e 断言 `/ebpf` 从不请求；死代码，不影响功能 |
 | 核心 `PATCH /rules/disable`、`/cache/*/flush`、`/dns/query`、`DELETE /proxies/{g}` | 面板无入口 | — | 确认；NetProxy 管理端同样没有（推断） |
 
@@ -151,5 +152,5 @@ concordd 真二进制 + `tests/common/doubles.rs` MockController，CI build job 
 | F2 | 仪表盘配置卡「更新」应用失败仍报成功 | 已修 cb86ce9：按 applyFailed 判定；桩加 `apply.fail` 旗标，e2e 用例 |
 | F3 | 组延迟全部超时（504）当错误 | 已修 4da8453：与单节点一致，记为超时不报错；MockController 的 AUTO 组回 504（469c054 修正用例），e2e 用例 |
 | F4 | 自定义规则 groups 读取失败时目标无法填写 | 已修 9610df9：选项为空时改用输入框手填；e2e 用 page.route 让 a=groups 返回非 JSON |
-| P1 | `DNS_UPSTREAMS` 前端拒空、后端放行 | 待定：空上游的生成语义未定（推断：NetProxy 出货核心无对应键），不改 |
-| P2 | `EBPF_UDP_FRAGMENT` / `EBPF_FAKEIP_ICMP` 无面板控件 | 待定：产品取舍 |
+| P1 | `DNS_UPSTREAMS` 前端拒空、后端放行 | 已定（用户 2027-01-01）：**决定**：允许为空；非空时每项为点分四段 IPv4（0-255、无前导零，空格分隔），concordd（settings.rs Ipv4List，std `Ipv4Addr`）与面板（tools.tsx ipv4list）同一规则；为空时 kite-bypass 规则集照常生成并被 bypass-rule-set 引用，只含 RESERVED4+RESERVED6，配置的 dns 块不受影响。**参考**：NetProxy dfa0788 `src/netproxyd/internal/host/config_validation.go:125-137`（对 dns.servers 只查 routing_mark，无非空要求）、`internal/inbound/ebpf.go:13-71`（validateEBPF 不校验绕过列表内容）；sing-box e04d310 `box.go:559-566` + `dns/transport_manager.go:45-53`（没有 DNS 服务器时回落 local）；NetProxy 没有「按上游地址豁免」的键，核心自己的查询靠 self-bypass（本仓库：ROUTING_MARK 进 local.bypass_mark，gen.rs ebpf_listener）。**理由**：NetProxy 不强制上游非空，空列表不影响核心 DNS 可用性（核心自身流量按路由标记豁免），前端拒空只是多余限制；后端旧校验只查字符（`1.2.3`、`256.1.1.1` 能存），与前端不一致，一并收紧。提交 3963ce0（后端 + 单测 validation_messages、gen_kite_providers_empty_upstreams）、fcd9052（面板 + e2e 清空与三个非法值） |
+| P2 | `EBPF_UDP_FRAGMENT` / `EBPF_FAKEIP_ICMP` 无面板控件 | 已加（用户 2027-01-01）：2afdea5，网络页本机/共享两节之后新节「数据面（本机与共享共用）」：UDP 分片开关、FakeIP ICMP 枚举（关闭/本机回应），默认值与 settings.def 一致，接 `a=settings`（regen）；e2e 覆盖默认显示、切换保存、apply。真机见 device-check §8a S1-18/S1-19 |

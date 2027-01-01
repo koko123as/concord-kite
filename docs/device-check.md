@@ -404,6 +404,8 @@ bpffs pin（`/sys/fs/bpf/concord_kited`）**按定案 Q9 不清理**，重启后
 | S1-15 | KernelSU 页 → 两个按钮 | 各点一次 | 浏览器打开并已登录 | — |
 | S1-16 | 模块管理器动作按钮（action.sh） | 运行时点、停止时点 | 停↔启切换，输出面板地址 | `concordd service status` |
 | S1-17 | 配置卡「更新」在应用失败时（F2） | 不专门制造；真机遇到应用失败时顺带看（e2e 已用桩覆盖） | 红色 toast 显示应用错误，不再显示成功 | `tail /data/adb/concord/service.log` |
+| S1-18 | 工具 → 网络 → 上游 DNS 地址（P1） | 清空保存；再填 `256.1.1.1` | 清空后确定可点、应用成功，settings.ini `DNS_UPSTREAMS=""`，`run/providers/kite-bypass.txt` 只剩保留网段（无 /32）；核心 DNS 仍能解析（打开网页）；`256.1.1.1` 确定禁用 | `grep DNS_UPSTREAMS /data/adb/concord/settings.ini`；`grep -c /32 /data/adb/concord/run/providers/kite-bypass.txt` |
+| S1-19 | 工具 → 网络 → 数据面（本机与共享共用）→ UDP 分片 / FakeIP ICMP（P2） | UDP 分片开→关；FakeIP ICMP 选「本机回应」再改回「关闭」 | 每次 toast 含应用结果；UDP 分片开时生成配置有 udp-fragment 为 true；FakeIP ICMP=reply 本构建预期 eBPF 入站启动失败（`TC eBPF ICMP echo reply is not available in this build`），改回关闭后恢复 | `grep -E 'udp-fragment\|fakeip-icmp' /data/adb/concord/run/profile.gen.yaml`；核心日志 |
 
 ## 9. 记录表（每台机一份，填完贴回 handoff / PR）
 
@@ -418,6 +420,6 @@ bpffs pin（`/sys/fs/bpf/concord_kited`）**按定案 Q9 不清理**，重启后
 | ⑤ 多用户 / 工作资料 uid | | | 各 uid 是否被接管 | |
 | ⑥ DNS 三模式 | | | 三个 pcap 的摘要；Direct 模式结论 | `ck-dns-*.pcap` |
 | ⑦ r9 遗留清理 | | | 升级前后 `CONCORD_EB_` 计数 | |
-| 8a S1 面板点按（S1-1…S1-17） | | | 每项通过/失败与 toast 文字 | |
+| 8a S1 面板点按（S1-1…S1-19） | | | 每项通过/失败与 toast 文字 | |
 
 收尾：`adb shell su -c 'rm -f /data/local/tmp/ck-*'`（保留已 pull 的 pcap 与主机侧 `$LOG`）。
