@@ -351,12 +351,95 @@ fn service() {
         "no preflight: start not refused by a failing probe, nothing probed",
         format!("no preflight: rc {} core {} log {new_log}", o.rc, s.core_up()),
     );
-    // (F1-1 "core took the profile, its eBPF data plane did not" is gone with ebpf.rs: the kite-ebpf
-    // listener is built inside the core's reload, so a listener the kernel refuses is the core's
-    // own PUT /configs error, the REJECTED path below; MIGRATION.md)
+    // Q-G (same intent as the F1-1 cases b3 step 5 deleted, MIGRATION.md): the core answers a
+    // PUT /configs whose listener it cannot start with 204 and only logs the fault
+    // (tests/core_listener.rs on the packed core; docs/open-questions.md Q-G), so concordd reads
+    // run/concord.log after the answer: not "已热重载", REJECTED with the fault, the running
+    // profile put back (a second PUT of run/profile.gen.yaml; NetProxy config.go:323-325
+    // rollbackConfigApply), the fault in run/last_error, the core not restarted. Outside the
+    // golden transcript.
+    let pid0 = read(d.join("run/concord.pid"));
+    let gen_before = read(d.join("run/profile.gen.yaml"));
+    let puts = |s: &S| -> Vec<String> { read(s.t.join("ctl.log")).lines().map(str::to_string).collect() };
+    rm(s.t.join("ctl.log"));
+    write(&ctlq, "204listen\n");
+    let o = s.svc(&["apply"]);
+    let p = puts(&s);
+    c.check(
+        o.rc == 2
+            && !o.out.contains("已热重载")
+            && o.out.contains(
+                "REJECTED 核心已接受配置，但监听器没有启动：Start Mixed(http+socks) server error: listen 127.0.0.1:7891",
+            )
+            && o.out.contains("（已回退到上一份配置）"),
+        "apply: a listener the core did not start after the hot reload is REJECTED, not 已热重载",
+        format!("apply (listener fault): rc {} {}", o.rc, o.both()),
+    );
+    c.check(
+        p.len() == 2
+            && p[0].contains("profile.next.yaml")
+            && p[1].contains("profile.gen.yaml")
+            && !exists(d.join("run/profile.next.yaml"))
+            && read(d.join("run/profile.gen.yaml")) == gen_before,
+        "apply: listener fault: the running profile is put back",
+        format!("apply (listener fault): PUTs {p:?}"),
+    );
+    c.check(
+        read(d.join("run/last_error")).contains("监听器没有启动：Start Mixed(http+socks) server error")
+            && read(d.join("run/concord.pid")) == pid0
+            && s.core_up(),
+        "apply: listener fault in run/last_error, core not restarted",
+        format!("apply (listener fault): last_error {}", read(d.join("run/last_error"))),
+    );
+    write(&ctlq, "204ebpf\n");
+    let o = s.svc(&["apply"]);
+    c.check(
+        o.rc == 2 && o.out.contains("监听器没有启动：listener kite-ebpf is not started: attach tc ingress"),
+        "apply: the kite-ebpf listener not started after the hot reload is REJECTED",
+        format!("apply (kite-ebpf fault): rc {} {}", o.rc, o.both()),
+    );
+    write(&ctlq, "204late\n");
+    let o = s.svc(&["apply"]);
+    c.check(
+        o.rc == 2 && o.out.contains("监听器没有启动：Start Mixed(http+socks) server error"),
+        "apply: a fault line printed just after the core's answer is still read",
+        format!("apply (late fault): rc {} {}", o.rc, o.both()),
+    );
+    // the faults already in the log are not read again: a clean reload is OK
+    let o = s.svc(&["apply"]);
+    c.check(
+        o.rc == 0 && o.out.contains("OK 已热重载") && !exists(d.join("run/last_error")),
+        "apply: listeners started after the hot reload: OK (earlier faults not read again)",
+        format!("apply (no fault): rc {} {}", o.rc, o.both()),
+    );
+    write(&ctlq, "204listen\n");
+    let o = s.svc(&["reload"]);
+    c.check(
+        o.rc == 1 && o.out.contains("ERROR reload：监听器没有启动：Start Mixed(http+socks) server error"),
+        "reload: a listener the core did not start after the reload is reported",
+        format!("reload (listener fault): rc {} {}", o.rc, o.both()),
+    );
+    let rev = std::fs::read_dir(d.join("revisions"))
+        .ok()
+        .and_then(|it| {
+            it.flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".yaml").map(String::from)).max()
+        })
+        .unwrap_or_default();
+    rm(s.t.join("ctl.log"));
+    write(&ctlq, "204listen\n");
+    let o = s.svc(&["rollback", &rev]);
+    let p = puts(&s);
+    c.check(
+        o.rc == 2
+            && o.out.contains("REJECTED 核心没有接受这份修订：监听器没有启动：Start Mixed(http+socks)")
+            && p.len() == 2
+            && p[1].contains("profile.gen.yaml"),
+        "rollback: a revision whose listener did not start is REJECTED, the running profile put back",
+        format!("rollback {rev} (listener fault): rc {} {} PUTs {p:?}", o.rc, o.both()),
+    );
+    rm(d.join("run/last_error"));
     // a controller error other than 401 (F1-2): REJECTED with the code, the running profile and
     // core kept (no restart)
-    let pid0 = read(d.join("run/concord.pid"));
     write(&ctlq, "500\n");
     let o = s.svc(&["apply"]);
     c.check(

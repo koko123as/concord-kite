@@ -475,7 +475,8 @@ extern "C" fn ignore(_: libc::c_int) {}
 
 /// The fake core itself: listens on STUB_TP until killed; STUB_IGNORE_TERM=1 ignores SIGTERM
 /// (only SIGKILL ends it); STUB_CORE=controller also answers PUT /configs on STUB_CP with the
-/// codes queued in $STUB_DIR/ctl.queue (204 | 400 | 400dns | 500 | drop; 204 when empty),
+/// codes queued in $STUB_DIR/ctl.queue (204 | 204listen | 204ebpf | 204late | 400 | 400dns | 500 |
+/// drop; 204 when empty),
 /// logging each request to $STUB_DIR/ctl.log.
 fn fake_core() -> i32 {
     if cfg("STUB_IGNORE_TERM") == "1" {
@@ -520,6 +521,28 @@ fn controller(mut s: std::net::TcpStream) {
     let m = words.first().cloned().unwrap_or_else(|| "204".into());
     if m == "drop" {
         let _ = s.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+    // Q-G: the real core takes the profile (204) and logs a listener it could not start (the line
+    // tests/core_listener.rs gets from the packed core); 204listen: a built-in listener, before the
+    // answer; 204ebpf: the kite-ebpf extension listener; 204late: the line just after the answer
+    // (the core prints its log on a task of its own)
+    let fault = match m.as_str() {
+        "204listen" | "204late" => {
+            "[ERROR] Start Mixed(http+socks) server error: listen 127.0.0.1:7891: Address already in use (os error 98)\n"
+        }
+        "204ebpf" => "[ERROR] listener kite-ebpf is not started: attach tc ingress: Operation not permitted (os error 1)\n",
+        _ => "",
+    };
+    if !fault.is_empty() {
+        if m != "204late" {
+            out(fault);
+        }
+        http::respond(&mut s, "HTTP/1.0", 204, &[], b"");
+        if m == "204late" {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            out(fault);
+        }
         return;
     }
     if m.starts_with("400") {
