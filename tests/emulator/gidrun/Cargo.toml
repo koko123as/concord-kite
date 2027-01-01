@@ -1,0 +1,17 @@
+[package]
+name = "gidrun-emu"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# stand-alone: the emulator workflow builds it for x86_64-unknown-linux-musl only
+[workspace]
+
+[[bin]]
+name = "gidrun"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+strip = true
+panic = "abort"

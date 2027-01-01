@@ -1,21 +1,25 @@
 name: emulator
 
 # Near-device tests on an Android emulator (r28 item 0, docs/device-check.md §8b). Separate from
-# release.yml so its seven jobs stay as they are; runs only when dispatched.
-#   mode=probe: what the runners offer (KVM on the arm64 runner; on the x86_64 runner an AVD's
-#               kernel, SELinux, BPF config and whether it runs a static aarch64 executable
-#               through its ARM translation), the facts the test design rests on.
-# A workflow only dispatchable once it is on the default branch, so a push to a wip/ci/*-emu*
-# branch also runs it (mode probe) while it is being brought up.
+# release.yml so its seven jobs stay as they are; runs only when dispatched (or pushed to a
+# wip/ci/*-emu* branch while it is being brought up: a workflow is dispatchable only once it is on
+# the default branch).
+#   mode=full  (default): build an x86_64 module (concordd, the core with its eBPF objects, qjs,
+#              curl, gidrun), boot an x86_64 AVD, install it the module manager's way, run
+#              tests/emulator/drive.py (§8a S1-1..S1-19, Q-G) and keep logcat / dmesg / eBPF state.
+#   mode=probe: only what the runners offer (the facts §8b rests on).
+# Why x86_64 builds (probe run 53142884904, 2027-01-01): the arm64 runner has no /dev/kvm, and the
+# x86_64 AVDs' ARM translation (ndk_translation binfmt_misc) segfaults on a static aarch64
+# executable (the pinned qjs, exit 139 on API 30 and 34), so the shipped aarch64 binaries cannot run.
 on:
   push:
     branches: ['wip/ci/*-emu*']
   workflow_dispatch:
     inputs:
       mode:
-        description: 'probe'
+        description: 'full or probe'
         required: false
-        default: probe
+        default: full
         type: string
 
 permissions:
@@ -25,67 +29,183 @@ concurrency:
   group: emulator-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  BPF_NIGHTLY: nightly-2026-12-29
+  TARGET: x86_64-unknown-linux-musl
+
 jobs:
   probe-arm64-kvm:
-    if: ${{ (inputs.mode || 'probe') == 'probe' }}
+    if: ${{ inputs.mode == 'probe' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
       - name: KVM on the arm64 runner
         run: |
           uname -a
-          lscpu | head -20
           ls -l /dev/kvm || echo "NO /dev/kvm"
-          grep -o -w -m1 -E 'vmx|svm' /proc/cpuinfo || true
-          dmesg 2>/dev/null | grep -i kvm | head || true
           sudo apt-get install -y -qq cpu-checker > /dev/null 2>&1 && sudo kvm-ok || true
 
-  probe-x86-avd:
-    if: ${{ (inputs.mode || 'probe') == 'probe' }}
+  # ------------------------------------------------------------------ the x86_64 module
+  build-x86:
+    if: ${{ inputs.mode != 'probe' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 150
+    env:
+      # cross-tools/musl-cross 20261001 x86_64 (sha256 of the release asset, taken 2027-01-01)
+      MUSL_CROSS_SHA256: faeaf3c7c377cb4351490988d9a1c8fed7d403a5b8066e5103af5d4dd96450fe
+      CORE_FEATURES: ebpf
+      BPF_LINKER_VERSION: v0.13.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchains
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake clang libclang-dev file zstd llvm musl-tools
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup toolchain install "$BPF_NIGHTLY" --profile minimal --component rust-src
+          tc=$(rustup toolchain list | sed -n "s/^\($BPF_NIGHTLY-[^ ]*\).*/\1/p" | head -1)
+          rh=${RUSTUP_HOME:-$HOME/.rustup}
+          ln -sfn "$rh/toolchains/$tc" "$rh/toolchains/nightly-${tc#"$BPF_NIGHTLY"-}"
+          curl -sSfL --retry 3 -o /tmp/bpf-linker.tar.zst \
+            "https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          tar --zstd -xf /tmp/bpf-linker.tar.zst -C "$HOME/.cargo/bin"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o tools.tar.xz "https://github.com/cross-tools/musl-cross/releases/download/20261001/$TARGET.tar.xz"
+          echo "$MUSL_CROSS_SHA256  tools.tar.xz" | sha256sum -c -
+          tar -xf tools.tar.xz
+          echo "$PWD/$TARGET/bin" >> "$GITHUB_PATH"
+          key=${TARGET//-/_}
+          {
+            echo "CC_$key=$TARGET-gcc"
+            echo "CXX_$key=$TARGET-g++"
+            echo "AR_$key=$TARGET-ar"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_$key=--sysroot=$PWD/$TARGET/$TARGET/sysroot"
+            echo "CARGO_TARGET_${key^^}_LINKER=$TARGET-gcc"
+          } >> "$GITHUB_ENV"
+      - name: Upstream source and patches
+        run: |
+          cargo +stable xtask build-core --prepare
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' target/core-src/rust-toolchain.toml)
+          rustup toolchain install "$ch" --profile minimal --target "$TARGET"
+      - name: eBPF objects (x86_64)
+        env:
+          AYA_BPF_TARGET_ARCH: x86_64
+        run: |
+          (cd native/core-ebpf/ebpf && CARGO_TARGET_DIR=$RUNNER_TEMP/bpf cargo +nightly build --release -Z build-std=core --target bpfel-unknown-none)
+          echo "CORE_EBPF_BPF_OBJ=$RUNNER_TEMP/bpf/bpfel-unknown-none/release/core-ebpf-progs" >> "$GITHUB_ENV"
+          out="$RUNNER_TEMP/tc-objs"; mkdir -p "$out"
+          cd native/core-ebpf/ebpf-progs
+          export CARGO_TARGET_DIR=$RUNNER_TEMP/bpf-progs
+          rel="$CARGO_TARGET_DIR/bpfel-unknown-none/release"
+          build() { cargo +nightly build --release -j2 -Z build-std=core --target bpfel-unknown-none "$@"; }
+          build --bin tc --bin private_lookup --bin shared_network
+          cp "$rel/tc" "$out/tc.o"; cp "$rel/private_lookup" "$out/private_lookup.o"; cp "$rel/shared_network" "$out/shared_network.o"
+          build --bin tc --features tc-storage
+          cp "$rel/tc" "$out/tc_storage.o"
+          for i in $(seq 0 7); do
+            f=() n=cgroup
+            (( i & 1 )) && f+=(cg-direct-tgid) n+=_tgid
+            (( i & 2 )) && f+=(cg-sk-storage) n+=_storage
+            (( i & 4 )) && f+=(cg-coarse-time) n+=_coarse
+            build --bin cgroup --features "$(IFS=,; echo "${f[*]}")"
+            cp "$rel/cgroup" "$out/$n.o"
+          done
+          echo "CORE_EBPF_TC_OBJ_DIR=$out" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/core-src/target
+          key: emu-core-x86-${{ hashFiles('tools/core.lock', 'native/core-patches/*.patch', 'native/core-ebpf/**/*.rs', 'native/core-ebpf/**/Cargo.toml') }}
+          restore-keys: emu-core-x86-
+      - name: The core (static x86_64 musl)
+        env:
+          OUT: dist-core
+        run: |
+          cargo +stable xtask build-core
+          file dist-core/concord | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
+      - name: concordd (static x86_64 musl)
+        working-directory: native/concordd
+        run: |
+          cargo +stable build --release --target "$TARGET"
+          file "target/$TARGET/release/concordd" | grep -Eq 'statically linked|static-pie linked'
+      - name: gidrun stand-in (tests/emulator/gidrun)
+        working-directory: tests/emulator/gidrun
+        run: cargo +stable build --release --locked --target "$TARGET"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+          cache: npm
+          cache-dependency-path: panel/package-lock.json
+      - name: Panel
+        run: |
+          (cd panel && npm ci --no-audit --no-fund)
+          cargo +stable xtask build-panel --no-install
+          test -f files/run/ui/index.html
+      - name: Third-party binaries (x86_64 builds of the tools/bins.lock versions; sha256 taken 2027-01-01)
+        run: |
+          curl -fsSL --retry 3 -o files/bin/qjs https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/qjs-linux-x86_64
+          echo "a3ccc5e977de30b9441a9100fa07479f2e307330d9df6cd62dec0ea7e14393cb  files/bin/qjs" | sha256sum -c -
+          curl -fsSL --retry 3 -o /tmp/curl.tar.xz https://github.com/stunnel/static-curl/releases/download/8.24.0/curl-linux-x86_64-musl-8.24.0.tar.xz
+          echo "baedef270fcafd7aa5cbf45a53848ac50d8ad26478a205bc1eb5c0c79155b7a6  /tmp/curl.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/curl.tar.xz -C files/bin curl
+          echo "1163713151c5c50a9c0bca1dfc3d9a1789d84fd99177ef81c94fbc6a1b1a885c  files/bin/curl" | sha256sum -c -
+      - name: Module directory (the release zip's layout, x86_64 binaries)
+        run: |
+          cp dist-core/concord files/bin/concord
+          cp "native/concordd/target/$TARGET/release/concordd" files/bin/concordd
+          cp "tests/emulator/gidrun/target/$TARGET/release/gidrun" files/bin/gidrun
+          chmod 755 *.sh files/bin/*
+          chmod 644 files/bin/concord.tag
+          file files/bin/*
+          mkdir mod
+          cp -a META-INF README.md CHANGELOG.md action.sh customize.sh files module.prop service.sh uninstall.sh webroot mod/
+          tar -czf module-x86_64.tar.gz mod
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-x86_64
+          path: module-x86_64.tar.gz
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ the AVD run
+  emulator:
+    needs: build-x86
+    if: ${{ inputs.mode != 'probe' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        api: [30, 34]
+        # 34: GKI 6.1 with BTF (the phones this module targets); 30: 5.4, no vmlinux BTF
+        api: [34, 30]
+    continue-on-error: ${{ matrix.api == 30 }}
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-x86_64
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-          ls -l /dev/kvm
-      - name: A static aarch64 executable (the pinned qjs of tools/bins.lock)
-        run: |
-          curl -fsSL --retry 3 -o qjs-arm64 https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/qjs-linux-aarch64
-          echo "c2169b136a273bd2663285eced4f6a192ed2d1786bc29e3e24b723dbd4ddbf12  qjs-arm64" | sha256sum -c -
-          file qjs-arm64
-          cat > probe.sh << 'EOF'
-          set -x
-          adb root; sleep 3; adb wait-for-device
-          adb shell getprop ro.build.fingerprint
-          adb shell getprop ro.product.cpu.abilist
-          adb shell getprop ro.dalvik.vm.native.bridge
-          adb shell uname -a
-          adb shell getenforce
-          adb shell id
-          adb shell 'ls /proc/sys/fs/binfmt_misc/ 2>&1; cat /proc/sys/fs/binfmt_misc/arm64* 2>&1 | head -5'
-          adb shell 'ls /system/bin/ndk_translation* /system/lib64/libndk_translation* 2>&1 | head'
-          adb shell 'zcat /proc/config.gz 2>/dev/null | grep -E "CONFIG_(BPF|BPF_SYSCALL|BPF_JIT|CGROUP_BPF|NET_CLS_BPF|NET_ACT_BPF|NET_SCH_INGRESS|NET_CLS_ACT|DEBUG_INFO_BTF|BPF_LSM|XDP_SOCKETS)="'
-          adb shell 'ls -l /sys/kernel/btf/vmlinux 2>&1; mount | grep -E "bpf|cgroup2" 2>&1'
-          adb shell 'ls /system/bin/tc /system/bin/ip /system/bin/bpfloader 2>&1'
-          adb shell 'ip -o link; ip route show table all | head -20; ip rule | head -20'
-          adb push qjs-arm64 /data/local/tmp/qjs
-          adb shell chmod 755 /data/local/tmp/qjs
-          adb shell '/data/local/tmp/qjs -e "print(\"aarch64 ran: \" + 6*7)"; echo "exit=$?"'
-          adb shell 'ls -d /data/adb 2>&1; ls /data/adb 2>&1'
-          true
-          EOF
+          tar -xzf module-x86_64.tar.gz
       - uses: reactivecircus/android-emulator-runner@v2
+        env:
+          MOD: ${{ github.workspace }}/mod
+          OUT: ${{ runner.temp }}/emu-out
         with:
           api-level: ${{ matrix.api }}
           target: google_apis
           arch: x86_64
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
-          script: sh probe.sh
+          script: python3 tests/emulator/drive.py
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: emulator-api${{ matrix.api }}
+          path: ${{ runner.temp }}/emu-out
+          if-no-files-found: warn
