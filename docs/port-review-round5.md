@@ -4236,3 +4236,27 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 ### 结论
 - **6dc0f2b：过，无须修**（确认）→ 以提交 6dc0f2b 并入批 56。
 - **0e1644e：须修 1 项（M-206-1），暂不合**（确认）；修好并 GREEN 后机动线复审增量再合。
+
+## §207 批 56 审查（二）：c2 Recovery.LastError（2f221f6）过；c1 M5 selections（33ca8df / 242fa36）须修（第二十七轮机动线，非作者审）
+
+### 1. c2 warning limiter last error（2f221f6，origin/wip/feat/r19-cgroup-backend 上的第一个 R27 提交）
+作者 run 53112193967（ext,core-ebpf,privileged-tc）GREEN（ck-cgi14 复查，确认）。分支头此后又有 B1/B2/B3 提交（096d106、1d4d6f6、de6ec2f…），未报待审，本批只取 2f221f6。上游 e04d310 protocol/ebpf/diagnostics_snapshot.go:170-206、warning_limiter.go（确认打开）。
+- `newer_warning` = :199 `at.After(lastErrorAt)` 严格更新（平局保留先者）；`newest_warning` 按序折叠；`apply_last_error` 无记录两者不设（:204-206）（确认）。
+- 遍历顺序 `ListenerWarnings::newest`：interfaceWarnings 七个（inventory、defaultInterface、topology、infrastructure、hostPolicy、reconcile、fakeIPICMPRoute）→ policy → tcp → udp 四个（packetInfo、originalDestination、cleanup、replySocketCapacity）→ shared（tcp、janitor、udp 三个），与 :172-196 逐项一致（确认）。无接口状态时略去 interface 七项：Go 该七个限流器从未记录则不会胜出，等价（推断）。
+- D-A1 shared `replySocketCapacity` 省略：`grep` 确认 e04d310 shared 路径只写 packetInfo(:81)/originalDestination(:93)/cleanup(:168)，永不胜出，等价（确认）。
+- LE3 共用限流器：`TcConnWarnings` 各字段改 `Arc`，cgroup TCP 查找失败改走 `tcp_warning.error_context`（inbound_connection.go:78，原为直接 error!，属缺口修正），cgroup UDP 三个、TC UDP cleanup/capacity 都取 listener 的同一组（tc_connection.go:216/:325/:368、inbound_connection.go:128-152）（确认读 diff，executor.rs 三处）。
+- 锁：接口状态锁内只克隆 `Arc<InterfaceWarnings>`，锁外读；shared owner 锁单独最后取（确认）。D-A2 单调→墙钟换算，推断等价，已登记。
+- 单测：config 4 条、tc 1 条、ext LE1×2/LE2、SW1/SW2，均注上游行号（含 diagnostics_test.go:643-665 两条）（确认）。新 pub 函数均有生产调用者（`git grep` 确认）。零 Go、无本机路径、无删测试（确认）。
+- 结论：**过，无须修**（确认）→ 以 2f221f6 并入批 56。
+
+### 2. c1 M5 selections（33ca8df / 242fa36，分支头 242fa36）
+作者 run 53112323033 @33ca8df、53112678506 @242fa36 均 GREEN（确认）。上游 sing-ebpf 57b271b internal/core/selection.go、cgroup_runtime.go:75-138、cgroup_backend.go:268-273、cgroup_maps.go:117-122（确认打开）。
+- SR1–SR5：`probe_status`(:44-49)、`reject_backend`(:51-58/:186-193，nil 表先建)、`batch_selection`(:174-184)、`map_consume_selection`(:162-172)、`append_policy_selections_with`(:127-132) 一致（确认）。D1（policy_cidr_* 恒 unknown，因 CIDR 逐条更新）决定 + 参考 + 理由齐全（确认）。
+- CD7–CD9：种子三项（requested/probed/stage=probe，udp_release 用重探值）→ 回放 rejections；UDP 开时三项 loaded 才 Activate、udp_release 带 ReleaseFallbackReason；policy、recovery_batch、cgroup_attachment（disabled 时清 selected/verified）、recovery_consume——与 cgroup_runtime.go:82-136 逐行一致（确认）。D3 保存初始探测值正确（确认）。注：Go 在 `result.Selections == nil` 时跳过 :108-136，Rust 恒有种子故恒非空，等价（确认：cgroup_backend.go:268 种子恒非 nil）。
+- SR6 `tc_effective_selections` 对照 selection.go:71-125：TCP/UDP 标志两分支、ready 判定、`udp_sk_lookup`、`self_visibility`、`assignment_batch`、policy——一致（确认）；`udp_lookup_mode(true)` 在 UDP 分支内，等价 tc.go:891 `udpListenerLookupModeLocked`（确认）。D4 锁序 sweep→access 合理（推断）。SR7 / SH1 / C4 前缀与 closed 处理一致（确认）。
+- **M-207-1（须修，确认）**：`selection_registry::support_batch_selection`（selection_registry.rs:67）与 `selection_registry::append_policy_selections`（:115）为无条件 `pub`，全仓调用者只有 selection_registry_tests.rs:31/:38/:83，生产全走 `batch_selection` / `append_policy_selections_with(PolicyBatchModes::current())`（`git grep` 确认）。按规则二选一：(a) 两函数加 `#[cfg(test)]`；或 (b) 让生产路径改调它们（例如 cgroup/shared/tc 处 `append_policy_selections_with(.., PolicyBatchModes::current())` 改为 `append_policy_selections`），使其有生产调用者。修后重跑快通道。
+- 其余：单测均注上游行号，零 Go、无本机路径、无删测试（确认）。
+- 结论：**须修 1 项，暂不合**（确认）。
+
+### 3. 与 c2 的合并冲突提示（确认，试合并）
+c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（模块头「Not wired yet」列表、`RuntimeView` 新字段、Default、`runtime_view` 构造，均为两边各加一项），机械合并即可；批 56 先合 c2，c1 修 M-207-1 时请先 `git merge origin/integrate/ebpf`（批 56 推送后）解决冲突再推，机动线再审增量。
