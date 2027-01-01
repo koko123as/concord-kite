@@ -21,6 +21,11 @@
 //! | K7 | IsClosed / the janitor's sweeper see the closed runtime; set_network_generation after close is EBADF | tc.go:660-673, 766-770; tc_maintenance.go:126-145 |
 //! | K8 | Close takes the sweep lock first (sweepAccess → access → returns.access): a Close racing a sweep completes and the sweep then reports closed | tc.go:1454-1462 |
 //! | K9 | Close holds the flow store's access (and so the return-route state) before it closes the object: a lookup in flight finishes before the object is closed | tc.go:1459-1462, 1468 |
+//! | IT1 | the ICMP echo-reply responder set after the policy is kept for the backend's life; Close closes it after the runtime, joins both errors and drops it | tc.go:480-487, 1469-1470 |
+//! | IT2 | `ICMPEchoReplyEnabled` is whether the responder is held | tc_icmp_echo_reply.go:19-26 |
+//! | IT3 | the local/shared reply programs of the framing, -1 without the responder, not marking the programs exposed | tc_icmp_echo_reply.go:28-56 |
+//! | IT4 | the ICMP counters are the responder's, `errBackendClosed` without it | tc_icmp_echo_reply.go:77-91 |
+//! | IT5 | the responder's runtime resources merged after the runtime's | runtime_resources.go:68-79 |
 //!
 //! W1–W14 (`update_{local,shared}_destination_decisions`, the bypass records, Close clearing them):
 //! docs/next-gaps/07-w3-behaviour-list.md, tests in `backend_destination_tests.rs`.
