@@ -31,6 +31,16 @@ fn main() {
         }
     }
     fs::write(out.join("shared_network_object.rs"), shared_network_object_source(shared.is_some())).unwrap();
+    // icmp-reply: the ICMP echo-reply object is optional in the directory (without it
+    // `fakeip_icmp: reply` is refused, prepare_prod N2)
+    let icmp = dir.as_ref().map(|d| d.join(ICMP_ECHO_REPLY_OBJECT_FILE)).filter(|p| p.is_file());
+    if let Some(src) = &icmp {
+        println!("cargo:rerun-if-changed={}", src.display());
+        if let Err(e) = fs::copy(src, out.join(ICMP_ECHO_REPLY_OBJECT_FILE)) {
+            panic!("ICMP echo-reply eBPF object {} ({e})", src.display());
+        }
+    }
+    fs::write(out.join("icmp_echo_reply_object.rs"), icmp_echo_reply_object_source(icmp.is_some())).unwrap();
     // A3 CO: the cgroup variants, embedded only when the directory holds all of them (a build
     // without them answers `None` and PrepareCgroup fails with `missing eBPF object <variant>`)
     let cgroup = dir.as_ref().is_some_and(|d| CGROUP_OBJECT_FILES.iter().all(|f| d.join(f).is_file()));

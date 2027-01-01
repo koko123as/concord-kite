@@ -10,7 +10,7 @@
 //! |---|---|---|
 //! | W1 | with a self-bypass: its prepared map (an error is returned as is), the storage selection only for the local path; after a successful prepare, `ActivateStorage` when the backend uses the storage, else `setStorageFallback(reason)` | access.go:59-78 |
 //! | W2 | every load holds its own replacement pin directory, handed to the loader as `pin_dir` and removed when the load returns, success or not; a directory that cannot be made fails the load with its error | loader.go:423-447; pin_dir.rs P1–P5 |
-//! | N2 | `fakeip_icmp: reply` is refused (the ICMP echo-reply object is not loaded by this port) | tc.go:480-486 (decision, docs/next-gaps/06 N2) |
+//! | N2 | `fakeip_icmp: reply` loads the ICMP echo-reply responder after the backend is assembled (`PrepareICMPEchoReply` over its own replacement pin directory, family flags `EnableIPv4` / `EnableLocalIPv6` / `EnableSharedIPv6`, the TC policy) and the backend keeps it; its error closes the backend and is joined with Close's; a build without `icmp_echo_reply.o` refuses `reply` before any load | tc.go:480-487; icmp_echo_reply_backend.go:102-142 (the missing-object refusal: decision, docs/next-gaps/06 N2) |
 //! | N3 | without TC objects in the binary the prepare fails | (decision, docs/next-gaps/06 N3) |
 //! | W3 | the memlock limit is raised before the load (tc.go:298) and its error explains an EPERM of the load's final error (`explainBPFPermissionError(err, memlockErr)`, [`crate::bpf_permission`] E1–E5) | tc.go:298, 365-371 |
 //! | W4 | the load's selections, its rejections included (`rejectBackend`, the optional `sk_lookup` one of tc.go:595), are the backend's `selections` ([`crate::load`] L10) | tc.go:356-371, 415, 595 |
@@ -25,6 +25,9 @@ use crate::aya_later::AyaLaterLoads;
 use crate::aya_load::AyaTcLoader;
 use crate::backend::TcBackend;
 use crate::config::prepare_tc;
+use crate::error::join;
+use crate::icmp_echo_reply::IcmpPrepareInputs;
+use crate::icmp_echo_reply_prod::{prepare_icmp_echo_reply, AyaIcmpLoader};
 use crate::load::{load_tc_resources, TcLoadInputs, TcLoadOutcome};
 use crate::pin_dir::ReplacementPinDir;
 use crate::populate::{populate_compiled_policy_maps, TC_POLICY_SCOPE};
@@ -32,7 +35,7 @@ use crate::prepare::{current_netns_cookie, prepare_tc_netns_filter, TcProgramInp
 use crate::tc_start::TcStartConfig;
 use crate::TcError;
 
-/// N2: the refusal of `fakeip_icmp: reply`.
+/// N2: the refusal of `fakeip_icmp: reply` by a build without the ICMP echo-reply object.
 pub const ICMP_ECHO_REPLY_UNAVAILABLE: &str = "TC eBPF ICMP echo reply is not available in this build";
 /// N3: no TC objects in this binary.
 pub const TC_OBJECTS_UNAVAILABLE: &str = "TC eBPF objects are not built into this binary";
@@ -45,11 +48,25 @@ pub struct TcObjectBytes<'a> {
     /// `BPFGen.LoadPrivateLookup` (tc.go:1385): the loader's later loads read it
     /// (`AyaTcLoader::later_loads` = `Some(AyaLaterLoads::new(private_lookup))`, B7K K2).
     pub private_lookup: Option<&'a [u8]>,
+    /// N2: `BPFGen.LoadICMPEchoReply` (icmp_echo_reply_backend.go:82, 92), loaded only for
+    /// `fakeip_icmp: reply` (tc.go:480-487); `None` for a build without it.
+    pub icmp_echo_reply: Option<&'a [u8]>,
 }
 
 mod embedded {
     use super::TcObjectBytes;
     include!(concat!(env!("OUT_DIR"), "/tc_objects.rs"));
+}
+
+mod embedded_icmp {
+    include!(concat!(env!("OUT_DIR"), "/icmp_echo_reply_object.rs"));
+}
+
+/// N2: the ICMP echo-reply object built into this binary (ebpf-progs `icmp_echo_reply`, embedded
+/// by build.rs when `CORE_EBPF_TC_OBJ_DIR` holds `icmp_echo_reply.o`); the TC and the shared
+/// packet-rewrite backends load it for `fakeip_icmp: reply`.
+pub fn built_in_icmp_echo_reply_object() -> Option<&'static [u8]> {
+    embedded_icmp::icmp_echo_reply()
 }
 
 mod embedded_cgroup {
@@ -67,7 +84,7 @@ pub fn built_in_cgroup_object(variant: &str) -> Option<&'static [u8]> {
 /// ebpf-progs, embedded by build.rs from `CORE_EBPF_TC_OBJ_DIR`). `None` for a build without them,
 /// whose production TC start fails at PrepareTC with [`TC_OBJECTS_UNAVAILABLE`].
 pub fn built_in_tc_objects() -> Option<TcObjectBytes<'static>> {
-    embedded::built_in()
+    embedded::built_in().map(|o| TcObjectBytes { icmp_echo_reply: built_in_icmp_echo_reply_object(), ..o })
 }
 
 /// B7K K1/K2: the production later loads, over the built-in private lookup object (tc.go:1385
@@ -206,10 +223,14 @@ pub fn prepare_tc_backend(
         prepare_tc_netns_filter(enabled, cookie, env.probe_netns_cookie, current_netns_cookie)
     };
     let prepared = prepare_tc(&config.tc, &netns, env.lpm)?;
-    if config.icmp_echo_reply {
-        return Err(TcError::invalid(ICMP_ECHO_REPLY_UNAVAILABLE));
-    }
     let Some(objects) = objects else { return Err(TcError::invalid(TC_OBJECTS_UNAVAILABLE)) };
+    // N2 (decision): upstream always has the object (bpf2go); a build without it refuses `reply`
+    // before any load instead of failing after the TC load
+    let icmp_object = match (config.icmp_echo_reply, objects.icmp_echo_reply) {
+        (false, _) => None,
+        (true, Some(object)) => Some(object),
+        (true, None) => return Err(TcError::invalid(ICMP_ECHO_REPLY_UNAVAILABLE)),
+    };
     // W3: tc.go:298 raiseMemlockLimit; its error only explains a later EPERM (tc.go:370)
     let memlock_err = core_ebpf_selfbypass::bpf_permission::raise_memlock_limit().err();
     let inputs = TcLoadInputs {
@@ -272,6 +293,21 @@ pub fn prepare_tc_backend(
     })?;
     // W4: tc.go:415 (load.rs L10): the load's selections, rejections included (tc.go:595)
     backend.set_load_selections(selections);
+    // N2: tc.go:480-487
+    if let Some(object) = icmp_object {
+        let path = &config.tc.path;
+        let inputs =
+            IcmpPrepareInputs::for_tc(path.enable_ipv4, path.enable_local_ipv6, path.enable_shared_ipv6, policy);
+        let icmp = with_replacement_pin_dir(env.pin_dir, |pin_dir| {
+            let mut loader = AyaIcmpLoader { object, pin_dir: PathBuf::from(pin_dir) };
+            prepare_icmp_echo_reply(&inputs, &mut loader, env.lpm)
+        });
+        match icmp {
+            Ok(icmp) => backend.set_icmp_echo_reply(Box::new(icmp)),
+            // `return nil, E.Errors(err, backend.Close())`
+            Err(e) => return Err(join([Some(e), backend.close().err()]).expect("the ICMP error")),
+        }
+    }
     Ok((Arc::new(backend), used))
 }
 

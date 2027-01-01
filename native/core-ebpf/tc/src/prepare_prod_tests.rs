@@ -128,14 +128,18 @@ fn env_ok<'a>(pin: &'a dyn Fn() -> Result<ReplacementPinDir, TcError>) -> Prepar
     PrepareEnv { probe_netns_cookie: &|| Ok(()), probe_redirect_peer: &|| true, lpm: &|_, _| Ok(()), pin_dir: pin }
 }
 
-// N2 / N3: refused after the config checks, before any directory or load.
+// N2 / N3: refused after the config checks, before any directory or load: no TC objects, or
+// `reply` in a build without the ICMP echo-reply object (decision; upstream always has it).
 #[test]
 fn n2_n3_refusals() {
     let pin = || -> Result<ReplacementPinDir, TcError> { panic!("no load expected") };
+    let no_icmp = TcObjectBytes { tc: b"tc", tc_storage: None, private_lookup: None, icmp_echo_reply: None };
     let mut c = config(true);
     c.icmp_echo_reply = true;
-    let e = prepare_tc_backend(&c, None, None, None, &env_ok(&pin)).err().unwrap();
+    let e = prepare_tc_backend(&c, Some(no_icmp), None, None, &env_ok(&pin)).err().unwrap();
     assert_eq!(e.message, ICMP_ECHO_REPLY_UNAVAILABLE);
+    let e = prepare_tc_backend(&c, None, None, None, &env_ok(&pin)).err().unwrap();
+    assert_eq!(e.message, TC_OBJECTS_UNAVAILABLE);
     let e = prepare_tc_backend(&config(true), None, None, None, &env_ok(&pin)).err().unwrap();
     assert_eq!(e.message, TC_OBJECTS_UNAVAILABLE);
     // the config checks still come first (tc.go:250)
@@ -171,7 +175,7 @@ fn w2_prepare_tc_backend_over_the_kernel() {
     };
     let mut c = config(true);
     c.tc.path.enable_udp = true;
-    let objects = TcObjectBytes { tc: TC, tc_storage: None, private_lookup: None };
+    let objects = TcObjectBytes { tc: TC, tc_storage: None, private_lookup: None, icmp_echo_reply: None };
     let (backend, used) = prepare_tc_backend(&c, Some(objects), None, None, &env).unwrap();
     assert!(!used.uses_storage);
     assert!(!backend.is_closed());
@@ -183,10 +187,16 @@ fn w2_prepare_tc_backend_over_the_kernel() {
 /// private lookup object and the bpffs root for the later loads' pin directories.
 #[test]
 fn k2_later_loads_carry_the_private_lookup_object() {
-    let with = later_loads(&TcObjectBytes { tc: b"tc", tc_storage: None, private_lookup: Some(b"lkup") });
+    let with = later_loads(&TcObjectBytes {
+        tc: b"tc",
+        tc_storage: None,
+        private_lookup: Some(b"lkup"),
+        icmp_echo_reply: None,
+    });
     assert_eq!(with.private_lookup_object.as_deref(), Some(&b"lkup"[..]));
     assert_eq!(with.pin_root, Path::new(crate::pin_dir::BPFFS_ROOT));
-    let without = later_loads(&TcObjectBytes { tc: b"tc", tc_storage: None, private_lookup: None });
+    let without =
+        later_loads(&TcObjectBytes { tc: b"tc", tc_storage: None, private_lookup: None, icmp_echo_reply: None });
     assert!(without.private_lookup_object.is_none());
 }
 
@@ -289,4 +299,100 @@ fn co3_built_in_cgroup_objects_follow_the_build() {
             assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 247, "EM_BPF");
         }
     }
+}
+
+/// N2: the ICMP echo-reply object is embedded from `$OUT_DIR` under its CI file name, 8-byte
+/// aligned, only when the build has it; the generated TC objects leave it to that source.
+#[test]
+fn n2_generated_icmp_echo_reply_source() {
+    assert_eq!(build_gen::ICMP_ECHO_REPLY_OBJECT_FILE, "icmp_echo_reply.o");
+    let none = build_gen::icmp_echo_reply_object_source(false);
+    assert!(none.contains("None") && !none.contains("include_bytes!"), "{none}");
+    let some = build_gen::icmp_echo_reply_object_source(true);
+    assert!(some.contains("\"/icmp_echo_reply.o\")))") && some.contains("#[repr(C, align(8))]"), "{some}");
+    assert!(build_gen::tc_objects_source(true).contains("icmp_echo_reply: None"));
+}
+
+/// N2: what this binary embeds follows the build (`icmp_echo_reply.o` in `CORE_EBPF_TC_OBJ_DIR`);
+/// an embedded object is an aligned eBPF ELF object with the four reply classifiers, and the
+/// built-in TC objects carry it.
+#[test]
+fn n2_built_in_icmp_echo_reply_follows_the_build() {
+    let dir = option_env!("CORE_EBPF_TC_OBJ_DIR").filter(|d| !d.is_empty());
+    let has = dir.is_some_and(|d| Path::new(d).join(build_gen::ICMP_ECHO_REPLY_OBJECT_FILE).is_file());
+    let got = built_in_icmp_echo_reply_object();
+    assert_eq!(got.is_some(), has);
+    if let Some(bytes) = got {
+        assert_eq!(bytes.as_ptr() as usize % 8, 0);
+        assert_eq!(&bytes[..4], b"\x7fELF");
+        assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 247, "EM_BPF");
+        let section = b"classifier/icmp_echo_reply_local_reply_ethernet";
+        assert!(bytes.windows(section.len()).any(|w| w == section));
+    }
+    if let Some(objects) = built_in_tc_objects() {
+        assert_eq!(objects.icmp_echo_reply.map(<[u8]>::as_ptr), got.map(<[u8]>::as_ptr));
+    }
+}
+
+// N2 over the kernel (tc_icmp_echo_reply_test.go:37-67, 69-92): `reply` with a force prefix
+// loads the responder, the backend reports it enabled with the four reply programs and merges its
+// resources, Close closes it; without a prefix the prepare fails with the refusal and leaves no
+// pin directory (privileged CI job; the object comes from CORE_EBPF_TC_OBJ_DIR).
+#[test]
+#[ignore]
+fn n2_prepare_tc_backend_with_icmp_echo_reply_over_the_kernel() {
+    if std::env::var("KITE_EBPF_PRIV").as_deref() != Ok("1") {
+        eprintln!("skipped: set KITE_EBPF_PRIV=1 (needs root)");
+        return;
+    }
+    let Some(icmp) = built_in_icmp_echo_reply_object() else {
+        assert!(
+            option_env!("CORE_EBPF_TC_OBJ_DIR").filter(|d| !d.is_empty()).is_none(),
+            "object dir without icmp_echo_reply.o"
+        );
+        eprintln!("skipped: no icmp_echo_reply.o in this build");
+        return;
+    };
+    let made = RefCell::new(Vec::new());
+    let pin = || {
+        let d = ReplacementPinDir::create()?;
+        made.borrow_mut().push(d.path().to_path_buf());
+        Ok(d)
+    };
+    let env = PrepareEnv {
+        probe_netns_cookie: &probe_netns_cookie,
+        probe_redirect_peer: &probe_redirect_peer,
+        lpm: &crate::process_lpm_check,
+        pin_dir: &pin,
+    };
+    let objects = TcObjectBytes { tc: TC, tc_storage: None, private_lookup: None, icmp_echo_reply: Some(icmp) };
+    let mut c = config(true);
+    c.tc.path.enable_ipv4 = true;
+    c.icmp_echo_reply = true;
+    let prefix: core_ebpf_config::Prefix = "198.18.0.0/15".parse().unwrap();
+    c.tc.policy.local_force.ipv4.push(prefix);
+    let (backend, _) = prepare_tc_backend(&c, Some(objects), None, None, &env).unwrap();
+    assert!(backend.icmp_echo_reply_enabled());
+    use crate::icmp_echo_reply::LinkFraming as F;
+    for framing in [F::Ethernet, F::RawIp] {
+        assert!(backend.icmp_echo_local_reply_program_fd(framing) >= 0, "{framing:?}");
+        assert!(backend.icmp_echo_shared_reply_program_fd(framing) >= 0, "{framing:?}");
+    }
+    assert_eq!(backend.icmp_echo_stat(core_ebpf_abi::icmp::STAT_REPLY), Ok(0));
+    let names: Vec<String> = backend.runtime_resources().programs.into_iter().map(|p| p.name).collect();
+    assert!(names.iter().filter(|n| n.starts_with("sb_icmp")).count() == 4, "{names:?}");
+    assert!(
+        made.borrow().len() == 2 && made.borrow().iter().all(|p| !p.exists()),
+        "TC and ICMP loads each hold a pin dir"
+    );
+    backend.close().unwrap();
+    assert!(!backend.icmp_echo_reply_enabled());
+
+    // no prefix: PrepareICMPEchoReply refuses after the TC load; the backend is closed
+    let mut c = config(true);
+    c.tc.path.enable_ipv4 = true;
+    c.icmp_echo_reply = true;
+    let e = prepare_tc_backend(&c, Some(objects), None, None, &env).err().unwrap();
+    assert_eq!(e.message, crate::icmp_echo_reply::ICMP_ECHO_REPLY_NO_PREFIX);
+    assert!(made.borrow().iter().all(|p| !p.exists()));
 }
