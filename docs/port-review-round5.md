@@ -4018,3 +4018,4 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 ### 结论
 - **批 50 审查：过**（确认逐提交读 diff、对照上游）。无新须修项；可选 T4（core-ebpf 特权步也钉 R1）。开放：S2；M4a/M4b；T2、M5、E1；udp.receive；selections。
 - 合入：integrate/ebpf 0815031 ← `merge --no-ff 89d4a3c`，预跑 jobs=all 全绿并在 privileged-tc 日志确认 built object 来源与 E2E 用例 ok 后方可推。
+- CI 与推送（确认）：合并 0815031 → 177017d（merge --no-ff 89d4a3c，无冲突），9 文件 +232/−29；本地 fmt（concordd、core-ebpf、ext rustfmt --check）通过、零 Go、无本机路径。预跑 run 53069350160（wip/ci/m-r25-8 @177017d，jobs=all）七作业全绿，VERDICT: GREEN；privileged-tc（job 164336729714）日志：`object source: built objects (bpf-objects artifact of core-ebpf, …/bpf-objs)`、`shared_network.o source: built object (CORE_EBPF_TC_OBJ_DIR); 359544 bytes; TC objects … built in: true`、env `KITE_EBPF_TEST_CGROUP_MARK: required`、pk12 / e2e_shared_udp_through_the_tc_rewrite_over_the_kernel ok、53 passed + delivery 15 passed。**已推入** integrate/ebpf 0815031 → 177017d（只推一次）。下一节 §200。
