@@ -345,7 +345,7 @@ impl MockController {
             if !name.contains('/') {
                 let Some(g) = c.groups.get(name.as_str()) else { return msg(&mut s, 404, "not found") };
                 // no member answers: the core's 504 (controller routes.rs group_delay, ALL_TIMED_OUT)
-                if name == "FB" {
+                if name == "AUTO" {
                     return msg(&mut s, 504, "get delay: all proxies timeout");
                 }
                 let r: Vec<String> = g
