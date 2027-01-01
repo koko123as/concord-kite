@@ -206,9 +206,15 @@ impl Def {
                     Ok(())
                 }
             }
-            Kind::Ipv4List => only(&|c| c.is_ascii_digit() || c == '.' || c == ' ')
-                .then_some(())
-                .ok_or(format!("{k} 只能填 IPv4 地址")),
+            // P1 (user decision 2027-01-01, docs/interface-sweep.md P1): empty is allowed, as NetProxy
+            // puts no floor on its DNS servers (np dfa0788 src/netproxyd/internal/host/
+            // config_validation.go:125-137 only checks routing_mark; sing-box e04d310 box.go:559-566
+            // falls back to the local server); a non-empty value is space separated dotted quads
+            // (std Ipv4Addr: 0-255, no leading zeros), the panel's ipv4list check (tools.tsx)
+            Kind::Ipv4List => (only(&|c| c.is_ascii_digit() || c == '.' || c == ' ')
+                && v.split(' ').filter(|w| !w.is_empty()).all(|w| w.parse::<std::net::Ipv4Addr>().is_ok()))
+            .then_some(())
+            .ok_or(format!("{k} 只能填 IPv4 地址")),
             Kind::Ua => {
                 if v.chars().any(|c| "\"`$\\".contains(c)) {
                     Err(format!("{k} 含不允许的字符"))
@@ -1340,6 +1346,17 @@ mod tests {
         assert_eq!(v("EBPF_UDP_TIMEOUT", "x").unwrap_err(), "EBPF_UDP_TIMEOUT 只能是数字");
         assert_eq!(v("APP_MODE", "all").unwrap_err(), "APP_MODE 只能是 bypass 或 proxy");
         assert_eq!(v("DNS_UPSTREAMS", "dns.google").unwrap_err(), "DNS_UPSTREAMS 只能填 IPv4 地址");
+        // P1: empty clears the extra exemptions (NetProxy: no floor on dns.servers,
+        // config_validation.go:125-137; sing-box box.go:559-566 local fallback); each entry a
+        // dotted quad as the panel's ipv4list (tools.tsx)
+        for ok in ["", "223.5.5.5", "223.5.5.5 119.29.29.29  1.12.12.12", "0.0.0.0 255.255.255.255"] {
+            assert!(v("DNS_UPSTREAMS", ok).is_ok(), "{ok:?}");
+        }
+        for bad in
+            ["1.2.3", "256.1.1.1", "1.2.3.4.5", "01.2.3.4", "1..2.3", "...", "1.2.3.4,5.6.7.8", "1.2.3.4\t5.6.7.8"]
+        {
+            assert_eq!(v("DNS_UPSTREAMS", bad).unwrap_err(), "DNS_UPSTREAMS 只能填 IPv4 地址", "{bad:?}");
+        }
         assert_eq!(v("SUB_UA", "").unwrap_err(), "UA 不能为空");
         assert_eq!(v("SUB_UA", "a$b").unwrap_err(), "SUB_UA 含不允许的字符");
         assert!(v("EBPF_SHARED_INTERFACE", "ap0 rndis0 bt-pan").is_ok());

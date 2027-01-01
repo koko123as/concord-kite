@@ -1658,6 +1658,29 @@ mod tests {
         assert!(body.starts_with("223.5.5.5/32\n1.1.1.1/32\n") && body.contains("10.0.0.0/8"), "{body}");
     }
 
+    /// P1 (user decision 2027-01-01): DNS_UPSTREAMS may be empty. NetProxy has no such list: its
+    /// DNS servers carry no floor (np dfa0788 src/netproxyd/internal/host/config_validation.go:125-137)
+    /// and the core's own queries are exempt by self-bypass, not by address; sing-box e04d310
+    /// box.go:559-566 / dns/transport_manager.go:45-53 fall back to the local server with none.
+    /// Empty here: kite-bypass is still written and named (the listener's bypass-rule-set keeps
+    /// its first entry), holding RESERVED4 + RESERVED6 only; the profile's own dns block is untouched.
+    #[test]
+    fn gen_kite_providers_empty_upstreams() {
+        let (rp, body) = kite_providers(&[]);
+        let v = json::compact(&rp);
+        assert!(v.contains("kite-bypass") && v.contains("./providers/kite-bypass.txt"), "{v}");
+        let mut want: Vec<String> = Vec::new();
+        for l in ["RESERVED4", "RESERVED6"] {
+            let x = crate::settings::def_list(crate::settings::DEF, l).unwrap();
+            want.extend(x.split_whitespace().map(str::to_string));
+        }
+        assert!(!want.is_empty());
+        assert_eq!(body, want.join("\n") + "\n");
+        // the whitespace-only value concordd reads back from settings.ini
+        let ups: Vec<String> = "  ".split([' ', ',']).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        assert_eq!(kite_providers(&ups).1, body);
+    }
+
     #[test]
     fn rule_set_refs_and_drop() {
         assert_eq!(rule_set_refs("rule-set:a,b"), vec!["a", "b"]);
