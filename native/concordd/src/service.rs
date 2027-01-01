@@ -349,6 +349,11 @@ impl<'a> Svc<'a> {
         for prt in [dns, ctl] {
             if port_listening(prt) || udp_bound(prt) {
                 self.log(&format!("ERROR: port {prt} already in use by another app (FlClash/other VPN?). Close it or change the port in settings.ini and profile.yaml"));
+                // B3: this start's own reason (NetProxy failServiceStart records each stage's)
+                let _ = fs::write(
+                    self.errf(),
+                    format!("端口 {prt} 已被其他应用占用（FlClash/其他 VPN？），请关闭它或在 settings.ini 与 profile.yaml 中改端口\n"),
+                );
                 return false;
             }
         }
@@ -398,10 +403,12 @@ impl<'a> Svc<'a> {
             };
             if !r.starts_with("OK") {
                 self.log(&format!("ERROR: supervisor did not start the core: {r}"));
+                let _ = fs::write(self.errf(), format!("核心启动失败：{}\n", redact(&r, &self.tok)));
                 return false;
             }
             if !nonempty(&self.pidf()) {
                 self.log("ERROR: supervisor did not start the core");
+                let _ = fs::write(self.errf(), "核心启动失败：监管进程没有给出核心进程号\n");
                 return false;
             }
         } else {
@@ -452,6 +459,8 @@ impl<'a> Svc<'a> {
                 if !t.is_empty() {
                     self.say(&t);
                 }
+                // B2: the reason, not the supervisor's generic "exited unexpectedly"
+                self.note_exit_before_ready(&lt);
                 return false;
             }
             if port_listening(ctl) {
@@ -480,6 +489,7 @@ impl<'a> Svc<'a> {
         }
         if !port_listening(ctl) {
             self.log(&format!("ERROR: controller port {ctl} not listening"));
+            let _ = fs::write(self.errf(), format!("等待核心就绪超时：控制器端口 {ctl} 没有监听\n"));
             return false;
         }
         // Q-G ④: a listener the core could not start fails the start, as it fails sing-box's
@@ -489,6 +499,20 @@ impl<'a> Svc<'a> {
         if let Some(why) = self.start_listener_faults() {
             self.log(&format!("ERROR: the core started but its listeners did not: {why}"));
             let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
+            return false;
+        }
+        // B1: a core that exited after its controller answered (before or without its listener
+        // faults) did not start: fail with its log, and keep it out of the last good profile
+        // (NetProxy dfa0788 lifecycle_process.go:104/:122 service.core_exit "sing-box 进程在就绪前
+        // 退出", with the log evidence, lifecycle.go:248-249)
+        let gone = !self.is_running() && {
+            std::thread::sleep(Duration::from_millis(100));
+            !self.is_running()
+        };
+        if gone {
+            let lt = read_text(&logf).unwrap_or_default();
+            self.log(&format!("ERROR: core exited before it was ready, see {}", logf.display()));
+            self.note_exit_before_ready(&lt);
             return false;
         }
         let m = format!("core started (pid {})", cat(&self.pidf()));
@@ -539,6 +563,12 @@ impl<'a> Svc<'a> {
             });
         }
         trim_log(&self.p.svc, 524288);
+        // B3: this start's outcome replaces the last one's error (NetProxy lifecycle.go:242-243
+        // writes the "starting" state with an empty error before it waits; each failure path
+        // then writes its own reason). A running core is left alone, and with it its error.
+        if !self.is_running() {
+            let _ = fs::remove_file(self.errf());
+        }
         // no capability preflight before the start (NetProxy probes only on request, host/ebpf.go
         // ProbeEBPF = ?a=ebpf_diag): a kernel that cannot run the data plane makes the core's
         // listener fail, and that error is what service.log and run/last_error show
@@ -775,6 +805,22 @@ impl<'a> Svc<'a> {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// B1/B2: run/last_error for a core that exited during the start: "核心在就绪前退出：" and its
+    /// failure line (NetProxy lifecycle_process.go:104 service.core_exit + lifecycle_diagnostics.go
+    /// :127-156 the log's failure line). The supervisor writes its generic "核心意外退出" when it
+    /// reaps the child (supervisor.rs on_exit, then it removes concord.pid): wait for that (at
+    /// most 1 s) so this start's reason is the one that stays.
+    fn note_exit_before_ready(&mut self, log: &str) {
+        if std::env::var_os("CONCORD_NO_SUPERVISE").is_none() && web::running(self.p).is_some() {
+            let until = Instant::now() + Duration::from_secs(1);
+            while nonempty(&self.pidf()) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let why = redact(&exit_reason(log), &self.tok);
+        let _ = fs::write(self.errf(), format!("核心在就绪前退出：{why}\n"));
     }
 
     /// Q-G ④: the services faults of a core just started (its log was cleared before the start).
@@ -1151,6 +1197,36 @@ fn log_since(p: &Path, mark: &LogMark) -> String {
 /// started: ...`: an extension listener such as kite-ebpf whose factory failed, core-patches 0002
 /// engine/ext.rs ExtensionListeners::reconcile, or one the profile could not build, inbounds.rs).
 /// These are what the engine keeps as its service faults (engine/listeners.rs hand_over).
+/// B1/B2: why a core exited during the start, from its log: the first fatal / panic / error
+/// line (NetProxy lifecycle_diagnostics.go:158-178 coreFailureLine: FATAL, panic:, fatal
+/// error:), without its level; else its last lines (at most 5, joined by " | "), else that it
+/// logged nothing.
+fn exit_reason(log: &str) -> String {
+    // the fatal line first (what NetProxy takes), then the first error line
+    let fatal = |l: &str| -> Option<String> {
+        for p in ["[FATAL] ", "FATAL ", "Error: "] {
+            if let Some(m) = l.strip_prefix(p).map(str::trim).filter(|m| !m.is_empty()) {
+                return Some(m.to_string());
+            }
+        }
+        (l.starts_with("panic: ") || l.starts_with("fatal")).then(|| l.to_string())
+    };
+    let error = |l: &str| l.strip_prefix("[ERROR] ").or_else(|| l.strip_prefix("ERROR ")).map(str::trim);
+    if let Some(m) = log.lines().map(str::trim).find_map(fatal) {
+        return m;
+    }
+    if let Some(m) = log.lines().map(str::trim).filter_map(error).find(|m| !m.is_empty()) {
+        return m.to_string();
+    }
+    let t = tail_lines(log.trim_end(), 5);
+    let t: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if t.is_empty() {
+        "核心没有输出日志".into()
+    } else {
+        t.join(" | ")
+    }
+}
+
 fn listener_faults(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for l in text.lines() {
@@ -1411,6 +1487,24 @@ mod tests {
     }
 
     use super::*;
+
+    /// B1/B2: the reason a core that exited during the start leaves in run/last_error: its
+    /// failure line as NetProxy takes it (dfa0788 lifecycle_diagnostics.go:158-178
+    /// coreFailureLine: FATAL / panic: / fatal error:, for service.core_exit
+    /// lifecycle_process.go:104/:122), else the first [ERROR] line, else the log's tail
+    #[test]
+    fn b1_exit_reason_takes_the_failure_line() {
+        let log = "[INFO] controller listening at 127.0.0.1:9090\n[ERROR] dial tcp 1.2.3.4:443: timeout\n[FATAL] ebpf inbound: attach cgroup SO_MARK probe: Operation not permitted\n";
+        assert_eq!(exit_reason(log), "ebpf inbound: attach cgroup SO_MARK probe: Operation not permitted");
+        assert_eq!(exit_reason("x\npanic: index out of range\n"), "panic: index out of range");
+        assert_eq!(exit_reason("fatal: boom\n"), "fatal: boom");
+        assert_eq!(exit_reason("Error: bind 127.0.0.1:1153: Address in use\n"), "bind 127.0.0.1:1153: Address in use");
+        assert_eq!(exit_reason("[INFO] a\n[ERROR] load tc program: EPERM\n[ERROR] second\n"), "load tc program: EPERM");
+        assert_eq!(exit_reason("1\n2\n3\n4\n5\n6\n\n"), "2 | 3 | 4 | 5 | 6");
+        assert_eq!(exit_reason(""), "核心没有输出日志");
+        // an empty level line is not a reason
+        assert_eq!(exit_reason("[ERROR] \nbye\n"), "[ERROR] | bye");
+    }
 
     /// d6: the reason NetProxy runCoreCheck reports (lifecycle_process.go:42-55: the core's failure
     /// line, else the exit error); for concord -t that is check.rs's {"error": ...} line

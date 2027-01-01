@@ -2,6 +2,9 @@
 
 ## 未发布（r10 之后）
 
+### 服务
+- 启动时核心在控制器应答后、就绪前退出，现在算启动失败：`run/last_error` 写「核心在就绪前退出：<核心日志的失败行>」，不再记成已启动、不再把这份配置存为「上次可用配置」；启动前退出同样写真实原因，不再是通用的「核心意外退出」。每次启动先清掉上一次的错误，端口占用、监管进程启动失败、控制器未监听各写自己的原因（NetProxy `lifecycle_process.go:104/:122`、`lifecycle.go:242-249`）。
+
 ### 面板
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。
 

@@ -324,6 +324,14 @@ fn service() {
     write(&prof, keep);
     write(&core_exit, "");
     s.case("service start (core exits)", |s| s.svc(&["start"]));
+    // B2 (outside the golden transcript): the core's own failure line, not a generic text
+    // (NetProxy dfa0788 lifecycle_process.go:104 service.core_exit + lifecycle_diagnostics.go
+    // :158-178 coreFailureLine)
+    c.check(
+        read(d.join("run/last_error")) == "核心在就绪前退出：fatal: boom\n",
+        "start: core exits before ready: its failure line in run/last_error",
+        format!("start (core exits): last_error {:?}", read(d.join("run/last_error"))),
+    );
     rm(&core_exit);
     write(&core_reject, "");
     s.case("service start (core rejects: last good profile)", |s| s.svc(&["start"]));
@@ -332,6 +340,15 @@ fn service() {
     let lst = std::net::UdpSocket::bind(("127.0.0.1", dp)).unwrap();
     sleep(0.5);
     s.case("service start (DNS port in use)", |s| s.svc(&["start"]));
+    // B3 (outside the golden transcript): this start's reason replaces the last one's error
+    // (NetProxy dfa0788 lifecycle.go:242-243 the "starting" state with an empty error, then
+    // failServiceStart with this stage's reason)
+    c.check(
+        read(d.join("run/last_error")).starts_with(&format!("端口 {dp} 已被其他应用占用"))
+            && !read(d.join("run/last_error")).contains("config apply failed"),
+        "start: port in use: its own reason in run/last_error, not the last start's",
+        format!("start (DNS port in use): last_error {:?}", read(d.join("run/last_error"))),
+    );
     drop(lst);
     sleep(0.3);
     // no eBPF capability preflight before the start any more (ebpfprobe.rs deleted in b3; NetProxy
@@ -501,6 +518,29 @@ fn service() {
         format!("start (no fault): rc {} {}", o.rc, o.both()),
     );
     s.svc(&["stop"]);
+    // B1: a core that exits after its controller answered and before it started, with no
+    // listener fault, fails the start with its log (NetProxy dfa0788 lifecycle_process.go:104/:122
+    // service.core_exit "sing-box 进程在就绪前退出", lifecycle.go:248-249 failServiceStart with the
+    // log evidence): exit 1, the reason in run/last_error (the last start's error gone, B3:
+    // lifecycle.go:242-243), no start revision, the last good profile kept
+    let readyexit = s.t.join("core.readyexit");
+    let (revs1, good1) = (revs(&d), read(d.join("run/profile.good.yaml")));
+    write(d.join("run/last_error"), "旧错误：上一次启动的原因\n");
+    write(&readyexit, "");
+    let o = s.svc(&["start"]);
+    let le1 = read(d.join("run/last_error"));
+    c.check(
+        o.rc == 1
+            && !o.out.contains("running. Panel")
+            && !o.out.contains("core started")
+            && le1.starts_with("核心在就绪前退出：ebpf inbound: attach cgroup SO_MARK probe: Operation not permitted")
+            && !s.core_up()
+            && revs(&d) == revs1
+            && read(d.join("run/profile.good.yaml")) == good1,
+        "start: core exits after its controller answered: start fails, its reason in run/last_error",
+        format!("start (exit before ready): rc {} {} last_error {le1:?}", o.rc, o.both()),
+    );
+    rm(&readyexit);
     s.setenv("CONCORD_EBPF_PROBE_FILE", None);
     rm(d.join("run/ebpf.probe.json"));
     match le_keep {
