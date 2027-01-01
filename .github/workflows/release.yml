@@ -427,8 +427,14 @@ jobs:
           grep -q ckv0 /tmp/links.log
           sudo tc qdisc del dev ckv0 clsact
           sudo ip link del ckv0
+      # R1: KITE_EBPF_TEST_CGROUP_MARK=required pins pk12_privileged_mark_probe_on_this_kernel to
+      # the probe's success branch (cgroup_mark_integration_test.go's SING_EBPF_TEST_CGROUP_MARK),
+      # so a runner kernel that falls back to "bpf_getsockopt(SO_MARK) not supported" fails here
+      # instead of passing through the unsupported branch.
       - name: Privileged core-ebpf-tc tests (sudo)
         working-directory: native/core-ebpf
+        env:
+          KITE_EBPF_TEST_CGROUP_MARK: required
         run: |
           rustup toolchain install stable --profile minimal
           # which object the privileged tests below load, printed by the test itself
