@@ -20,15 +20,18 @@
 //! | S6 | a batch command's error reads `batch update: <err>`; once the batch command is unsupported the per-entry error is the bare errno | map.go:309-339; cilium map.go:1434 |
 //! | S7 | cilium's error classes: ENOENT `key does not exist`, EEXIST `key already exists`, ENOTSUPP `not supported`, E2BIG `key too big for map: <errno>`, other errnos as Go words them | cilium syscalls.go:172-194 |
 //!
-//! Divergence (inferred, as `populate`'s P6 already has it): the CIDR writes go element by element
-//! through [`PrefixSetMap`] (`replace_cidr_policy_map_with_capacity`), which is
-//! `updateCIDRMapEntries`' per-entry fallback; Go tries `BPF_MAP_UPDATE_BATCH` first. A fresh map
-//! ends with the same entries either way.
+//! | S8 | CIDR batch (c3 r28): [`FdPrefixSet`]'s `insert_batch` / `delete_batch` are `updateCIDRMapEntries` / `deleteCIDRMapEntries`: the keys of the first prefix's family, value 1, through `updateMapBatch` / `deleteMapBatch` with the process-wide `bypassCIDRUpdateBatchSupport` / `bypassCIDRDeleteBatchSupport` (what the `policy_cidr_*_batch` selections read); EEXIST / ENOENT keep their classes; another error reads `batch update: <err>` / `batch delete: <err>` (the bare errno once per-entry) | policy_runtime.go:36-37, :246-284; map.go:270-400; cilium map.go:1434, :1482 |
+//!
+//! Decision (c3 r28, replaces the earlier per-entry divergence): the CIDR writes of
+//! `replace_cidr_policy_map` go through the batch command as upstream does (reference: NetProxy
+//! sing-ebpf 57b271b policy_runtime.go:192-244, :246-284, selection.go:129-130); reason: upstream's
+//! `policy_cidr_update_batch` / `policy_cidr_delete_batch` selections report what that command
+//! answered, which a per-entry port can never report (they stayed `unknown`).
 
 use core_ebpf_config::policy::{CompiledPortDecision, MacAddress, UidLpmKey};
 use core_ebpf_config::prefix::Prefix;
 use core_ebpf_config::ruleset::{PrefixMapError, PrefixSetMap};
-use core_ebpf_maps::{update_map_batch, CommandSupport, Errno, MapFd, SupportMode};
+use core_ebpf_maps::{delete_map_batch, update_map_batch, CommandSupport, Errno, MapFd, SupportMode};
 
 use crate::assignment_store::errno_text;
 use crate::policy_update::{TcCidrMap, TcMacMap, TcPortMap};
@@ -44,6 +47,10 @@ const ENOTSUPP: i32 = 524;
 pub static UID_POLICY_UPDATE_BATCH_SUPPORT: CommandSupport = CommandSupport::new();
 /// policy_runtime.go:38 `sourceMACUpdateBatchSupport`
 pub static SOURCE_MAC_UPDATE_BATCH_SUPPORT: CommandSupport = CommandSupport::new();
+/// policy_runtime.go:36 `bypassCIDRUpdateBatchSupport`
+pub static BYPASS_CIDR_UPDATE_BATCH_SUPPORT: CommandSupport = CommandSupport::new();
+/// policy_runtime.go:37 `bypassCIDRDeleteBatchSupport`
+pub static BYPASS_CIDR_DELETE_BATCH_SUPPORT: CommandSupport = CommandSupport::new();
 
 /// S1: tc.go:462-478, the CIDR targets.
 pub const CIDR_TARGETS: [(TcCidrMap, &str); 12] = [
@@ -88,6 +95,46 @@ pub fn batch_update_error(e: Errno, support: &CommandSupport) -> String {
     } else {
         format!("batch update: {}", cilium_map_error(e))
     }
+}
+
+/// S8: the error of `deleteMapBatch`: the batch command's reads `batch delete: <err>` (cilium
+/// map.go:1482), the per-entry fallback's is the bare errno.
+pub fn batch_delete_error(e: Errno, support: &CommandSupport) -> String {
+    if support.mode() == SupportMode::Unsupported {
+        errno_text(e)
+    } else {
+        format!("batch delete: {}", cilium_map_error(e))
+    }
+}
+
+/// S8: a batch write's errno as a [`PrefixMapError`]: EEXIST / ENOENT keep their class
+/// (`errors.Is` sees through cilium's wrapping), anything else the batch text.
+fn batch_prefix_error(e: Errno, text: impl FnOnce(Errno) -> String) -> PrefixMapError {
+    match e.0 {
+        libc::EEXIST => PrefixMapError::Exist,
+        libc::ENOENT => PrefixMapError::NotExist,
+        _ => PrefixMapError::Other(text(e)),
+    }
+}
+
+/// S8: the keys of `prefixes` in the first one's family (`prefixes[0].Addr().Is4()`, policy_runtime.go
+/// :254, :272); a prefix of the other family is left out (upstream never mixes them in one map).
+fn cidr_keys(prefixes: &[Prefix]) -> CidrKeys {
+    let v4 = prefixes.first().is_some_and(|p| p.addr().is_ipv4());
+    let mut keys = if v4 { CidrKeys::V4(Vec::new()) } else { CidrKeys::V6(Vec::new()) };
+    for p in prefixes {
+        match (&mut keys, cidr_key(p)) {
+            (CidrKeys::V4(ks), CidrKey::V4(k)) => ks.push(k),
+            (CidrKeys::V6(ks), CidrKey::V6(k)) => ks.push(k),
+            _ => {}
+        }
+    }
+    keys
+}
+
+enum CidrKeys {
+    V4(Vec<[u8; 8]>),
+    V6(Vec<[u8; 20]>),
 }
 
 /// S4: `tcMACKey`
@@ -158,6 +205,27 @@ impl PrefixSetMap for FdPrefixSet {
             CidrKey::V6(k) => self.fd.delete(&k),
         }
         .map_err(prefix_map_error)
+    }
+
+    /// S8: policy_runtime.go:246-266 `updateCIDRMapEntries`.
+    fn insert_batch(&mut self, prefixes: &[Prefix], no_exist: bool) -> Option<(u32, Result<(), PrefixMapError>)> {
+        let flags = if no_exist { BPF_NOEXIST } else { BPF_ANY };
+        let support = &BYPASS_CIDR_UPDATE_BATCH_SUPPORT;
+        let (processed, result) = match cidr_keys(prefixes) {
+            CidrKeys::V4(keys) => update_map_batch(Some(&self.fd), &keys, &vec![1u8; keys.len()], flags, support),
+            CidrKeys::V6(keys) => update_map_batch(Some(&self.fd), &keys, &vec![1u8; keys.len()], flags, support),
+        };
+        Some((processed, result.map_err(|e| batch_prefix_error(e, |e| batch_update_error(e, support)))))
+    }
+
+    /// S8: policy_runtime.go:268-284 `deleteCIDRMapEntries`.
+    fn delete_batch(&mut self, prefixes: &[Prefix]) -> Option<(u32, Result<(), PrefixMapError>)> {
+        let support = &BYPASS_CIDR_DELETE_BATCH_SUPPORT;
+        let (processed, result) = match cidr_keys(prefixes) {
+            CidrKeys::V4(keys) => delete_map_batch(Some(&self.fd), &keys, support),
+            CidrKeys::V6(keys) => delete_map_batch(Some(&self.fd), &keys, support),
+        };
+        Some((processed, result.map_err(|e| batch_prefix_error(e, |e| batch_delete_error(e, support)))))
     }
 }
 

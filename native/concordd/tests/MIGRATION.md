@@ -702,3 +702,16 @@ scope 名按 N4 写 kebab-case（见上文 N4 节）。
 | `tc/src/monitor.rs` `policy_warnings_share_one_ten_second_limiter`、`loop_policy_warnings_share_the_limiter_across_rounds` 中 8fcc403 文案（`compile eBPF dynamic policy:` / `update eBPF policy:` / `revert eBPF policy on TC:`） | 同名用例，只改文本为钉住版三种告警 | 限流逻辑未变 |
 | `tc/src/monitor.rs` `healthy_drift_tick_skips_the_update` 的 `run_tc_interface_monitor(.., None)` | 同名用例，去掉 `None` 参数 | 签名变化 |
 新增：`config/src/ruleset_retry.rs` `policy_error_displays_its_message_and_starts_recoverable`、`policy_outcomes_are_the_three_retry_results`。
+
+## core-ebpf：CIDR 策略图走 batch 命令，`policy_cidr_*_batch` 不再恒 unknown（wip/feat/r28-c3，第二十八轮 c3）
+
+决定：按 NetProxy sing-ebpf 57b271b `internal/core/policy_runtime.go:192-284`（`replaceCIDRPolicyMap` 先 `updateCIDRMapEntries` /
+`deleteCIDRMapEntries` 走 `updateMapBatch` / `deleteMapBatch`，从第一个 EEXIST / ENOENT 起逐条）与 :36-37 两个进程级 support，
+`FdPrefixSet` 实现 `PrefixSetMap::insert_batch` / `delete_batch`，`PolicyBatchModes::current()` 读 `BYPASS_CIDR_UPDATE_BATCH_SUPPORT` /
+`BYPASS_CIDR_DELETE_BATCH_SUPPORT`。理由：上游这两项在第一次 CIDR 写之后即为 `batch` 或 `per_key`（selection.go:129-130、:174-184），
+c1 r27 D1「恒 unknown」与上游不一致。无用例删除。
+
+| 改动的用例 | 原锁定的行为 | 现锁定的行为 |
+|---|---|---|
+| `tc` `selection_registry::tests::sr5_append_policy_selections` 末段 | `PolicyBatchModes::current()` 的 CIDR 两项恒为 `Unknown`（D1） | 两项等于两个进程级 CIDR batch support 的 mode（policy_runtime.go:35-38） |
+新增：`config` `ruleset::tests::rb1`–`rb5`（batch 路径、EEXIST/ENOENT 回落、batch 错误回滚、计数越界、删除失败双向回滚），`tc` `populate_sys::tests::s8_cidr_batch_keys_and_errors`、特权 `s8_kernel_cidr_batch_supports_answer`。

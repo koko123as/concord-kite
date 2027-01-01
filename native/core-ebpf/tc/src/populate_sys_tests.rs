@@ -1,8 +1,8 @@
-//! S1-S7 of [`super`] (sing-ebpf @57b271b line numbers). The kernel test is `#[ignore]`d:
+//! S1-S8 of [`super`] (sing-ebpf @57b271b line numbers). The kernel test is `#[ignore]`d:
 //! `KITE_EBPF_PRIV=1 cargo test -p core-ebpf-tc populate_sys -- --ignored --test-threads=1`.
 
 use super::*;
-use core_ebpf_config::policy::{CompiledPolicy, TcPortKey};
+use core_ebpf_config::policy::{CompiledPolicy, DualStackCidrPrefixes, TcPortKey};
 use core_ebpf_maps::sys::BPF_NOEXIST as MAPS_NOEXIST;
 
 use crate::populate::{populate_compiled_policy_maps, TC_POLICY_SCOPE};
@@ -182,4 +182,83 @@ fn s_kernel_populate_round_trip() {
         one.ports(TcPortMap::Shared, &two),
         Some(Err("update: key too big for map: argument list too long".into()))
     );
+}
+
+/// S8 — policy_runtime.go:254, :272: the keys are the first prefix's family; cilium map.go:1434,
+/// :1482: a batch error is wrapped by its command while the command is tried and bare once it is
+/// unsupported; EEXIST / ENOENT keep their classes through the wrapping (`errors.Is`).
+#[test]
+fn s8_cidr_batch_keys_and_errors() {
+    let CidrKeys::V4(k) =
+        cidr_keys(&[Prefix::must("10.0.0.0/8"), Prefix::must("fd00::/8"), Prefix::must("192.0.2.0/24")])
+    else {
+        panic!("first prefix is IPv4")
+    };
+    assert_eq!(k.len(), 2);
+    assert_eq!(&k[1][4..], &[192, 0, 2, 0]);
+    assert!(matches!(cidr_keys(&[Prefix::must("fd00::/8")]), CidrKeys::V6(k) if k.len() == 1));
+    let s = CommandSupport::new();
+    assert_eq!(batch_delete_error(Errno(libc::EPERM), &s), "batch delete: operation not permitted");
+    assert_eq!(
+        batch_prefix_error(Errno(libc::ENOSPC), |e| batch_update_error(e, &s)),
+        PrefixMapError::Other("batch update: no space left on device".into())
+    );
+    assert_eq!(batch_prefix_error(Errno(libc::EEXIST), |_| unreachable!()), PrefixMapError::Exist);
+    assert_eq!(batch_prefix_error(Errno(libc::ENOENT), |_| unreachable!()), PrefixMapError::NotExist);
+    s.mark_unsupported();
+    assert_eq!(batch_delete_error(Errno(libc::EPERM), &s), "operation not permitted");
+}
+
+/// S8 in the kernel (c3 r28): a CIDR policy replace over real LPM tries goes through the batch
+/// commands, which answer (policy_runtime.go:259-283, map.go:316-329 / :371-384): afterwards the
+/// process-wide supports are no longer unknown and the `policy_cidr_*_batch` selections read
+/// `batch` or `per_key`, verified (selection.go:129-130, :174-184).
+#[test]
+#[ignore]
+fn s8_kernel_cidr_batch_supports_answer() {
+    use crate::selection_registry::{append_policy_selections_with, PolicyBatchModes};
+    use core_ebpf_config::ruleset::replace_dual_stack_cidr_policy;
+    use core_ebpf_selfbypass::selection::BackendSelections;
+    if !privileged() {
+        return;
+    }
+    let _ = core_ebpf_selfbypass::bpf_permission::raise_memlock_limit();
+    const LPM: u32 = 11;
+    let mut m4 = FdPrefixSet { fd: MapFd::create(LPM, 8, 1, 16, 1).expect("v4 trie"), max_entries: 16 };
+    let mut m6 = FdPrefixSet { fd: MapFd::create(LPM, 20, 1, 16, 1).expect("v6 trie"), max_entries: 16 };
+    let first = DualStackCidrPrefixes {
+        ipv4: vec![Prefix::must("10.0.0.0/8"), Prefix::must("192.0.2.0/24"), Prefix::must("198.51.100.0/24")],
+        ipv6: vec![Prefix::must("fd00::/8")],
+    };
+    assert!(replace_dual_stack_cidr_policy(
+        &mut m4,
+        &mut m6,
+        &DualStackCidrPrefixes::default(),
+        &first,
+        "TC ",
+        "bypass CIDR"
+    )
+    .unwrap());
+    let next = DualStackCidrPrefixes { ipv4: vec![Prefix::must("10.0.0.0/8")], ipv6: vec![] };
+    assert!(replace_dual_stack_cidr_policy(&mut m4, &mut m6, &first, &next, "TC ", "bypass CIDR").unwrap());
+    let mut v = 0u8;
+    let CidrKey::V4(k) = cidr_key(&next.ipv4[0]) else { panic!() };
+    m4.fd.lookup(&k, &mut v).unwrap();
+    assert_eq!(v, 1);
+    for gone in &first.ipv4[1..] {
+        let CidrKey::V4(k) = cidr_key(gone) else { panic!() };
+        assert_eq!(m4.fd.lookup(&k, &mut v), Err(Errno(libc::ENOENT)), "{gone}");
+    }
+    let CidrKey::V6(k) = cidr_key(&first.ipv6[0]) else { panic!() };
+    assert_eq!(m6.fd.lookup(&k, &mut v), Err(Errno(libc::ENOENT)));
+    let modes = PolicyBatchModes::current();
+    assert_ne!(modes.cidr_update, SupportMode::Unknown);
+    assert_ne!(modes.cidr_delete, SupportMode::Unknown);
+    eprintln!("CIDR batch update {:?}, delete {:?}", modes.cidr_update, modes.cidr_delete);
+    let mut states = BackendSelections::new();
+    append_policy_selections_with(&mut states, modes);
+    for name in ["policy_cidr_update_batch", "policy_cidr_delete_batch"] {
+        let s = &states[name];
+        assert!(s.verified && ["batch", "per_key"].contains(&s.selected.as_str()), "{name}: {s:?}");
+    }
 }

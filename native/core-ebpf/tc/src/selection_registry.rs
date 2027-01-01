@@ -14,12 +14,13 @@
 //! | SR6 | the TC backend's effective selections over its recorded ones (`selectionsLocked`): with the TCP flag `tcp_assignment_consume` (the assignment consume command) and `tcp_listener` activated with the TCP lookup mode at `registration` once no enabled family with a listener map is unregistered, without it both dropped; with the UDP flag the same for `udp_listener` (UDP lookup mode) and `udp_sk_lookup` activated `sk_lookup` at `object_load` when its program loaded, without it both dropped; a recorded `self_visibility` activated `sk_storage` (storage active) or `cookie_hash` at `object_load`; `assignment_batch` (the assignment sweep's batch lookup); the policy entries (SR5) | selection.go:71-125 |
 //! | SR7 | the shared packet-rewrite backend's selections: none once closed, otherwise only the policy entries | selection.go:134-146 |
 //!
-//! Decision (SR5, c1 r27 D1): the CIDR policy maps are updated entry by entry here
-//! (`core_ebpf_config::ruleset::replace_cidr_policy_map`, same outcome as the batch path), so no
-//! batch command ever answers for them: `policy_cidr_update_batch` / `policy_cidr_delete_batch`
-//! report `mapBatchSupport`'s zero state (unknown: requested `batch`, not verified). Reference
-//! NetProxy sing-ebpf 57b271b policy_runtime.go:36-37, :259-283 and selection.go:174-184; reason:
-//! neither `batch` nor `per_key` was observed, and unknown is upstream's "not yet proven".
+//! Decision (SR5, c3 r28, replaces c1 r27 D1 "CIDR stays unknown"): the CIDR policy maps are
+//! written through the batch command (`FdPrefixSet::insert_batch` / `delete_batch`, populate_sys
+//! S8) with the process-wide `BYPASS_CIDR_UPDATE_BATCH_SUPPORT` / `BYPASS_CIDR_DELETE_BATCH_SUPPORT`,
+//! and `policy_cidr_update_batch` / `policy_cidr_delete_batch` read those supports like the UID and
+//! MAC entries. Reference: NetProxy sing-ebpf 57b271b policy_runtime.go:36-37, :259-283 (the two
+//! supports updated by every CIDR policy write) and selection.go:129-130; reason: upstream is not
+//! constantly unknown — after the first CIDR write the entry reads `batch` or `per_key`.
 
 #[cfg(test)]
 use core_ebpf_maps::CommandSupport;
@@ -27,7 +28,10 @@ use core_ebpf_maps::SupportMode;
 use core_ebpf_selfbypass::selection::{selected_backend, BackendSelection, BackendSelections};
 
 use crate::listener::{ListenerMode, TcListenerState};
-use crate::populate_sys::{SOURCE_MAC_UPDATE_BATCH_SUPPORT, UID_POLICY_UPDATE_BATCH_SUPPORT};
+use crate::populate_sys::{
+    BYPASS_CIDR_DELETE_BATCH_SUPPORT, BYPASS_CIDR_UPDATE_BATCH_SUPPORT, SOURCE_MAC_UPDATE_BATCH_SUPPORT,
+    UID_POLICY_UPDATE_BATCH_SUPPORT,
+};
 
 /// SR1: selection.go:44-49 `probeStatus`.
 pub fn probe_status(supported: bool) -> &'static str {
@@ -95,12 +99,12 @@ pub struct PolicyBatchModes {
 }
 
 impl PolicyBatchModes {
-    /// The process-wide supports (policy_runtime.go:35-38); CIDR stays unknown (decision above).
+    /// The process-wide supports (policy_runtime.go:35-38).
     pub fn current() -> Self {
         PolicyBatchModes {
             uid_update: UID_POLICY_UPDATE_BATCH_SUPPORT.mode(),
-            cidr_update: SupportMode::Unknown,
-            cidr_delete: SupportMode::Unknown,
+            cidr_update: BYPASS_CIDR_UPDATE_BATCH_SUPPORT.mode(),
+            cidr_delete: BYPASS_CIDR_DELETE_BATCH_SUPPORT.mode(),
             mac_update: SOURCE_MAC_UPDATE_BATCH_SUPPORT.mode(),
         }
     }
