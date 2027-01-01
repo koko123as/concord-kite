@@ -4799,3 +4799,15 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 需改：让这个用例的残留进程 cmdline 含 `<d>/bin/concord run`（例如 stub 在某个测试专用变量下 exec 时 `arg0(me)` 保留原路径，或用例直接 spawn 不经 loader 改名的进程），然后重跑含 build 的完整 dispatch（jobs=all 或至少 concordd+build）至 GREEN。其余设计可合。
 ### 结论
 - **fb53d68：需改**（确认）——build 集成测试红（新用例的替身 cmdline 问题）；修后只需复核 stub / 用例差异与 CI。
+- §251 补记（确认）：run 53188027227 的 build 作业（含 e2e）随后 **success**；§251「需改」结论不变（问题是行为，不是 CI）。
+
+## §253 审查：两种数据平面都不自动写 ROUTING_MARK + fake6 运行时（origin/fix/cgroup-mark-fallback @6fe7be0 = 99b0a99 + 39d27cf + 4c72e7f + 6fe7be0，基于 4f7dcae）（非作者审）
+- bypass-mark 决定核对（确认）：NetProxy dfa0788 `src/defaults/inbound/android.json` 默认 data_plane socket_assign、无 bypass_mark，inbound/ebpf.go / runtime.go 不注入；本分支 `local_bypass_marks` 只投影 `EBPF_LOCAL_BYPASS_MARK`，空则不写键。核心自身流量放行依据：sing-ebpf 57b271b `native/tc.bpf.c:960-963` 本机出口先查 socket storage / cookie 元数据的 SELF_BYPASS；cgroup 平面同样有（`native/cgroup.bpf.c:177-184` 元数据 + self_bypass_tgid，:750、:837 调用）——cgroup 路径去掉 mark 不会造成核心自捕获。`internal/core/cgroup_netd.go:24-31`（Android 15 netd 根 cgroup 单程序模式，任何 multi 挂载 EPERM）与 `cgroup_mark_probe.go:22-110`（探测走 multi 挂载）说明非空 mark 在 cgroup 平面上必然失败，对上设备事实 `attach cgroup SO_MARK probe: Operation not permitted`。主代理备注（SO_MARK 探测只经 PrepareCgroup，socket_assign 走不到）与 6fe7be0 的定位一致：6fe7be0 是「socket_assign 也按 NetProxy 不写 ROUTING_MARK」的对齐，不是修探测路径（确认，读码：gen 测试只断言投影，未编造调用链）。
+- 迁移与文档（确认）：settings.def / settings.ini / tests/settings/*.out 只改两行注释；28 个 golden 只删 `bypass-mark` 键；MIGRATION.md 两节登记所有期望改动，未删测试。settings-schema-6.md、ebpf-config.md §12.1 同步。用户已有的 `EBPF_LOCAL_BYPASS_MARK` 照写，含 cgroup 平面——用户自己填了 mark 仍会触发 SO_MARK 探测（推断，与 NetProxy 同：用户配置什么就探测什么），可在面板说明里提示，非阻断。
+- fake6 运行时 39d27cf（确认，读码）：无上游对应（kite 唯一扩展，Q6）；规划规则取自 r9 kited（F1–F8 行为表，fake6_runtime_tests.rs 每条一测，F8 为特权 netns 用例）。挂接：listener `start_inbound` 成功后才建，作为 hook 资源压入 `resources.hooks`（关闭时一并拆；拆不掉按 §247 的保留语义留待下次关闭，推断一致），失败则整次启动失败并回收（§5「不静默关闭」）；网络变更走 `subscribe_network_change` 重算，Close 先 drop 订阅再拆。socket_assign 下不应用、记 warn（Q8 egress 未移植时应用会把应用 IPv6 送进 dummy 丢弃），决定合理。
+- 残留风险（推断，非阻断，记给 Q8）：cgroup 平面下被放行的 IPv6 流量（bypass-private、排除 UID、kite-bypass 命中、核心自身）在无真实 IPv6 的网络上会走 concord6 默认路由被静默丢弃，表现为超时而不是 ENETUNREACH；该网络本无 IPv6 出口，结果都是失败，只是失败方式变慢。Q8 挂 egress 时可考虑对这类包回 ICMPv6 unreachable。
+- 上游 / 单测注释（确认）：gen 两个新单测注 NetProxy android.json:18 与 tc.bpf.c:960-963、access.go:59-78。
+- CI（确认）：4c72e7f run 53183779750 **GREEN**（39d27cf 的 run 53182169711 concordd 失败已由 4c72e7f 修正）；6fe7be0 的 run 53189414937 core-ebpf / concordd / panel success，其余作业 **cancelled**（分支随后推进到 5683283，run 53190158091 进行中）；另 integ 预合 wip/integrate-batch76 run 53189574893（jobs=all）覆盖 6fe7be0。
+- 范围（确认）：分支头已是 5683283（Go errno 文本，Q1 新提交），不在本节；作为 Q1 产物另审。
+### 结论
+- **6fe7be0：可合**（确认；放行条件：batch76 run 53189574893 或 5683283 的完整 run GREEN，二者任一绿即可证明 6fe7be0 完整作业通过）。integ 若要合到 5683283，需等 Q1 产物审查。
