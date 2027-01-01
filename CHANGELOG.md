@@ -2,6 +2,9 @@
 
 ## 未发布（r10 之后）
 
+### 服务
+- 应用 / 回滚 / 重新加载失败后放回的配置若监听器仍起不来（例如 kite-ebpf 挂载被拒），核心会被停止并在「上次错误」写明原因，面板显示「启动失败」而不是「运行中」（对齐 NetProxy：恢复旧配置也起不来时启动失败）。
+
 ### 面板
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。
 

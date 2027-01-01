@@ -131,6 +131,23 @@ sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sin
     - 测试：tests/service.rs「start: a listener the core did not start fails the start」「start: listener fault: in
       run/last_error, core stopped, no revision, last good profile kept」「start: listeners started: running, last_error
       cleared」（替身核心 `core.listenfault`：`[INFO] started` 后 120 ms 再打故障行）。
+  - **⑤ 放回的配置监听器也起不来（fix/audit-listener-state，审计）— 决定：停核心。**
+    - 现状（确认，代码）：apply / rollback 失败后 `put_back` 把运行中的配置 PUT 回去，只看 HTTP 码，不读放回后的故障；
+      reload 有故障只报 ERROR、核心照跑。放回的配置若同样起不来 kite-ebpf（同一设备条件，如 cgroup 挂载 EPERM），
+      核心仍在跑、`a=status` 的 running 为 true，面板显示「运行中」与绿色 eBPF，实际没有数据面。`kitecn.rs:120`、
+      `updater.rs:210` 调 reload 不看返回码，同样留下这种状态。
+    - 决定：`put_back_checked` 在放回后再读一次故障（`listener_faults_since`，同 FAULT_SETTLE）；仍有故障 →
+      `stop_core`，run/last_error 写放回后的故障，答复行加「；回退后监听器仍没有启动，核心已停止：…」。reload 有故障时
+      先把同一份配置再放回一次（等同 NetProxy 恢复同一快照），放回后仍有故障同样停核心。放回成功则保持原行为。
+    - 参考：NetProxy dfa0788 `host/config_transaction.go:337-359` rollbackConfigApply → restoreConfigApply →
+      `host/lifecycle.go` reloadConfigSnapshot（sing-box 在失败的重载里已退出，sing-box e04d310
+      `cmd/sing-box/cmd_run.go:202-206`，所以快照是一次全新 startCore）→ waitForServiceReady 失败 →
+      failServiceStart（`lifecycle.go:604-630`：终止进程、状态 failed）。
+    - 理由：NetProxy 的结局是「启动失败、核心不在」；concord 核心对 listener 失败不退出，不停核心就会把没有数据面的
+      核心报成运行中。
+    - 测试：tests/service.rs「apply / rollback / reload: the put-back profile's listeners did not start either: core
+      stopped」「…: put-back fault: the core starts again」「reload: listener fault, the profile put back starts them:
+      core kept」（替身核心队列 `204ebpf 204ebpf`）。
 
 ## Q-D2（第四轮 d2fix）：默认接口查找里没法照搬 Go 的三处（只登记，不改行为）
 
