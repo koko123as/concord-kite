@@ -663,3 +663,9 @@ settings* 会多出失败），所以该步按设计只 grep `bench|passed`、�
 | 退役用例 | 原锁定的行为 | 去向 |
 |---|---|---|
 | `ext` `shared_rewrite_prod::tests::sp1_udp_refused_before_listeners` | 本移植的临时决定：shared=packet_rewrite 开 UDP 时在开监听器前以 `SHARED_UDP_NOT_WIRED` 拒绝启动（上游无此拒绝） | shared UDP 已移植（udp-nat `shared_udp_state` SU1–SU10、`shared_packet` SH1–SH11，ext `shared_udp` SU-E1–SU-E7），拒绝与常量删除；用例改名为 `sp2_sp9_close_listeners_and_udp_nat`，锁定未启动的监听器集合 close 无事可做（startListeners/newListener：shared_rewrite.go @8fcc403:178-191）与 Close 关闭 UDP NAT（`udpNat.Close()`，@8fcc403:212）；UDP 监听器读循环启动由 `shared_udp::tests` 的 SU-E5 用例锁定 |
+
+## core-ebpf：cgroup bypass-mark 内核探测接入（wip/feat/r19-cgroup-backend，第二十五轮编码 2）
+
+| 退役用例 | 原锁定的行为 | 去向 |
+|---|---|---|
+| `tc` `cgroup_prepare_prod::tests::pk12_bypass_marks_without_the_mark_probe` | 本移植的临时决定：生产 `ProdCgroupPrepareProbes` 对非空 mark 策略以 `MARK_PROBE_NOT_PORTED` 拒绝（上游无此拒绝） | 生产探测改跑 `core_ebpf_selfbypass::real::SysMarkProbe`（sing-ebpf cgroup_mark_probe.go:22-110），常量删除；`pk12_bypass_marks_probe_only_a_non_empty_policy` 以假探测锁定 cgroup_mark.go:13-47（先 normalize、空策略不探测、非空探测一次、失败带 E.Cause 前缀），特权用例 `pk12_privileged_mark_probe_on_this_kernel` 在真内核上跑 |

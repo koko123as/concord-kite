@@ -32,7 +32,7 @@
 - ✅ 93171ac loader：IPv6 关时 `recvmsg6_mapped` / `getpeername6_mapped` 改名到规范段时，未选中的原生同名段改名为 `.kite.unselected.<idx>`（连同 .BTF.ext），修 rp_privileged（run 53005477873 绿）。
 - ✅ PK1–PK13 tc cgroup_prepare_prod.rs：生产 `CgroupPrepareKernel`（statfs 校验、open、flock、stale 回收的 syscall、sk_storage / coarse / socket release / getpeername 探测、aya maps、policy 填充）、生产检查探测 `ProdCgroupPrepareProbes`、入口 `prepare_cgroup_backend`（→ `Arc<CgroupBackend<ProdCgroupRuntime>>`）。BPF_PROG_QUERY 改为先取数量（cilium link/query.go:64-110）。
 - ✅ NR1–NR3 cgroup_netd.go:40-63、:288-334、:396-425 `restoreNetdOwnerForStaleProgram`（stale 回收时把 netd 的 pin 或 `sb_hook_allow` 换回去）。
-- 决定（推断）：bypass-mark 内核探测（cgroup_mark_probe.go:22-110）未移植，非空 mark 策略按 Unsupported 拒绝；NetProxy 不配 bypass marks，不受影响。
+- ~~决定（推断）：bypass-mark 内核探测（cgroup_mark_probe.go:22-110）未移植，非空 mark 策略按 Unsupported 拒绝；NetProxy 不配 bypass marks，不受影响。~~ 第二十五轮编码 2 已接上：生产探测跑 `SysMarkProbe`（PK12a–PK12c）。
 - ✅ 1c4d3af ND1–ND6 Attach 时替换 netd 直通占位并在 detach 时恢复（cgroup_netd.go:98-270、:350-394），占用错误带 `id=N name=…`。
 - ✅ 77293a4 S1–S8 tc cgroup_socket.rs：cgroup_socket.go 全部查询（LookupOriginal / TakeOriginal / RecoverUDPOriginal / DeleteUDPRecovery / RecoverConnectedUDPOriginal / ReserveUDPReplyRedirect / DeleteRedirect / SweepUDPRecovery）在 `CgroupBackend<ProdCgroupRuntime>` 上；a0fc974 真内核 map 特权用例。
 - ✅ 0950eca CO1–CO3 tc 内置 cgroup 对象：`CORE_EBPF_TC_OBJ_DIR` 含 8 个变体（tgid×storage×coarse）时嵌入，`prepare_prod::built_in_cgroup_object(variant)`；release.yml core job 构建这 8 个。
