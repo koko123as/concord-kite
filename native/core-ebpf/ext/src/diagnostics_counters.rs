@@ -30,9 +30,9 @@
 //!   [`SharedFlowBackend`] ([`FlowBackendCounters`]: `token_reservation_failures` and
 //!   `shared_stat(index)`, sing-ebpf shared_network_flow.go:521-566). The `shared_rewrite.`
 //!   selections (:384) are not reachable from the listener and stay absent.
-//! - ICMP echo reply is not loaded by this port's TC or shared backends
-//!   ([`core_ebpf_tc::dataplane_ops_prod::ICMP_ECHO_REPLY_ENABLED`], shared BO5), so in production
-//!   `fakeip_icmp` is never recorded, as upstream for backends without it.
+//! - ICMP echo reply is not yet wired into this listener's counter reads (shared BO5; the TC
+//!   backend holds it since icmp-reply step 3), so in production `fakeip_icmp` is never recorded,
+//!   as upstream for backends without it.
 
 use core_ebpf_config::runtime_diagnostics::{CounterSampleRecorder, EbpfCounters, EbpfRuntimeDiagnostics, SampleOwner};
 use core_ebpf_selfbypass::process_tracker::ProcessTrackerStats;
@@ -150,7 +150,7 @@ pub struct IcmpEchoReplyNotLoaded;
 
 impl FakeIpIcmpCounterSource for IcmpEchoReplyNotLoaded {
     fn icmp_echo_reply_enabled(&self) -> bool {
-        core_ebpf_tc::dataplane_ops_prod::ICMP_ECHO_REPLY_ENABLED
+        false
     }
     fn icmp_echo_reply_count(&self) -> Result<u64, String> {
         Err(core_ebpf_tc::TcError::closed().to_string())

@@ -16,9 +16,9 @@
 //!
 //! | # | behaviour | Go source |
 //! |---|---|---|
-//! | O1 | role programs by framing: Ethernet is `TC_LOCAL_ETHERNET` / `TC_SHARED_ETHERNET`, raw IP `TC_LOCAL_RAW_IP` / `TC_SHARED_RAW_IP`; a program the object did not load (or a closed backend) is -1; no ICMP echo-reply programs (`ICMPEchoReplyEnabled` false, see divergences); reading an fd marks the programs exposed | tc.go:1269-1311, 1424-1435; tc_icmp_echo_reply.go:19-26 |
+//! | O1 | role programs by framing: Ethernet is `TC_LOCAL_ETHERNET` / `TC_SHARED_ETHERNET`, raw IP `TC_LOCAL_RAW_IP` / `TC_SHARED_RAW_IP`; a program the object did not load (or a closed backend) is -1; the ICMP echo-reply filters follow the backend's `ICMPEchoReplyEnabled` and take the responder's program of the framing (-1 without it, not marking the programs exposed); reading a TC fd marks the programs exposed | tc.go:1269-1311, 1424-1435; tc_icmp_echo_reply.go:19-56; tc_dataplane.go:508-542 |
 //! | O2 | `linkByName` is netlink `LinkByName` in the caller's namespace: index, encapsulation and hardware address length; a missing link is `None` | tc_dataplane.go:190-195, tc_netlink.go:301-307 |
-//! | O3 | `filtersAttached` / `clearStaleAttachments` with the plane's priority and no ICMP filters: a non-clsact or renumbered attachment is not attached and is left as it is | tc_reconcile.go:284-378, 384-471 |
+//! | O3 | `filtersAttached` / `clearStaleAttachments` with the plane's priority and the backend's `ICMPEchoReplyEnabled()` (tc_reconcile.go:298, 395): a non-clsact or renumbered attachment is not attached and is left as it is | tc_reconcile.go:284-378, 384-471 |
 //! | O4 | an update / restore attaches the role's filters with the programs of the attachment's framing, the plane's priority and source-MAC policy, and detaches those of a dropped role | tc_dataplane.go:632-659, 661-788, 960-972 |
 //! | O5 | reset: every filter detached (shared ICMP, shared, local ICMP, local); the attachment type is cleared only when all detached; the role is kept | tc_dataplane.go:949-958, 1006-1020 |
 //! | O6 | the interface lock is `acquireTCInterfaceLock(name, index)`: a held slot keyed by the index, stale filters of the slot reclaimed | tc_reconcile.go:140-146 |
@@ -28,10 +28,6 @@
 //! | O10 | descriptors on demand (review §96 / §101②): an update, an attach and the start's `lockAndAttachInterface` read no descriptor up front; each is read only at the step that attaches its filter, so an attach refused before any filter (interface renumbered, MAC policy, missing link) or an update whose filters are all present leaves the programs unexposed, and a local-only attach reads only the local program | tc_dataplane.go:332-351, 455-466, 491-546, 671-680, 711-745; tc.go:1424-1435 |
 //!
 //! Divergences (推断):
-//! - The `icmp_echo_reply` object (`ICMPEchoReplyBackend`) is not loaded by this port's
-//!   `prepareTC`, so `ICMPEchoReplyEnabled` is false for every backend here and no ICMP reply
-//!   filter is attached or inspected — what Go does for a backend without that object. Loading it
-//!   is a separate port item.
 //! - [`ReconcileOps::in_namespace`] takes a `&mut dyn FnMut` (the fakes of the reconcile tests are
 //!   `Rc`-based), which is not `Send`; Go runs the block on a fresh OS thread (tc_namespace.go:
 //!   76-118), and so does this one, through [`AssertSend`]: the caller blocks on the scoped join, so
@@ -57,12 +53,10 @@ use crate::{attach::InterfaceRole, TcError};
 /// A production interface attachment: clsact filters and the interface lock.
 pub type ProdAttachment = OwnedAttachment<AttachedFilter, TcInterfaceLock>;
 
-/// tc_icmp_echo_reply.go:19-26 `ICMPEchoReplyEnabled` for this port's backends (see the
-/// divergences).
-pub const ICMP_ECHO_REPLY_ENABLED: bool = false;
-
 /// O1: `LocalEgressProgramFD(framing)` / `SharedIngressProgramFD(framing)` (tc.go:1269-1311) with
-/// the ICMP echo-reply filters enabled exactly when [`ICMP_ECHO_REPLY_ENABLED`]. Nothing is read
+/// the ICMP echo-reply filters enabled exactly when the backend's `ICMPEchoReplyEnabled()` and
+/// their programs `ICMPEcho{Local,Shared}ReplyProgramFD(framing)` (tc_dataplane.go:508-519,
+/// 531-542; tc_icmp_echo_reply.go:19-56). Nothing is read
 /// when this is built: each descriptor is taken from the backend (`programFD`, tc.go:1424-1435,
 /// which marks the programs exposed) only when its filter is attached (O10).
 #[derive(Clone, Copy)]
@@ -73,15 +67,21 @@ pub struct BackendPrograms<'b> {
 
 impl ProgramFds for BackendPrograms<'_> {
     fn icmp_echo_reply_enabled(&self, _role: TcFilterRole) -> bool {
-        ICMP_ECHO_REPLY_ENABLED
+        self.backend.icmp_echo_reply_enabled()
     }
     fn program_fd(&self, role: TcFilterRole) -> i32 {
+        let icmp_framing = match self.framing {
+            LinkFraming::Ethernet => crate::icmp_echo_reply::LinkFraming::Ethernet,
+            LinkFraming::Raw => crate::icmp_echo_reply::LinkFraming::RawIp,
+        };
         let name = match (role, self.framing) {
             (TcFilterRole::Local, LinkFraming::Ethernet) => kernel_name::TC_LOCAL_ETHERNET,
             (TcFilterRole::Local, LinkFraming::Raw) => kernel_name::TC_LOCAL_RAW_IP,
             (TcFilterRole::Shared, LinkFraming::Ethernet) => kernel_name::TC_SHARED_ETHERNET,
             (TcFilterRole::Shared, LinkFraming::Raw) => kernel_name::TC_SHARED_RAW_IP,
-            // ICMP echo-reply programs are not loaded by this port's backends (see the divergences)
+            (TcFilterRole::LocalIcmp, _) => return self.backend.icmp_echo_local_reply_program_fd(icmp_framing),
+            (TcFilterRole::SharedIcmp, _) => return self.backend.icmp_echo_shared_reply_program_fd(icmp_framing),
+            // rewrite roles belong to the shared rewrite plane, not this TC backend
             _ => return -1,
         };
         // programFD: -1 for a closed backend or a program the object did not load
@@ -212,12 +212,17 @@ impl<N: ReconcileNetlink> ReconcileOps<ProdAttachment> for ProdReconcileOps<N> {
 
     /// O3
     fn filters_attached(&mut self, a: &ProdAttachment) -> Result<bool, TcError> {
-        filters_attached(&mut self.netlink, &a.attachment, self.priority, ICMP_ECHO_REPLY_ENABLED)
+        filters_attached(&mut self.netlink, &a.attachment, self.priority, self.backend.icmp_echo_reply_enabled())
     }
 
     /// O3
     fn clear_stale_attachments(&mut self, a: &mut ProdAttachment) -> Result<(), TcError> {
-        clear_stale_attachments(&mut self.netlink, &mut a.attachment, self.priority, ICMP_ECHO_REPLY_ENABLED)
+        clear_stale_attachments(
+            &mut self.netlink,
+            &mut a.attachment,
+            self.priority,
+            self.backend.icmp_echo_reply_enabled(),
+        )
     }
 
     /// O4

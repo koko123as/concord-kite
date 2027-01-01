@@ -38,7 +38,8 @@ fn o1_role_programs_follow_the_framing() {
     assert_eq!(fds(&b, LinkFraming::Ethernet), (21, 23));
     assert!(b.programs_exposed(), "handing out a descriptor marks the programs exposed (tc.go:1433)");
     assert_eq!(fds(&b, LinkFraming::Raw), (22, 24));
-    // no ICMP echo-reply filters, and no descriptor for them
+    // without the responder no ICMP echo-reply filters, and no descriptor for them
+    // (tc_icmp_echo_reply.go:19-36; with it: backend_tests.rs IT2/IT3)
     let p = BackendPrograms { backend: &b, framing: LinkFraming::Raw };
     assert!(!p.icmp_echo_reply_enabled(TcFilterRole::LocalIcmp));
     assert!(!p.icmp_echo_reply_enabled(TcFilterRole::SharedIcmp));
@@ -50,7 +51,6 @@ fn o1_role_programs_follow_the_framing() {
     // a closed backend hands out no descriptor
     b.close().unwrap();
     assert_eq!(fds(&b, LinkFraming::Ethernet), (-1, -1));
-    assert!(!ICMP_ECHO_REPLY_ENABLED);
 }
 
 /// O2: tc_dataplane.go:190-195, tc_netlink.go:301-307 over the real loopback link

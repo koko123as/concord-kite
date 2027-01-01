@@ -54,6 +54,47 @@ pub trait IcmpRuntime {
     fn stat_per_cpu(&self, index: u32) -> Option<Result<Vec<u64>, TcError>>;
     /// `closeObjectResources(programs, maps)`.
     fn close(self) -> Result<(), TcError>;
+    /// runtime_resources.go:129-131 `r.add(b.runtime.programs, b.runtime.maps, ...)`: nothing by
+    /// default (test runtimes).
+    fn runtime_infos(&self) -> crate::owner_resources::OwnerInfos {
+        crate::owner_resources::OwnerInfos::default()
+    }
+    /// `b.runtime.mapMetadata` (icmp_echo_reply_backend.go:96, 140).
+    fn map_metadata(&self) -> BTreeMap<String, MapMetadata> {
+        BTreeMap::new()
+    }
+}
+
+/// `b.icmpEchoReply` as TCBackend (tc.go:234) and the shared backend
+/// (shared_network_backend.go:84) hold it: the calls they delegate (tc_icmp_echo_reply.go,
+/// shared_network_backend.go:574-630, runtime_resources.go:77, :120, tc.go:1469).
+pub trait IcmpPrograms: Send + Sync {
+    fn local_reply_program_fd(&self, framing: LinkFraming) -> i32;
+    fn shared_reply_program_fd(&self, framing: LinkFraming) -> i32;
+    fn stat(&self, index: u32) -> Result<u64, TcError>;
+    fn close(&self) -> Result<(), TcError>;
+    /// `RuntimeResources()` (runtime_resources.go:123-133): nothing once closed.
+    fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources;
+}
+
+impl<R: IcmpRuntime + Send + Sync> IcmpPrograms for IcmpEchoReplyBackend<R> {
+    fn local_reply_program_fd(&self, framing: LinkFraming) -> i32 {
+        IcmpEchoReplyBackend::local_reply_program_fd(self, framing)
+    }
+    fn shared_reply_program_fd(&self, framing: LinkFraming) -> i32 {
+        IcmpEchoReplyBackend::shared_reply_program_fd(self, framing)
+    }
+    fn stat(&self, index: u32) -> Result<u64, TcError> {
+        IcmpEchoReplyBackend::stat(self, index)
+    }
+    fn close(&self) -> Result<(), TcError> {
+        IcmpEchoReplyBackend::close(self)
+    }
+    fn runtime_resources(&self) -> crate::runtime_resources::RuntimeResources {
+        let mut r = crate::runtime_resources::RuntimeResources::default();
+        self.with_runtime(|rt| crate::owner_resources::add_owner_infos(&mut r, rt.runtime_infos(), &rt.map_metadata()));
+        r
+    }
 }
 
 /// `loadICMPEchoReplyResources(policy)` (:69-100) over the answered policy.
@@ -230,12 +271,20 @@ impl IcmpRuntime for AyaIcmpRuntime {
         drop(self);
         Ok(())
     }
-}
-
-impl AyaIcmpRuntime {
-    /// `mapMetadataFromOverrides(mapOverrides)` (:96).
-    pub fn map_metadata(&self) -> &BTreeMap<String, MapMetadata> {
-        &self.metadata
+    /// runtime_resources.go:129-131: the four classifiers' infos and every map's by C name.
+    fn runtime_infos(&self) -> crate::owner_resources::OwnerInfos {
+        use crate::runtime_resources_prod::{map_info_by_fd, program_info_by_fd};
+        let mut infos = crate::owner_resources::OwnerInfos::default();
+        for (_, kernel) in ICMP_ECHO_REPLY_PROGRAMS {
+            if let Some(fd) = self.programs.ebpf.program(kernel).and_then(|p| p.fd().ok()) {
+                infos.programs.push(program_info_by_fd(fd.as_fd()));
+            }
+        }
+        infos.maps = self.maps.iter().map(|(n, fd)| (n.clone(), map_info_by_fd(fd.as_fd()))).collect();
+        infos
+    }
+    fn map_metadata(&self) -> BTreeMap<String, MapMetadata> {
+        self.metadata.clone()
     }
 }
 
