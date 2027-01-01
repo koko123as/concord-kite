@@ -633,7 +633,7 @@ textarea.field-input { font-size: 14px; line-height: 20px; min-height: 120px; }
 .conn-top { display: flex; align-items: center; gap: 10px; }
 .conn-host { flex: 1; min-width: 0; font-size: 15px; line-height: 20px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conn-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
-.conn-meta > .conn-line { flex: 1 1 0; min-width: 0; max-width: 100%; }
+.conn-meta > .conn-line { flex: 1 1 auto; min-width: 0; max-width: 100%; }
 .conn-line { font-size: 13px; line-height: 18px; color: var(--on-surface-variant); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kv { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); gap: 8px 16px; font-size: 14px; line-height: 20px; }
 .kv dt { color: var(--on-surface-variant); }
