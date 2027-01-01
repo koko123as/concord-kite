@@ -4591,3 +4591,15 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 
 ## 批 70 结论（确认）
 - integrate 0071990 run 53155284816 **GREEN**（core-ebpf / core-ebpf-ext / core-ebpf-privileged-tc / core / concordd / panel / build / musl-smoke 全 success）。④ 的 service 用例与 core_listener 在 integrate 上首次同跑通过。
+
+## §231 审查：dead 清理线（origin/wip/feat/r29-dead @a5af178，基于 509f9e7）（非作者审，与其预跑并行）
+范围：5 提交，11 文件 +19/−65。
+- d24b0b6 删 gen.rs `flag()`：integrate 上全仓 `\bflag(` 在 concordd/src 只剩定义（tests/common/stub.rs 的 `flag` 是另一个本地函数，确认）；`#[allow(dead_code)]` 掩盖，删除无行为变化（确认）。
+- 9f222c0 gen.rs / module.rs 两份逐字相同的 `setting()` 合并为 settings.rs `pub fn setting`（函数体逐字一致，确认）；两处 `use crate::settings::{setting, Ini}`；行为不变（确认）。
+- 0d623d5 删 tests/common `msecs()`：全仓零引用（确认）；未删任何测试用例（确认）。
+- 9f7db96 panel 删 6 个导出 `applyText` / `getConnections` / `GROUP_TYPES` / `selectionKey` / `isPending` / `messageDialog`：在该分支全仓 `git grep -w` 均 0 处（确认）；panel 作业已 success（53157003846，确认）。
+- a5af178 两处过时 TODO 注释改写，拒绝逻辑与报错文本不变（确认；「TCX 不做」与定案一致）。
+- 对 integrate 0071990 merge-tree 无冲突（确认）；不碰 ④/⑤/emu/icmp 在改文件（确认）。零 Go、无本机路径。
+- 报告里 A（根 crate 退役）、B（零引用条目）只列未删，判断合理：A 与 CI 步骤耦合、需另立项并登记 MIGRATION；B 的上游镜像常量保留，「本仓自加访问器」留待 icmp 合入后另行处理（推断，避免与 tc 在改文件冲突）。
+### 结论
+- **d24b0b6 / 9f222c0 / 0d623d5 / 9f7db96 / a5af178：过，无须修**（确认）→ 入批 71。
