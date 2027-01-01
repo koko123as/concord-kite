@@ -4546,3 +4546,21 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 ## §226 记录：模拟器 emu @50a4dc3 入批 69（按用户指令）
 - 50a4dc3 相对 ff83d37 只改 tests/emulator/drive.py（takeover 检查在 runner 侧解析主机、N1–N3 标签、保留 s2b 的 S1-18/S1-19 标签），不影响 release.yml 各作业（确认）。
 - 注意：emulator.yml 只在 `wip/ci/*-emu*` push / dispatch 触发，integrate run 不跑它；其自身最近 run 53150502891（02a5228）仍 RED（两 API 作业 android-emulator-runner 步，确认）。§8b 结果表未写。emu 线须继续修并以 5cf753e 之后的头复跑，合入不代表模拟器已绿。
+
+## §227 独立复核：上一任 m 自做的 c1d 三提交（origin/wip/feat/r28-c1d e6cd51f / 79d965f / 0083c68）（第二十九轮机动线接任者，非作者审）
+- e6cd51f：`FAULT_EVIDENCE = 16 << 10`，与 NetProxy dfa0788 `src/netproxyd/internal/host/lifecycle_diagnostics.go:19` `lifecycleEvidenceLimit = 16 << 10` 同值（确认打开）；读法 `from = mark.len.max(len - FAULT_EVIDENCE.min(len))` 与 :145 `offset := max(size, info.Size()-lifecycleEvidenceLimit)` 等价，`from > mark.len` 时丢首个残行与 Go 一致（确认）。§221 N1 已修。
+- 79d965f：open-questions Q-G「更新」小节决定 + 参考 + 理由 + 测试齐全；行号核对 lifecycle_diagnostics.go:19 正确（确认），其余 NetProxy 行号沿用 §221 已核部分（推断无误）。「实测 204」**无须改**：wip/ci/c2-r29-2 run 53152399719（ce79d68，含 0083c68）build 作业 164599437915 日志 `ok Q-G: PUT /configs answers 204 although the new mixed listener did not start`、`ok … kite-ebpf listener answers 204 on an unprivileged runner`、`core_listener: passed 7, failed 0, skipped 0`（确认）。MIGRATION 第 202–203 行两处〔第二十九轮更正〕与 Q-G 决定一致；202 行「④ 未定」已由 ④ ce79d68 改写为已定（同批合入即一致，确认）。
+- 0083c68：`Bg(cmd.spawn())` 直接持子进程，stdout/stderr 走同一 `File`（try_clone 共享偏移，不互相覆盖，确认）；`common::Bg` 为 `pub struct Bg(pub Child)`，drop 时照旧清理（确认）；等 `/version` 200 且日志含 `[INFO] started`（standalone.rs:128 `eprintln!` 无条件打印，不受 log-level 影响，确认打开 up/concord 7305c410）；第二、三份 profile 放 `-d home` 内，绕开控制器「home 外路径拒绝」（53148656174 的 permission denied，确认）。
+### 结论
+- **e6cd51f / 79d965f / 0083c68：过，无须修**（确认）。已在批 69（509f9e7）；integrate run 53153034261 的 build 作业为其在 integrate 上的首次验证。
+
+## §228 审查：c2 ④ `service start` 时 listener 失败按 NetProxy 算启动失败（origin/wip/feat/r29-c2-qg-start @ce79d68）（非作者审）
+范围：相对 c1d 0083c68 一提交，5 文件 +102/−4（service.rs、tests/service.rs、stub.rs、open-questions Q-G ④、MIGRATION 202 行）。
+- 行为：控制器端口起来后等日志 `[INFO] started`（≤10 s，核心退出即不等），再以空 LogMark 走 `listener_faults_since`（日志在 start_core 开头已 `fs::write(&logf, "")` 清空，确认）；有故障 → service.log ERROR、run/last_error `监听器没有启动：…`、不拷 good、不存 start 修订、`start()` 走既有 `!start_core()` → `stop_core()` → rc 1（确认）。不走内置 DNS / good 回退：那两条只挂在「核心拒绝配置」分支（确认）。
+- 对照上游（确认打开 np dfa0788）：lifecycle.go:247-251 ready 失败 → failServiceStart；sing-box 起不来 inbound 即退出。concord 核心继续运行只记日志（core_listener 实测），读日志是对齐结果的唯一办法，理由成立。
+- 等待条件：`[INFO] started` 为 standalone.rs:128 无条件 `eprintln!`，默认 `log-level: warning`（gen.rs:376）下也出现，不会每次白等 10 s（确认）。替身核心 `STUB_CORE=controller` 也打印该行；`listen` 模式不打印，但该模式不走控制器就绪路径（推断不受影响；本 run service 测试时长正常）。
+- 注意（推断，不阻合）：N1 启动日志超过 16 KiB 时只读末尾 16 KiB，早期故障行可能漏读——与 NetProxy 同一上限，行为一致，不改。N2 真核心若启动阶段 listener 失败即令 `start()` 返回 Err 退出，则走原「core exits」路径，不经本检查；两条路径结果都是启动失败（推断）。
+- 测试：tests/service.rs 3 条（失败 rc 1 + 文案；last_error / 停核心 / 修订数不变 / good 不变；去掉故障后正常启动并清 last_error），在 golden 之外（确认）。零 Go、无本机路径、无删测试（确认）。
+- CI：wip/ci/c2-r29-2 run 53152399719 GREEN（core / concordd / panel / build，确认）。
+### 结论
+- **ce79d68：过，无须修**（确认）→ 入批 70（须在 c1d 之后，c1d 已在 integrate）。
