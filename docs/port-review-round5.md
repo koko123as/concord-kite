@@ -4313,3 +4313,19 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 预跑 wip/ci/m-r28-1 @d817060，jobs=all，run 53121046801：panel、core、core-ebpf、core-ebpf-ext、concordd、core-ebpf-privileged-tc、build 七作业全 success，VERDICT: GREEN（第 1 轮）。
 - 推送：integrate/ebpf f56d6b7 → d817060（快进，只推一次）；integrate/ebpf 自身 run 53123248964（pull_request）。
 - 销项：§193 第 7 条 / SH9（无 sendmmsg 分支）与 port-baseline-diff.md B10 遗留——已解决，依据见 §209 第 4 小节。下一节 §210、批 59。
+
+## §210 批 59 审查：c3 cgroup.* selections 特权用例（347232b）（第二十八轮机动线，非作者审）
+范围：origin/wip/feat/r28-c3 @347232b，相对 f56d6b7 一个提交；只改 native/core-ebpf/tc/src/cgroup_runtime_prod_tests.rs（+141/−11）。上游（确认打开）：sing-ebpf 57b271b internal/core/cgroup_runtime.go:79-81、:106-136、:160-168，selection.go:44-49、:127-132、:174-184，cgroup_backend.go:268-273，selection/model.go:49-54；sing-box e04d310 protocol/ebpf/diagnostics_snapshot.go:102-103、:472-484。
+作者快通道（ck-cgi14 复查，确认）：run 53123927722（wip/ci/c3-r28-1：core-ebpf、core-ebpf-privileged-tc success）GREEN；c3.md 记日志中新用例在两处特权步均 ok（推断，未逐行翻日志）。
+
+- 重构：原 `rp_privileged_load_attach_update_close` 的装配抽成 `privileged_runtime(tag)`（pin 目录、self-bypass map 随结构体存活），cgroup 子组名与实例槽名按 tag 区分，RP2–RP4 断言不变（确认读 diff）。`mops` 提前在 helper 内 drop，后续断言不用它（确认）。
+- 新用例 `cd7_cd9_privileged_selections_of_a_running_backend`（`#[ignore]` + KITE_EBPF_PRIV=1），逐条对照：
+  - 键集 10 个 = 三种子（cgroup_backend.go:268-273）+ 四个 policy batch（selection.go:127-132）+ recovery_batch、cgroup_attachment、recovery_consume（cgroup_runtime.go:124-135）（确认）。
+  - 种子 requested/probed = probeStatus（selection.go:44-49）；loaded 时 Activate(backend, "object_load")（:112-115）；udp_release 的 FallbackReason（:116-118），关 socket release 时为 `socket_release_unsupported`（:165-167）（确认）。
+  - batch 类断言 = `mapBatchSupport.selection()`（selection.go:174-184）：requested batch / probed unknown（model.go:49-54 `SelectedBackend` 恒 Probed "unknown"）/ stage operation；未答空、batch 已验证、per_key + batch_unavailable（确认）。该断言同时兼容 D1（policy_cidr_* 恒未答）与上游（可能已答），不预判 c3 项 2 的结论（确认）。
+  - cgroup_attachment：requested bpf_link，非 disabled 时以 attach mode 在 attach 激活（:127-133）；recovery_consume = `selectedBackend("lookup_and_delete", mode, "operation", mode != "unknown" && enable_udp)`（:135），用例 UDP 开（确认）。
+  - 关闭后 selections 为空（:79-81，runtime nil 时直接返回无 Selections）（确认）。
+- 规则：测试注明上游 文件:行号；只加测试，不改生产代码、不删测试；零 Go、无本机路径（确认）。小注（不须修）：断言失败时 cgroup 子组不清理，与原 rp 用例同。
+
+### 结论
+- **347232b：过，无须修**（确认）→ 并入批 59（预跑 jobs=all）。
