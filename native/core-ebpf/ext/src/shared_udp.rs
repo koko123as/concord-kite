@@ -20,6 +20,7 @@
 //! | SU-E4 | a session goes to the core (`router.RoutePacketConnectionEx`) with the inbound's name and kind, the client as source and the original destination, one core flow per NAT session; the core's replies go through the session's writer from the address the application sent to, the core's end closes the session | :130-137; udp_nat.go:258 |
 //! | SU-E5 | each started UDP listener of the shared set runs its read loop; each datagram is `NewPacket` | listener.go (loopUDPIn); :70-72 |
 //! | SU-E6 | the listeners' send: the listener of the token's family, `sendmsg` (`core_ebpf_tc::udp_send::send_msg`, shared with the cgroup path) to the client with the token's packet info; none for a family without a started listener | listener.go:339-351 |
+//! | SU-E8 | R26 ②c LC4/LC6 (sing-box 8fcc403, c1 C-S7/C-S8): the shared rewrite has the batch interface, so each listener's loop is `loopUDPIn`'s batch branch; each batch is `NewOOBPacketBatch`: mismatched lengths drop it, otherwise each datagram is `handlePacket(…, takeOwnership=true)`, the bound one handed to the NAT by `NewPacketBuffer`, the rest dropped (`Release`) | common/listener/listener_udp.go:131-143; shared_rewrite_connection.go:74-128 |
 //! | SU-E7 | `GET /ebpf` adds the shared table's count to `udp.session_count` and the shared NAT's diagnostics to `udp.nat` (`addUDPNATDiagnostics`); a NAT that is gone adds nothing | diagnostics_snapshot.go:329-333; diagnostics_model.go:68-92 |
 //!
 //! Decisions (推断):
@@ -58,7 +59,8 @@ use core_ebpf_config::udp::UdpSessionKey;
 use core_ebpf_config::warning_limiter::WarningLimiter;
 use core_ebpf_tc::cgroup_socket::PROTOCOL_UDP;
 use core_ebpf_tc::shared_network::FlowHandle;
-use core_ebpf_tc::tc_udp_loop::spawn_udp_read_loop;
+use core_ebpf_tc::tc_udp_loop::spawn_udp_in_loop;
+use core_ebpf_tc::udp_oob_batch::OobPacketBatch;
 use core_ebpf_tc::udp_send::send_msg;
 use core_ebpf_udp_nat::service::{NewSession, OnClose, Prepared, UdpNatConn, UdpNatPacketHandler, UdpNatService};
 use core_ebpf_udp_nat::shared_packet::{
@@ -149,6 +151,18 @@ impl SharedUdpDeps {
     pub fn new_packet(&self, nat: &SharedUdpNat, payload: &[u8], oob: &[u8], source: SocketAddr) {
         if let Some((key, destination)) = self.bind_packet(oob, source) {
             nat.new_packet(key, &[payload], source, destination, &());
+        }
+    }
+
+    /// SU-E8: shared_rewrite_connection.go:118-128 (8fcc403) `NewOOBPacketBatch`: mismatched
+    /// lengths drop the batch; each bound datagram goes to `nat` by `NewPacketBuffer`
+    /// (takeOwnership, :110-112), an unbound one is dropped (`buffer.Release()`).
+    pub fn new_oob_packet_batch(&self, nat: &SharedUdpNat, batch: OobPacketBatch) {
+        let Some(datagrams) = core_ebpf_tc::tc_conn::oob_batch_datagrams(batch) else { return };
+        for d in datagrams {
+            if let Some((key, destination)) = self.bind_packet(&d.oob, d.source) {
+                nat.new_packet_buffer(key, d.payload, d.source, destination, &());
+            }
         }
     }
 
@@ -265,16 +279,19 @@ pub struct SharedUdpStart {
     pub nat: Arc<SharedUdpNat>,
 }
 
-/// SU-E5: `listener.Start` for each started UDP listener of the shared set.
+/// SU-E5, SU-E8: `listener.Start` for each started UDP listener of the shared set (the batch
+/// read loop, one datagram at a time when no batch reader can be made).
 pub fn start_shared_udp_loops(start: &SharedUdpStart) -> Result<(), String> {
     let set = start.deps.listeners.lock().unwrap_or_else(|e| e.into_inner());
     for listener in [&set.udp4, &set.udp6].into_iter().flatten() {
         let Some(receiver) = listener.udp_receiver() else { continue };
         let (deps, nat) = (start.deps.clone(), start.nat.clone());
-        spawn_udp_read_loop(
+        let (batch_deps, batch_nat) = (start.deps.clone(), start.nat.clone());
+        spawn_udp_in_loop(
             receiver,
             |line| tracing::error!("{line}"),
             move |payload, oob, source| deps.new_packet(&nat, payload, oob, source),
+            move |batch| batch_deps.new_oob_packet_batch(&batch_nat, batch),
         )
         .map_err(|e| e.to_string())?;
     }

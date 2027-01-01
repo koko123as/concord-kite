@@ -27,7 +27,13 @@
 //!   udp_nat.go:258).
 //! - D6 each started UDP listener runs its read loop (`listener.Start` → `go loopUDPIn`), each
 //!   datagram going to `tcListenerHandler.NewPacket` (`newTCPacket(…, takeOwnership=false)`, the
-//!   NAT copies it).
+//!   NAT copies it) when the listener reads one datagram at a time.
+//! - LC2-LC4 (R26 ②c, sing-box 8fcc403): `tcListenerHandler` has the batch interface, so the read
+//!   loop is `loopUDPIn`'s batch branch (common/listener/listener_udp.go:131-143,
+//!   `core_ebpf_tc::tc_udp_loop::spawn_udp_in_loop`): each batch is
+//!   `tcListenerHandler.NewOOBPacketBatch` (protocol/ebpf/tc_listener.go:34-80): no backend or
+//!   mismatched lengths drop it, otherwise consecutive datagrams of one session key go as one
+//!   `udpNat.NewPacketBufferBatch` (ownership to the NAT, each with its own destination).
 //!
 //! Decisions (推断):
 //! - the NAT service is built and started when the loops start, and closes when the last loop
@@ -39,8 +45,9 @@
 //! - the core's flow carries no process owner or source MAC (concord FlowMeta), so D5 passes
 //!   neither (as for TCP, review §145).
 //! - `takeOwnership = true` (U7's other branch) is reached upstream only from the main listener's
-//!   batch read (`Inbound.NewOOBPacketBatch`, inbound_connection.go:112-123), which this build
-//!   does not have; [`NatSink`] implements both branches over the service.
+//!   batch read (`Inbound.NewOOBPacketBatch`, inbound_connection.go:112-123); the TC listeners'
+//!   batch read (LC2) goes through `NewPacketBufferBatch` instead. [`NatSink`] implements both
+//!   U7 branches over the service.
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -57,11 +64,12 @@ use core_ebpf_tc::assignment_store::{AssignmentError, TcReturnHandle, PROTOCOL_U
 use core_ebpf_tc::backend::TcBackend;
 use core_ebpf_tc::delivery_prod::TcNamespace;
 use core_ebpf_tc::tc_conn::{
-    tc_listener_new_packet, AssignmentLookupCounters, TcAssignValue, TcConnWarnings, TcPacketEnv, TcUdpNatSink,
-    PATH_SHARED,
+    oob_batch_datagrams, tc_listener_new_oob_packet_batch, tc_listener_new_packet, AssignmentLookupCounters,
+    TcAssignValue, TcConnWarnings, TcPacketEnv, TcUdpNatSink, PATH_SHARED,
 };
 use core_ebpf_tc::tc_start::CurrentTcBackend;
-use core_ebpf_tc::tc_udp_loop::spawn_udp_read_loop;
+use core_ebpf_tc::tc_udp_loop::spawn_udp_in_loop;
+use core_ebpf_tc::udp_oob_batch::OobPacketBatch;
 use core_ebpf_tc::udp_reply_socket::{new_tc_udp_reply_socket, register_reply_socket};
 use core_ebpf_udp_nat::client_state::{self as cs, ClientStateError, TcAssignmentCleanup, UdpClientTable};
 use core_ebpf_udp_nat::reply_socket_pool::{Cleanup, UdpReplySocketPool};
@@ -538,14 +546,43 @@ impl TcUdpNatSink for NatSink<'_> {
     }
 }
 
-/// D6: `listener.Start` for each started UDP listener of the set: its read loop (L11u) on its
-/// own thread, the errors logged as the listener's; each datagram is `tcListenerHandler.NewPacket`.
+/// LC3: tc_listener.go:46-57 (8fcc403) — one group's `udpNat.NewPacketBufferBatch(groupKey,
+/// buffers, groupSource, destinations, nil)`.
+pub fn flush_packet_buffer_batch(
+    nat: &TcUdpNat,
+    key: UdpSessionKey,
+    source: SocketAddr,
+    packets: Vec<(Vec<u8>, SocketAddr)>,
+) {
+    let (buffers, destinations): (Vec<Vec<u8>>, Vec<SocketAddr>) = packets.into_iter().unzip();
+    nat.new_packet_buffer_batch(key, buffers, source, &destinations, &());
+}
+
+/// LC1/LC2: tc_listener.go:34-80 (8fcc403) `tcListenerHandler.NewOOBPacketBatch` over the
+/// listener's NAT: no backend or mismatched lengths drop the batch; otherwise U6's grouping with
+/// [`flush_packet_buffer_batch`].
+pub fn tc_new_oob_packet_batch(deps: &TcUdpDeps, nat: &TcUdpNat, batch: OobPacketBatch) {
+    let backend = deps.backend.get();
+    if backend.is_none() {
+        return;
+    }
+    let Some(datagrams) = oob_batch_datagrams(batch) else { return };
+    tc_listener_new_oob_packet_batch(backend.as_deref(), deps, datagrams, &mut |key, source, packets| {
+        flush_packet_buffer_batch(nat, key, source, packets)
+    });
+}
+
+/// D6, LC4: `listener.Start` for each started UDP listener of the set: its read loop on its own
+/// thread (the batch branch, falling back to one datagram at a time when no batch reader can be
+/// made), the errors logged as the listener's; each batch is `NewOOBPacketBatch`
+/// ([`tc_new_oob_packet_batch`]), each single datagram `tcListenerHandler.NewPacket`.
 pub fn start_tc_udp_loops(listeners: &TcListeners, deps: &Arc<TcUdpDeps>, nat: &Arc<TcUdpNat>) -> Result<(), String> {
     let set = listeners.lock().unwrap_or_else(|e| e.into_inner());
     for listener in [&set.udp4, &set.udp6].into_iter().flatten() {
         let Some(receiver) = listener.udp_receiver() else { continue };
         let (deps, nat) = (deps.clone(), nat.clone());
-        spawn_udp_read_loop(
+        let (batch_deps, batch_nat) = (deps.clone(), nat.clone());
+        spawn_udp_in_loop(
             receiver,
             |line| tracing::error!("{line}"),
             move |payload, oob, source| {
@@ -554,6 +591,7 @@ pub fn start_tc_udp_loops(listeners: &TcListeners, deps: &Arc<TcUdpDeps>, nat: &
                     NatSink(&nat).new_packet(k, p, s, d)
                 });
             },
+            move |batch| tc_new_oob_packet_batch(&batch_deps, &batch_nat, batch),
         )
         .map_err(|e| e.to_string())?;
     }
@@ -864,6 +902,66 @@ mod tests {
         let prepared = TcUdpPath(deps).prepare(&key).expect("prepared");
         assert!(prepared.on_close.is_some());
         assert_eq!(table.count(), 1, "the key's client state is in the shared table");
+    }
+
+    fn lc_deps(rt: &tokio::runtime::Runtime, table: &Arc<Table>) -> Arc<TcUdpDeps> {
+        Arc::new(TcUdpDeps {
+            handler: Arc::new(NoHandler),
+            inbound: crate::tc_conn::TcConnDeps::inbound_info("kite-ebpf"),
+            backend: CurrentTcBackend::default(),
+            workers: Arc::default(),
+            counters: Arc::default(),
+            warnings: Arc::default(),
+            namespace: Arc::default(),
+            udp_fragment: false,
+            self_bypass: None,
+            runtime: rt.handle().clone(),
+            table: table.clone(),
+            sockets: Arc::new(UdpReplySocketPool::default()),
+            capacity_warning: Arc::default(),
+            cleanup_warning: Default::default(),
+            owners: Arc::new(FlowOwners::new(Default::default(), false)),
+        })
+    }
+
+    /// LC2 — sing-box 8fcc403 protocol/ebpf/tc_listener.go:35-38: without a TC backend the batch
+    /// is dropped before any lookup (no session, nothing in the table).
+    #[test]
+    fn lc2_oob_batch_without_backend_is_dropped() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let table: Arc<Table> = Arc::default();
+        let deps = lc_deps(&rt, &table);
+        let nat = deps.nat(std::time::Duration::from_secs(60));
+        let source: SocketAddr = "10.0.0.2:5000".parse().unwrap();
+        let batch = OobPacketBatch { buffers: vec![b"a".to_vec()], oobs: vec![Vec::new()], sources: vec![source] };
+        tc_new_oob_packet_batch(&deps, &nat, batch);
+        assert_eq!(nat.diagnostics().created_sessions, 0);
+        assert_eq!(table.count(), 0);
+        nat.close();
+    }
+
+    /// LC3 — tc_listener.go:46-57 (8fcc403): one group goes to the NAT as one
+    /// `NewPacketBufferBatch`: one session for the key, every datagram with its own destination.
+    #[test]
+    fn lc3_flush_is_one_packet_buffer_batch() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let table: Arc<Table> = Arc::default();
+        let deps = lc_deps(&rt, &table);
+        let nat = deps.nat(std::time::Duration::from_secs(60));
+        let key = UdpSessionKey {
+            source: "10.0.0.2:5000".parse().unwrap(),
+            scope: UdpSessionScope::LocalTc,
+            socket_cookie: 7,
+            interface_index: 0,
+        };
+        let packets =
+            vec![(b"a".to_vec(), "1.1.1.1:53".parse().unwrap()), (b"b".to_vec(), "8.8.8.8:53".parse().unwrap())];
+        flush_packet_buffer_batch(&nat, key, key.source, packets);
+        assert_eq!(nat.diagnostics().created_sessions, 1);
+        assert_eq!(table.count(), 1, "the key's client state is claimed once");
+        flush_packet_buffer_batch(&nat, key, key.source, Vec::new());
+        assert_eq!(nat.diagnostics().created_sessions, 1, "an empty group adds nothing");
+        nat.close();
     }
 
     /// D3 — tc_connection.go:135-136 without a backend

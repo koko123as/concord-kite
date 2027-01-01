@@ -12,7 +12,12 @@
 //!   datagram whose packet address is a cgroup redirect address goes to `newCgroupPacket` and,
 //!   bound, to the NAT (`NewPacket`); any other datagram has no TC path here and is dropped (the
 //!   TCP side's decision, cgroup_dataplane E3).
-//! - G3 each started cgroup UDP listener runs its read loop (`listener.Start` → `loopUDPIn`).
+//! - G3 each started cgroup UDP listener runs its read loop (`listener.Start` → `loopUDPIn`);
+//!   LC4/LC5 (R26 ②c, sing-box 8fcc403): the inbound has the batch interface, so the loop is the
+//!   batch branch (common/listener/listener_udp.go:131-143) and each batch is
+//!   `Inbound.NewOOBPacketBatch` (protocol/ebpf/inbound_connection.go:113-124): mismatched
+//!   lengths drop the batch, otherwise each datagram is `handlePacket(…, takeOwnership=true)`,
+//!   the bound one handed to the NAT by `NewPacketBuffer` (:163-166), the rest dropped (G2).
 //! - G4 a session's writer is `cgroupPacketWriter`; its close deletes the client state, releases
 //!   its TC returns (none on this path) and its cgroup redirects (CU10) with the cleanup warning.
 //! - G5 the session goes to the core like the TC path's (`crate::tc_udp` D5, F8).
@@ -40,7 +45,8 @@ use core_ebpf_config::redirect::RedirectPrefixes;
 use core_ebpf_config::udp::UdpSessionKey;
 use core_ebpf_config::warning_limiter::WarningLimiter;
 use core_ebpf_tc::cgroup_socket::PROTOCOL_UDP;
-use core_ebpf_tc::tc_udp_loop::spawn_udp_read_loop;
+use core_ebpf_tc::tc_udp_loop::spawn_udp_in_loop;
+use core_ebpf_tc::udp_oob_batch::OobPacketBatch;
 use core_ebpf_tc::udp_send::send_msg;
 use core_ebpf_tc::TcError;
 use core_ebpf_udp_nat::cgroup_packet::{
@@ -155,14 +161,34 @@ impl CgroupUdpDeps {
 
     /// G2: inbound_connection.go:100-111 → :125-169 for one datagram; the bound one goes to `nat`.
     pub fn new_packet(&self, nat: &TcUdpNat, payload: &[u8], oob: &[u8], source: SocketAddr) {
-        let Ok(destinations) = core_ebpf_tc::tc_conn::packet_destinations_from_oob(oob) else { return };
+        if let Some((key, destination)) = self.bind_packet(oob, source) {
+            nat.new_packet(key, &[payload], source, destination, &());
+        }
+    }
+
+    /// LC5: inbound_connection.go:113-124 (8fcc403) `NewOOBPacketBatch`: mismatched lengths drop
+    /// the batch; each bound datagram is handed to `nat` by `NewPacketBuffer` (takeOwnership,
+    /// :163-166), an unbound one dropped (`buffer.Release()`).
+    pub fn new_oob_packet_batch(&self, nat: &TcUdpNat, batch: OobPacketBatch) {
+        let Some(datagrams) = core_ebpf_tc::tc_conn::oob_batch_datagrams(batch) else { return };
+        for d in datagrams {
+            if let Some((key, destination)) = self.bind_packet(&d.oob, d.source) {
+                nat.new_packet_buffer(key, d.payload, d.source, destination, &());
+            }
+        }
+    }
+
+    /// G2 up to the NAT (inbound_connection.go:100-104, :125-162): the session key and the
+    /// original destination, or `None` to drop the datagram.
+    pub fn bind_packet(&self, oob: &[u8], source: SocketAddr) -> Option<(UdpSessionKey, SocketAddr)> {
+        let Ok(destinations) = core_ebpf_tc::tc_conn::packet_destinations_from_oob(oob) else { return None };
         let address = destinations.packet_address;
         if !is_cgroup_redirect_address(&self.redirect, address) {
-            return;
+            return None;
         }
         let originals = self.originals();
         let redirect = self.redirect;
-        let bound = new_cgroup_packet(
+        new_cgroup_packet(
             &self.table,
             originals.as_ref(),
             |a| is_cgroup_redirect_address(&redirect, a),
@@ -170,10 +196,7 @@ impl CgroupUdpDeps {
             Ok(address),
             source,
             &mut |w, l| self.warn(w, l),
-        );
-        if let Some((key, destination)) = bound {
-            nat.new_packet(key, &[payload], source, destination, &());
-        }
+        )
     }
 
     /// G4: tc_connection.go:171-192 for the local cgroup scope.
@@ -268,7 +291,7 @@ impl UdpNatPacketHandler for CgroupForward {
     }
 }
 
-/// G3: `listener.Start` for each started cgroup UDP listener.
+/// G3, LC4: `listener.Start` for each started cgroup UDP listener (the batch read loop).
 pub fn start_cgroup_udp_loops(
     listeners: &CgroupListeners,
     deps: &Arc<CgroupUdpDeps>,
@@ -278,10 +301,12 @@ pub fn start_cgroup_udp_loops(
     for listener in [&set.udp4, &set.udp6].into_iter().flatten() {
         let Some(receiver) = listener.udp_receiver() else { continue };
         let (deps, nat) = (deps.clone(), nat.clone());
-        spawn_udp_read_loop(
+        let (batch_deps, batch_nat) = (deps.clone(), nat.clone());
+        spawn_udp_in_loop(
             receiver,
             |line| tracing::error!("{line}"),
             move |payload, oob, source| deps.new_packet(&nat, payload, oob, source),
+            move |batch| batch_deps.new_oob_packet_batch(&batch_nat, batch),
         )
         .map_err(|e| e.to_string())?;
     }

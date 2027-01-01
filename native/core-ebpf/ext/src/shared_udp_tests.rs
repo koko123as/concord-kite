@@ -372,3 +372,34 @@ fn sue5_no_started_udp_listener_starts_no_loop() {
     assert_eq!(start_shared_udp_loops(&start), Ok(()));
     nat.close();
 }
+
+/// SU-E8 — sing-box 8fcc403 shared_rewrite_connection.go:118-128 (`NewOOBPacketBatch`), :110-112
+/// (`udpNat.NewPacketBuffer`, takeOwnership): a batch's bound datagrams reach the core through one
+/// NAT session, the unreadable one is dropped; a batch of mismatched lengths is dropped whole.
+#[test]
+fn sue8_oob_batch_takes_ownership_per_datagram() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let b = Arc::new(Backend::default());
+    *b.answer.lock().unwrap() = Some(Ok((addr("1.1.1.1:53"), Vec::new(), flow(7))));
+    let h = Arc::new(Recording::default());
+    let d = recording_deps(&rt, &b, &h);
+    let nat = d.nat(std::time::Duration::from_secs(60));
+    let client = addr("10.0.0.2:5353");
+    let token = pktinfo([198, 18, 0, 1]);
+    let batch = OobPacketBatch {
+        buffers: vec![b"q1".to_vec(), b"bad".to_vec(), b"q2".to_vec()],
+        oobs: vec![token.clone(), vec![1, 2, 3], token.clone()],
+        sources: vec![client; 3],
+    };
+    d.new_oob_packet_batch(&nat, batch);
+    let mismatched = OobPacketBatch { buffers: vec![b"q3".to_vec()], oobs: vec![token], sources: vec![] };
+    d.new_oob_packet_batch(&nat, mismatched);
+    let got = h.udp.lock().unwrap().clone();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!((got[0].4.as_slice(), got[1].4.as_slice()), (&b"q1"[..], &b"q2"[..]));
+    assert_eq!((got[0].1, got[0].3), (client, Some(addr("1.1.1.1:53"))));
+    assert_eq!(got[0].2, got[1].2, "one NAT session is one core flow");
+    assert_eq!(b.lookups.lock().unwrap().len(), 1);
+    assert_eq!(d.table.count(), 1);
+    nat.close();
+}

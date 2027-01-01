@@ -375,3 +375,30 @@ fn lr_local_route_prefixes() {
     assert_eq!(plan(true, true, false, false, &redirect(false)), vec![r.v4]);
     assert_eq!(plan(false, false, true, true, &r), vec![r.v4, r.v6.unwrap()]);
 }
+
+/// LC5 — sing-box 8fcc403 protocol/ebpf/inbound_connection.go:113-124: mismatched lengths drop
+/// the whole batch; matching ones go datagram by datagram through `handlePacket`, where one
+/// without packet info, outside the redirect prefixes, or (no cgroup backend) not owned is
+/// dropped before the NAT (the bound branch, `NewPacketBuffer`, needs a backend: privileged E2E).
+#[test]
+fn lc5_cgroup_oob_batch_drops_unbound_datagrams() {
+    use core_ebpf_tc::udp_oob_batch::OobPacketBatch;
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let table: Arc<crate::tc_udp::Table> = Arc::default();
+    let deps = cgroup_udp_deps(Arc::new(NoHandler), table.clone(), &rt);
+    let nat = deps.nat(std::time::Duration::from_secs(60));
+    let source: SocketAddr = "10.0.0.2:5000".parse().unwrap();
+    let outside = core_ebpf_udp_nat::client_state::source_packet_info("10.9.9.9".parse().unwrap());
+    let owned = core_ebpf_udp_nat::client_state::source_packet_info("127.128.0.5".parse().unwrap());
+    assert!(is_cgroup_redirect_address(&redirect(false), "127.128.0.5".parse().unwrap()));
+    let batch = OobPacketBatch {
+        buffers: vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()],
+        oobs: vec![Vec::new(), outside, owned.clone()],
+        sources: vec![source; 3],
+    };
+    deps.new_oob_packet_batch(&nat, batch);
+    let mismatched = OobPacketBatch { buffers: vec![b"d".to_vec()], oobs: vec![owned], sources: vec![] };
+    deps.new_oob_packet_batch(&nat, mismatched);
+    assert_eq!(nat.diagnostics().created_sessions, 0);
+    assert_eq!(table.count(), 0);
+}

@@ -649,7 +649,9 @@ impl OobPacketBatchReader {
         }
         let done = self.read_once(fd.as_raw_fd());
         if self.shutdown.load(Ordering::SeqCst) {
-            // woken by Close (recvmmsg returns 0 after shutdown), L11u5
+            // woken by Close, L11u5: a shut-down socket's empty read counts as one 0-length
+            // message (not `recvmmsg` returning 0, so OB6's EOF is not reached on Linux; 推断
+            // from net/socket.c do_recvmmsg, test ob6), and the listener's mark decides
             self.read_err = None;
             self.returned = OobPacketBatch::default();
             self.read_n = 0;
@@ -886,11 +888,16 @@ impl OobPacketBatchWriter {
         }
         let fd = self.fd.as_raw_fd();
         let mut drops = DatagramWriteDrops::default();
-        let mut pending: &[libc::mmsghdr] = &messages;
+        // The pending window is tracked as message indices, and the pointer handed to
+        // `sendmmsg` (which writes `msg_len`) is derived from `messages.as_mut_ptr()` (review §203).
+        let base: *mut libc::mmsghdr = messages.as_mut_ptr();
+        let indices: Vec<usize> = (0..messages.len()).collect();
+        let mut pending: &[usize] = &indices;
         let errno = loop {
-            let (errno, done) = write_mmsg_batch(&mut pending, &mut drops, &mut |m: &[libc::mmsghdr]| {
-                // SAFETY: the messages point at live buffers (above).
-                let n = unsafe { libc::sendmmsg(fd, m.as_ptr() as *mut libc::mmsghdr, m.len() as _, 0 as _) };
+            let (errno, done) = write_mmsg_batch(&mut pending, &mut drops, &mut |m: &[usize]| {
+                // SAFETY: `m` is a non-empty window of indices into `messages`, which outlives
+                // this loop; the messages point at live buffers (above).
+                let n = unsafe { libc::sendmmsg(fd, base.add(m[0]), m.len() as _, 0 as _) };
                 if n < 0 {
                     (0, errno())
                 } else {

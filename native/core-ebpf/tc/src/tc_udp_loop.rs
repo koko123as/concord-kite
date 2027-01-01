@@ -5,25 +5,25 @@
 //!
 //! | # | behaviour | Go source |
 //! |---|---|---|
-//! | L11u1 | each read: a 16 KiB buffer (`buf.NewPacket`, `UDPBufferSize` without `with_low_memory`) and a 1024-byte OOB buffer; the datagram, `oob[:oobN]` and the unwrapped source go to the handler, then the loop reads again | listener_udp.go:140-161; sing common/buf/buffer_standard.go:7 |
-//! | L11u2 | a read error once shut down and of the closed class ends the loop silently | listener_udp.go:153-155 |
-//! | L11u3 | any other error closes the socket, logs `udp listener closed: <err>` and ends the loop (no retry: Go has no temporary-error branch here) | listener_udp.go:156-158 |
+//! | L11u1 | each read: a 16 KiB buffer (`buf.NewPacket`, `UDPBufferSize` without `with_low_memory`) and a 1024-byte OOB buffer; the datagram, `oob[:oobN]` and the unwrapped source go to the handler, then the loop reads again | common/listener/listener_udp.go:140-161; sing common/buf/buffer_standard.go:7 |
+//! | L11u2 | a read error once shut down and of the closed class ends the loop silently | common/listener/listener_udp.go:153-155 |
+//! | L11u3 | any other error closes the socket, logs `udp listener closed: <err>` and ends the loop (no retry: Go has no temporary-error branch here) | common/listener/listener_udp.go:156-158 |
 //! | L11u4 | the error text is the `*net.OpError` one: `read udp <listen addr>: recvmsg: <errno>` (`udp`: the loopback listen address is not the IPv4 unspecified one); closed: `use of closed network connection` | net/udpsock_posix.go readMsg, net.go:496-517 (`Source` only); sing common/metadata/network.go:5-9 |
 //! | L11u5 | `Close` marks the listener shut down and wakes a blocked read, which ends silently (L11u2) | listener.go:146-168 |
 //! | L11u6 | a 0-byte read is an empty datagram, handed on (only the shut-down mark ends the loop); EINTR and EAGAIN never reach the loop (`poll.FD.ReadMsg` reads again; not testable without signals) | internal/poll/fd_unix.go ReadMsg |
 //!
-//! R26 ②b: the batch branch of the same loop (sing-box 8fcc403 listener_udp.go:131-143,
+//! R26 ②b: the batch branch of the same loop (sing-box 8fcc403 common/listener/listener_udp.go:131-143,
 //! :221-251). One test each in `tc_udp_loop_tests.rs`:
 //!
 //! | # | behaviour | Go source |
 //! |---|---|---|
-//! | LB1 | a handler with the batch interface gets a batch reader over the listener's socket (oob size 1024, batch size 64); the reader is published for `UDPReadDiagnostics` before the first read | listener_udp.go:133-140; sing common/bufio/copy.go:19 |
-//! | LB2 | no batch interface, or no reader, falls back to the single-read loop (L11u1-L11u6) with the handler's `NewPacket` | listener_udp.go:134-135, :153-190 |
-//! | LB3 | each batch goes whole to `NewOOBPacketBatch`; after a full batch (at least the batch size, or the reader's full-batch count moved) the loop yields | listener_udp.go:231-250 |
-//! | LB4 | an error once shut down and of the closed class ends the loop silently | listener_udp.go:236-240 |
-//! | LB5 | any other error closes the socket, logs `UDP listener closed: <err>` (capital UDP, unlike L11u3) and ends the loop | listener_udp.go:241-243 |
+//! | LB1 | a handler with the batch interface gets a batch reader over the listener's socket (oob size 1024, batch size 64); the reader is published for `UDPReadDiagnostics` before the first read | common/listener/listener_udp.go:133-140; sing common/bufio/copy.go:19 |
+//! | LB2 | no batch interface, or no reader, falls back to the single-read loop (L11u1-L11u6) with the handler's `NewPacket` | common/listener/listener_udp.go:134-135, :153-190 |
+//! | LB3 | each batch goes whole to `NewOOBPacketBatch`; after a full batch (at least the batch size, or the reader's full-batch count moved) the loop yields | common/listener/listener_udp.go:231-250 |
+//! | LB4 | an error once shut down and of the closed class ends the loop silently | common/listener/listener_udp.go:236-240 |
+//! | LB5 | any other error closes the socket, logs `UDP listener closed: <err>` (capital UDP, unlike L11u3) and ends the loop | common/listener/listener_udp.go:241-243 |
 //! | LB6 | the error text: `raw read: recvmmsg: <errno>` / `EOF` as the reader gives them; a closed or timed-out wait is the `*net.OpError` of `rawConn.Read`: `raw-read <net> <local>: <cause>` | oob_batch_linux.go:221-224; net/rawconn.go Read, net.go:496-517 |
-//! | LB7 | `UDPReadDiagnostics`: the published reader's snapshot, or none when the listener reads one datagram at a time | listener_udp.go:221-229 |
+//! | LB7 | `UDPReadDiagnostics`: the published reader's snapshot, or none when the listener reads one datagram at a time | common/listener/listener_udp.go:221-229 |
 //!
 //! Decisions (推断): NetProxy builds sing-box without `with_low_memory`
 //! (.github/resources.json `singBox.buildTags`), so the buffer is 16 KiB; a datagram longer than
@@ -47,14 +47,14 @@ use crate::udp_oob_batch::{
 
 /// sing `buf.UDPBufferSize` (buffer_standard.go:7)
 pub const UDP_READ_BUFFER: usize = 16 * 1024;
-/// listener_udp.go:141 `make([]byte, 1024)`
+/// common/listener/listener_udp.go:141 `make([]byte, 1024)`
 pub const UDP_OOB_BUFFER: usize = 1024;
 
 /// LB1/LB7: `Listener.udpBatchReader` behind `udpReadAccess` (listener.go:52-53), holding the
 /// reader's counters once the batch loop started.
 pub type UdpBatchSlot = Arc<Mutex<Option<Arc<OobPacketBatchCounters>>>>;
 
-/// LB7: listener_udp.go:221-229 `UDPReadDiagnostics`.
+/// LB7: common/listener/listener_udp.go:221-229 `UDPReadDiagnostics`.
 pub fn udp_read_diagnostics(slot: &UdpBatchSlot) -> Option<OobPacketBatchReadDiagnostics> {
     let counters = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
     counters.map(|c| c.snapshot())
@@ -94,7 +94,7 @@ pub trait OobReadSocket {
     fn close(&self);
 }
 
-/// L11u1-L11u3: listener_udp.go:140-167. `handle` is `oobPacketHandler.NewPacket(buffer,
+/// L11u1-L11u3: common/listener/listener_udp.go:140-167. `handle` is `oobPacketHandler.NewPacket(buffer,
 /// oob, source)`; `log` the logger's `Error`.
 pub fn udp_read_loop(
     socket: &dyn OobReadSocket,
@@ -153,7 +153,7 @@ impl UdpReceiver {
     }
 
     /// R26 ②a: the descriptor and shutdown mark a batch reader reads through
-    /// (`udpio.NewOOBPacketBatchReadWaiter(l.udpConn, ...)`, listener_udp.go:135 at 8fcc403).
+    /// (`udpio.NewOOBPacketBatchReadWaiter(l.udpConn, ...)`, common/listener/listener_udp.go:135 at 8fcc403).
     pub(crate) fn batch_parts(&self) -> (Arc<OwnedFd>, Arc<AtomicBool>) {
         (self.fd.clone(), self.shutdown.clone())
     }
@@ -269,13 +269,13 @@ impl OobBatchSource for OobPacketBatchReader {
     }
 }
 
-/// LB3: listener_udp.go:245 — the batch filled the configured size, or the reader counted a full
+/// LB3: common/listener/listener_udp.go:245 — the batch filled the configured size, or the reader counted a full
 /// window while producing it.
 pub fn is_full_batch(len: usize, batch_size: usize, full_before: u64, full_after: u64) -> bool {
     len >= batch_size || full_after > full_before
 }
 
-/// LB3-LB6: listener_udp.go:231-251 `loopUDPInOOBBatch`. `handle` is
+/// LB3-LB6: common/listener/listener_udp.go:231-251 `loopUDPInOOBBatch`. `handle` is
 /// `NewOOBPacketBatch(buffers, oobs, sources)`; `yield_now` the `runtime.Gosched` after a full
 /// batch.
 pub fn udp_batch_read_loop(
@@ -309,7 +309,7 @@ pub fn udp_batch_read_loop(
     }
 }
 
-/// LB1/LB2: listener_udp.go:131-152 `loopUDPIn` over `receiver`. `batch` is the handler's
+/// LB1/LB2: common/listener/listener_udp.go:131-152 `loopUDPIn` over `receiver`. `batch` is the handler's
 /// `NewOOBPacketBatch` when it has the batch interface; `reader` the batch reader the caller
 /// made for it (`None`: not created). Without either, the single-read loop runs with `single`.
 pub fn udp_in_loop(
@@ -328,7 +328,7 @@ pub fn udp_in_loop(
     udp_read_loop(receiver, log, single);
 }
 
-/// LB1: `udpio.NewOOBPacketBatchReadWaiter(l.udpConn, 1024)` (listener_udp.go:135).
+/// LB1: `udpio.NewOOBPacketBatchReadWaiter(l.udpConn, 1024)` (common/listener/listener_udp.go:135).
 pub fn new_listener_batch_reader(receiver: &UdpReceiver) -> Option<OobPacketBatchReader> {
     OobPacketBatchReader::for_receiver(receiver, UDP_OOB_BUFFER)
 }
