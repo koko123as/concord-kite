@@ -386,7 +386,13 @@ function RulesPage(props: { id: string }) {
       if (v === undefined) return;
       payload = v.trim();
     }
-    const target = await optionsSheet({ title: '目标', options: groups.map((g) => ({ value: g, label: g })), value: f[f.length - 1] });
+    // the group names could not be read (a=groups failed): the target is typed in, as the error
+    // banner says, instead of an empty list to pick from
+    const noComma = (s: string) => (s.includes(',') || !s.trim() ? '不能为空，也不能含逗号' : '');
+    const picked = groups.length
+      ? await optionsSheet({ title: '目标', options: groups.map((g) => ({ value: g, label: g })), value: f[f.length - 1] })
+      : await inputDialog({ title: '目标', label: '策略组名（或 DIRECT / REJECT）', value: idx === null ? '' : f[f.length - 1], validate: noComma });
+    const target = picked?.trim();
     if (!target) return;
     const line = type === 'MATCH' ? `MATCH,${target}` : `${type},${payload},${target}`;
     const next = [...lines!];
