@@ -650,6 +650,9 @@ fn settings(c: &Ctx) -> R {
     if lines.iter().any(|(k, v)| changes_regen_key(&Ini::load(&sp), k, v)) {
         check_before_save(c, &sp, &lines)?;
     }
+    // BUG-1: what settings.ini held before this write, put back when the hot reload of a regen
+    // change is not taken (below)
+    let before = fs::read(&sp).ok();
     let (mut changed, mut regen, mut upd, mut dpi) = (Vec::new(), false, false, false);
     for (k, v) in &lines {
         if let Some(fixed) = def.virtual_value(k) {
@@ -671,6 +674,30 @@ fn settings(c: &Ctx) -> R {
         regen |= d.regen;
         upd |= d.upd;
     }
+    // a key the kite-ebpf listener is made from (regen): the profile is generated and applied, the
+    // core closes the old listener and builds the new one (docs/ebpf-config.md §9); schema 6 has
+    // no helper rules and no restart keys
+    let applied = if regen { Some(c.apply_json()) } else { None };
+    // BUG-1: an apply that is neither OK nor SAVED (REJECTED: the core took the profile but not its
+    // listeners and the running profile went back; ERROR) leaves the file as it was before this
+    // write, so the next start / boot does not generate the profile the core just refused.
+    // Decision: put settings.ini back to the snapshot and answer with `restored`. NetProxy
+    // reference: host/config.go:326 (apply failed → rollbackConfigApply), config_transaction.go:337-383
+    // (restoreConfigApply → transaction.restore(): the config file on disk back to its old content).
+    // Reason: the file and the running instance go forward or back together there; here the core
+    // was put back but settings.ini kept the new values, so the next `service start` failed with
+    // no fallback.
+    let mut restored = false;
+    if let Some(a) = &applied {
+        if !apply_kept(a) {
+            if restore_settings(&sp, before.as_deref()).is_err() {
+                return Err(fail("热重载未通过，且恢复 settings.ini 失败", "500 Internal Server Error"));
+            }
+            changed.clear();
+            upd = false;
+            restored = true;
+        }
+    }
     if upd {
         crate::updater::wake();
     }
@@ -678,20 +705,42 @@ fn settings(c: &Ctx) -> R {
     if changed.iter().any(|k| k.starts_with("WIFI_")) {
         crate::wifipolicy::wake();
     }
-    // a key the kite-ebpf listener is made from (regen): the profile is generated and applied, the
-    // core closes the old listener and builds the new one (docs/ebpf-config.md §9); schema 6 has
-    // no helper rules and no restart keys
-    let applied = if regen { Some(c.apply_json()) } else { None };
     let mut res = String::new();
     if dpi {
         res = "iptables 数据面已在 r8-fix29 移除，数据面固定为 eBPF（DATAPLANE 设置已忽略）".into();
     }
+    if restored {
+        res = "热重载失败，已恢复原设置（本次修改未保存）".into();
+    }
     let mut extra = format!("\"changed\":{},\"message\":{}", json_str(&changed.join(" ")), json_str(&res));
+    if restored {
+        extra.push_str(",\"restored\":true");
+    }
     if let Some(a) = applied {
         extra.push(',');
         extra.push_str(&a);
     }
     Ok(ok(&extra))
+}
+
+/// BUG-1: whether an apply answer (`apply_json`) left the new settings in force: OK (hot reload
+/// taken) or SAVED (core not running, used at the next start); REJECTED / ERROR / anything else is
+/// not (NetProxy host/config.go:325-326: any apply error rolls the transaction back)
+fn apply_kept(apply: &str) -> bool {
+    let st = apply.split("\"state\":\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("");
+    matches!(st.split_whitespace().next(), Some("OK" | "SAVED"))
+}
+
+/// BUG-1: settings.ini back to what it held before the write (NetProxy config_transaction.go:383
+/// transaction.restore()); a file that was not there is removed again
+fn restore_settings(sp: &Path, before: Option<&[u8]>) -> std::io::Result<()> {
+    match before {
+        Some(b) => crate::util::write_atomic(sp, b, 0o600),
+        None => match fs::remove_file(sp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
 }
 
 /// a line of a settings write that changes a regen key's value (what `settings` then writes)
@@ -1150,6 +1199,37 @@ fn mode(c: &Ctx) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_apply_kept_only_ok_saved() {
+        // BUG-1 (NetProxy host/config.go:325-326: any apply error rolls back)
+        let a = |st: &str| format!("\"apply\":{{\"state\":{},\"message\":\"m\"}}", json_str(st));
+        assert!(apply_kept(&a("OK")));
+        assert!(apply_kept(&a("SAVED")));
+        assert!(!apply_kept(&a("REJECTED")));
+        assert!(!apply_kept(&a("ERROR")));
+        assert!(!apply_kept(&a("")));
+        assert!(!apply_kept("garbage"));
+    }
+
+    #[test]
+    fn settings_restore_puts_snapshot_back() {
+        // BUG-1: NetProxy host/config_transaction.go:383 transaction.restore()
+        let d = std::env::temp_dir().join(format!("concordd-bug1-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let sp = d.join("settings.ini");
+        let old = b"EBPF_LOCAL_DATA_PLANE=\"socket_assign\"\nSUB_UA=\"x\"\n".to_vec();
+        fs::write(&sp, &old).unwrap();
+        ini_set(&sp, "EBPF_LOCAL_DATA_PLANE", "cgroup").unwrap();
+        assert_ne!(fs::read(&sp).unwrap(), old);
+        restore_settings(&sp, Some(&old)).unwrap();
+        assert_eq!(fs::read(&sp).unwrap(), old);
+        // no file before the write: none after the restore
+        restore_settings(&sp, None).unwrap();
+        assert!(!sp.exists());
+        restore_settings(&sp, None).unwrap();
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn image_types() {

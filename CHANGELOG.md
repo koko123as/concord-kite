@@ -4,6 +4,7 @@
 
 ### 服务
 - 应用 / 回滚 / 重新加载失败后放回的配置若监听器仍起不来（例如 kite-ebpf 挂载被拒），核心会被停止并在「上次错误」写明原因，面板显示「启动失败」而不是「运行中」（对齐 NetProxy：恢复旧配置也起不来时启动失败）。
+- 面板保存设置后热重载未通过（如监听器没起来被拒），`settings.ini` 恢复为保存前的内容，应答带 `restored: true`；以前新值留在文件里，下次启动 / 开机必然失败（对齐 NetProxy host/config_transaction.go 的事务恢复）。
 
 ### 核心 eBPF
 - eBPF 入站关闭时若有钩子卸不掉，不再让下一次应用 / 重载一直报 `eBPF self-bypass tracker is already configured`、kite-ebpf 要到重启核心才恢复：保留项交给下一个入站启动时重试（对齐 sing-box 每次重载新建箱子的行为）。
