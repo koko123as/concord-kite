@@ -4862,3 +4862,11 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - CI（确认）：run 53190959955（2c836fc）panel / concordd / core / **build success**（含 e2e）。
 ### 结论
 - **2c836fc：通过**（确认）。
+
+## §258 复审：停超时用例的残留核心保留命令行（origin/fix/audit-life-stop-timeout @de62825 = fb53d68 + de62825，基于 4f7dcae）（非作者审）
+- 修法（确认，读码）：stub.rs core_loader 在 `STUB_KEEP_ARGV0=1` 时直接在本进程跑 fake_core，不再 `exec(/proc/self/exe)` 改名 concord-fake-core，残留进程 cmdline 保持 `<d>/bin/concord run -c x -d y`，正好是 service.rs `procs_matching("<bin>/concord run")` 的模式——对上 §252 的红因。只在「stale core that had to be killed」一例临时 `stub_with(..., stale_cfg)`，用例末尾 `stub_with(..., &core_cfg)` 复原，且强杀后本次启动失败、不会用该替身再拉核心；不影响其它用例与 golden transcript。产品代码未改。未删/跳测试。
+- CI（确认）：run 53191046467（de62825）concordd / core / panel / **build success**（§252 两条失败用例在 build 的集成测试里转绿）。
+- 与 §246 合并（确认，git merge-tree 实测 wip/integrate-batch76b@f0900ae × de62825）：service.rs 自动合并；文本冲突只有 native/concordd/tests/MIGRATION.md 末尾两节同位追加（两节都留）。**语义点**：合并结果 `stop_if_still_faulty` 仍是 `self.stop_core(); let _ = fs::write(errf, "监听器没有启动：…")`——stop_core 强杀时写入的 ErrForcedTermination 文案会被覆盖。integ 合并提交里应改为：`let stopped = self.stop_core();`，`stopped` 为 false 时 last_error 写「监听器没有启动：{why}」+ 换行 + 强杀文案（或只留强杀文案），答复尾同样带上「核心已强制终止…」；日志行照旧。（推断：改动 ≤5 行，放在合并提交里即可，不单开分支；合后需含 build 的 run 绿。）
+- 另（确认）：CHANGELOG 与 a7、c6 同位追加冲突，保留双方即可。
+### 结论
+- **de62825：通过**（确认；合并条件：按上条在合并 §246 时保留强杀文案）。
