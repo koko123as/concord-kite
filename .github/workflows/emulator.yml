@@ -98,8 +98,10 @@ jobs:
           export CARGO_TARGET_DIR=$RUNNER_TEMP/bpf-progs
           rel="$CARGO_TARGET_DIR/bpfel-unknown-none/release"
           build() { cargo +nightly build --release -j2 -Z build-std=core --target bpfel-unknown-none "$@"; }
-          build --bin tc --bin private_lookup --bin shared_network
+          # icmp-reply: the ICMP echo-reply responder for fakeip_icmp=reply, as release.yml (optional for tc/build.rs)
+          build --bin tc --bin private_lookup --bin shared_network --bin icmp_echo_reply
           cp "$rel/tc" "$out/tc.o"; cp "$rel/private_lookup" "$out/private_lookup.o"; cp "$rel/shared_network" "$out/shared_network.o"
+          cp "$rel/icmp_echo_reply" "$out/icmp_echo_reply.o"
           build --bin tc --features tc-storage
           cp "$rel/tc" "$out/tc_storage.o"
           for i in $(seq 0 7); do
