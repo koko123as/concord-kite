@@ -4461,3 +4461,47 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 规则：无删测试、零 Go（确认）。
 ### 结论
 - **3444f87 / aceaccf / 8f7ae3b / 23592ff：过，无须修**（确认）→ 入批 67（预跑 jobs=all）。
+
+## §219 审查：c2 P1 DNS_UPSTREAMS 允许清空 + P2 UDP 分片 / FakeIP ICMP 面板控件（origin/wip/feat/r28-s2b @fbc3fff）（第二十九轮机动线，非作者审）
+范围：相对 ebb30b8 八个提交（5864ec4、6195cd2、c3108ea、c859a52、d79d960、6cb6be2、d87387f、fbc3fff）；19 文件 +144/−45（concordd settings.rs / gen.rs 单测，panel tools.tsx，e2e，settings.def / settings.ini 注释，entries golden、迁移样例 .out，docs）。无依赖改动。作者 run 53147186335（wip/ci/c2-r28-s2b @d87387f：core、concordd、panel、build）GREEN（ck-cgi14 复查，确认）；fbc3fff 相对 d87387f 只改 docs/interface-sweep.md 4 行（确认）。
+上游（确认打开）：NetProxy dfa0788 `internal/host/config_validation.go:125-137`（dns.servers 只查 routing_mark，无非空要求）；sing-box e04d310 `box.go:559-566`、`dns/transport_manager.go:45-53`（无默认 DNS 时回落 local）。
+
+- P1 后端：`Kind::Ipv4List` 在原字符白名单之上逐项 `Ipv4Addr` 解析，空值合法（空串 split 后 `all` 为真）；前导零 `01.2.3.4`、`256.1.1.1`、`1.2.3`、逗号 / Tab 分隔均拒（单测逐条，确认）。前端 `ipv4list` 正则 `(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)` 与 std 规则一致，只按空格分隔、Tab 被拒，与后端同（确认）。
+- P1 生成：空上游时 kite-bypass 仍写出并被 bypass-rule-set 引用，内容只剩 RESERVED4+RESERVED6，`gen_kite_providers_empty_upstreams` 钉住（确认）；核心 DEFAULT_DNS_UPSTREAMS（build.rs）只用于无模块默认，不受影响（确认）。
+- P2：UDP 分片 Bool、FakeIP ICMP 枚举（off/reply，fallback off）走 `a=settings`（regen），默认值同 settings.def；reply 在本构建 TC 启动被拒，选项说明写明（与 prepare_prod.rs `ICMP_ECHO_REPLY_UNAVAILABLE` 一致，确认）。e2e 覆盖默认显示、切换、apply 计数与 6cb6be2 的选项文本误点（确认）。
+- 决定 + 参考 + 理由齐全（interface-sweep §6 P1/P2），device-check §8a 新增 S1-18/S1-19（确认）。零 Go、无本机路径、无删测试（确认）。
+- 提示（非须修）：service.rs:370 gidrun 失败时日志仍写「exempting core by routing-mark and DNS_UPSTREAMS only」，DNS_UPSTREAMS 为空时只剩路由标记，措辞可在后续顺手改；tests/api/cgi-r8-fix29 是旧 CGI 夹具（只查字符），不参与新规则（推断无需动）。
+
+### 结论
+- **s2b 八个提交：过，无须修**（确认）→ 入批 68。与批 67（c1c）在 interface-sweep §5 冲突：保留 c1c 的 D-S2a / D-S2b / D-S3 三行，取 s2b 的 P2 行（m 合并时解决）。
+- 注意（给 ⑤）：s2b 已占用 S1-18/S1-19 编号，c3f prerelease-check.md 建议的「S1-18..S1-20」在 ⑤ 并入时应改为 S1-20..S1-22。
+
+## §220 审查：c3 zip 校验 + 预发布检查清单（origin/wip/feat/r28-c3f @330e6cc）（第二十九轮机动线，非作者审）
+范围：相对 ebb30b8 三个提交 a1ac54d（tools/zip-check.sh）、7a7d157（build job「Check the zip」步）、330e6cc（docs/prerelease-check.md）；3 文件 +210。无依赖改动。作者 run 53147721513（core、concordd、panel、build）GREEN，build 作业含新步且通过（ck-cgi14 复查，确认）。
+
+- Z1–Z7：sha256、写死 28 项清单（面板 hash 资源按模式归一）、权限（*.sh 与 files/bin 755，concord.tag 644）、module.prop 必备键 + 与仓库逐字相同、update.json version/versionCode 一致、concord/concordd 为 aarch64 ELF（e_machine 0xb7）且不含 `/lib/ld-`、文本无构建机路径（确认逐项读过）。`set -eu` 下 `[ … ] && ok` 非末条命令失败不退出，`bad` 置位后末尾统一 exit 1，逻辑正确（确认）。
+- 位置在 Package 之后、Release 之前，tag 构建时坏包不会发出（D-Z2，确认）；只用 sh/unzip/od（D-Z3）。
+- D-Z1 写死清单：以后加进包的文件须同步改 zip-check.sh（文档已写明，确认）。
+- ② 点按清单核对：20 行中 17 覆盖、2 缺、1 部分缺，结论与两份文档对照一致（确认）；编号与 s2b 冲突见 §219 注意。
+- 规则：未动 device-check.md、未改版本号（确认）；零 Go、无本机路径（确认）。
+
+### 结论
+- **a1ac54d / 7a7d157 / 330e6cc：过，无须修**（确认）→ 入批 68。
+
+## §221 审查：c1 Q-G 热重载后读核心日志的 listener 故障（origin/wip/feat/r28-c1d @e0df633）（第二十九轮机动线，非作者审）
+范围：相对 ebb30b8 三个提交 b82aa51（service.rs apply/reload/rollback 读 listener_faults）、af2372e（tests/service.rs 同意图用例 + stub 204listen/204ebpf/204late）、e0df633（tests/core_listener.rs 对打包核心实测 204）；5 文件 +498/−8。无依赖改动。作者 run 53148656174（core、concordd、panel）审查时 PENDING。
+上游（确认打开）：NetProxy dfa0788 `internal/host/lifecycle_diagnostics.go:105-165`（coreLogCheckpoint：size + 尾部 anchor，增长且 anchor 相同才读，`lifecycleEvidenceLimit = 16 << 10`，:19）、`lifecycle.go:450-460`（reload 前 checkpoint，ready 失败时 `checkpoint.failure(coreLog, err)`）、`config.go:325-326` → `config_transaction.go:337` rollbackConfigApply。
+
+- 事实基础：核心对起不来的 listener 仍回 204、故障只进日志，由 core_listener.rs 在打包核心上实测（CONCORDD 设时必跑），推翻 Q-G 原前提；于是 concordd 侧按 NetProxy「reload 后读核心日志取失败证据」补检测（确认逻辑；CI 结果待定）。
+- 语义对照：sing-box 重载时 inbound 起不来则服务 ready 失败 → NetProxy 回滚配置事务；本移植 apply / rollback 遇故障 → REJECTED（rc 2）+ 把 run/profile.gen.yaml 再 PUT 一次放回 + last_error；reload（同一份配置）只报 ERROR（rc 1），与 reloadTransaction 恢复同一快照一致（确认）。
+- `log_mark` / `log_since`：size + 64 字节 anchor，日志被 trim / 清空 / 改写时不读；截断首行、未完成末行留待下次（单测 log_since_reads_what_came_after_the_mark 覆盖，确认）。FAULT_SETTLE 300 ms 轮询兜住核心异步打印（204late 用例，确认）。
+- `listener_faults` 只认 `[ERROR]/[WARNING] Start … server error:` 与 `listener … is not started:`，去重，INFO 行与普通 ERROR 不算（单测，确认）；故障文本经 redact 去 token（确认）。
+- **须修 N1（小）**：`FAULT_EVIDENCE = 64 << 10` 注释写「NetProxy lifecycleEvidenceLimit」，但上游是 `16 << 10`（lifecycle_diagnostics.go:19）。改为 16 << 10，或保留 64K 并把注释改成「上游 16K，此处因 … 放大」的决定 + 理由。
+- 文档未随改：docs/open-questions.md Q-G（仍写「方案 1、不自行补 concordd 侧检测」）与 MIGRATION.md 第 202-203 行（F1-1 删除依据）须更新为本次实测 + 决定（即队列 c1d-docs 项）。
+
+### 结论
+- **b82aa51 / af2372e / e0df633：代码逻辑过；须修 N1 + 补 c1d-docs 两处文档后入批**（确认）；另须 run 53148656174 GREEN。
+
+## §222 记录：模拟器 wip/feat/r28-emu @ff83d37（第二十九轮机动线）
+- run 53147843573（wip/ci/c2-emu-3）RED：两个 API 作业的 `reactivecircus/android-emulator-runner@v2` 步失败（ck-cgi14，确认）。未达可审状态，不入批；留在「空闲可领」emu 项（再跑用 wip/ci/c2-emu-4）。
+- 预读（非结论）：独立 workflow 只在 `wip/ci/*-emu*` push 与 dispatch 触发，不动 release.yml（确认）；tests/emulator/gidrun 用 `Command::exec`（execvp，按 PATH 查找）而原件是裸 execve，调用方都给绝对路径时无差别（推断），复审时再看。
