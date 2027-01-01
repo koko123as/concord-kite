@@ -214,9 +214,11 @@ fn privileged() -> bool {
     false
 }
 
-// MK2 / MK3 / MK8 on the running kernel — map_count.go:29-67, map_count.bpf.c:34-46: a Hash map
-// of 3 entries counts 3, an Array (no elem_count) writes no record; a kernel whose BTF lacks the
-// counter pieces refuses the load (pre-6.6: bounded enumeration stays).
+// MK2 / MK3 / MK8 on the running kernel — map_count_integration_test.go:14-66 (map_count.go:29-67,
+// map_count.bpf.c:34-46): a Hash map of 37 entries counts 37; an LPM trie (no elem_count) and an
+// Array write no record, never a healthy zero. A kernel whose BTF lacks the counter pieces fails
+// the request (pre-6.6: bounded enumeration stays), a skip unless
+// `KITE_EBPF_TEST_KERNEL_COUNT=required` (upstream `SING_EBPF_TEST_KERNEL_COUNT`, :33-36).
 #[test]
 #[ignore]
 fn mk_privileged_counts_on_this_kernel() {
@@ -226,27 +228,37 @@ fn mk_privileged_counts_on_this_kernel() {
     if !privileged() {
         return;
     }
-    let hash = MapFd::create(map_type::HASH, 4, 8, 16, 0).expect("BPF_MAP_CREATE (privileged run)");
-    for k in 0u32..3 {
-        hash.update(&k, &u64::from(k), 0).expect("update");
+    let hash = MapFd::create(map_type::HASH, 4, 4, 64, 0).expect("BPF_MAP_CREATE (privileged run)");
+    for k in 0u32..37 {
+        hash.update(&k, &k, 0).expect("update");
     }
-    let array = MapFd::create(map_type::ARRAY, 4, 8, 4, 0).expect("array");
     let id = |m: &MapFd| {
         // SAFETY: the map fd is open for this borrow
         map_info_by_fd(unsafe { BorrowedFd::borrow_raw(m.raw()) }).unwrap().unwrap().0
     };
-    let (hash_id, array_id) = (id(&hash), id(&array));
-    let result = ProdRuntimeKernel.kernel_map_counts(&[hash_id, array_id]);
-    match kernel_map_count_btf() {
+    let hash_id = id(&hash);
+    let counts = match ProdRuntimeKernel.kernel_map_counts(&[hash_id]) {
+        Ok(c) => c,
         Err(e) => {
-            eprintln!("kernel without the counter BTF ({e}): the request fails");
-            assert!(result.is_err(), "{result:?}");
+            assert_ne!(
+                std::env::var("KITE_EBPF_TEST_KERNEL_COUNT").as_deref(),
+                Ok("required"),
+                "kernel map counter required: {e}"
+            );
+            assert!(kernel_map_count_btf().is_err(), "the counter BTF is present, so the request must work: {e}");
+            return eprintln!("skipped: optional counter unavailable: {e}");
         }
-        Ok(_) => {
-            assert_eq!(result, Ok(BTreeMap::from([(hash_id, 3)])), "array writes no record");
-            // the request left nothing behind: a second one loads again and sees a deletion
-            hash.delete(&0u32).expect("delete");
-            assert_eq!(ProdRuntimeKernel.kernel_map_counts(&[hash_id]), Ok(BTreeMap::from([(hash_id, 2)])));
-        }
-    }
+    };
+    assert_eq!(counts, BTreeMap::from([(hash_id, 37)]));
+    // BPF_F_NO_PREALLOC LPM trie (8-byte key) and an Array: no elem_count, no record
+    let lpm = MapFd::create(map_type::LPM_TRIE, 8, 4, 64, 1).expect("lpm");
+    let mut key = [0u8; 8];
+    key[..4].copy_from_slice(&32u32.to_ne_bytes());
+    key[4..].copy_from_slice(&1u32.to_ne_bytes());
+    lpm.update(&key, &1u32, 0).expect("lpm update");
+    let array = MapFd::create(map_type::ARRAY, 4, 8, 4, 0).expect("array");
+    assert_eq!(ProdRuntimeKernel.kernel_map_counts(&[id(&lpm), id(&array)]), Ok(BTreeMap::new()));
+    // each request loads its own object and leaves nothing behind: a deletion is seen next time
+    hash.delete(&0u32).expect("delete");
+    assert_eq!(ProdRuntimeKernel.kernel_map_counts(&[hash_id]), Ok(BTreeMap::from([(hash_id, 36)])));
 }
