@@ -99,8 +99,13 @@ fn core_listener() {
         .stdin(Stdio::null())
         .stdout(out.try_clone().unwrap())
         .stderr(out);
-    let mut bg = Bg::spawn(&mut cmd);
-    let up = wait_until(150, || ctl(cp, "GET", "/version", "").is_some_and(|(code, _)| code == 200));
+    // (not Bg::spawn: it sends stdout / stderr to /dev/null, and the log is what is checked here)
+    let mut bg = Bg(cmd.spawn().unwrap());
+    // the controller answers before the engine has started (standalone.rs run: controller first,
+    // then start, which prints `[INFO] started`): wait for both
+    let up = wait_until(300, || {
+        ctl(cp, "GET", "/version", "").is_some_and(|(code, _)| code == 200) && read(&log).contains("[INFO] started")
+    });
     c.check(up, "Q-G: the core starts on a free mixed port", format!("log:\n{}", read(&log)));
     if !up {
         return c.done();
@@ -112,7 +117,9 @@ fn core_listener() {
     );
 
     // a profile whose mixed port is taken
-    let second = t.join("second.yaml");
+    // under the core's home: its controller refuses a profile path outside it (run 53148656174:
+    // `open <tmp>/second.yaml: permission denied`); concordd's run/profile.next.yaml is under -d run
+    let second = home.join("second.yaml");
     write(&second, profile(p2, cp, ""));
     let mark = read(&log).len();
     let body = format!("{{\"path\":\"{}\"}}", second.display());
@@ -144,7 +151,7 @@ fn core_listener() {
         "    local:\n      enabled: true\n      data-plane: socket_assign\n      include-uid: [0]\n",
         "    shared:\n      enabled: false\n"
     );
-    let third = t.join("third.yaml");
+    let third = home.join("third.yaml");
     write(&third, profile(p1, cp, ebpf));
     let mark = read(&log).len();
     let body = format!("{{\"path\":\"{}\"}}", third.display());
