@@ -3880,3 +3880,39 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 ### 结论
 - **批 46 审查：过**（§193 须修 2–5 落实、1 大部分落实；A1/B1/B2/B5 可接受；send_msg 去重逐行等价；cgroup 诊断与上游一致，差异 2 条可接受；无正确性/死锁问题）。合入后预跑 jobs=all 全绿方可推 integrate/ebpf。
 - CI 与推送（确认）：合并 761556a → 3587d27（merge a2fe159，无冲突）→ 2cadab1（merge a4412a3，文档头与字段冲突两边保留）。预跑 1 run 53052736178（wip/ci/m-r25-3 @6648e5b）core-ebpf-ext 编译红 E0063：编码1 N14 用例的 ListenerRuntime 缺编码2 新增 `cgroup` 字段（合并语义冲突，与 T3 无关；该 run 的 core-ebpf 连同新 Format 行为绿）。补 d94048a fix(core-ebpf-ext)，再放 T3：171c8cb style(core-ebpf-ext) rustfmt、d578a05 ci(release) Format 步加 `rustfmt +stable --edition 2021 --check ext/src/lib.rs`。预跑 2 run 53053498007（wip/ci/m-r25-4 @d578a05，jobs=all）七作业全绿，VERDICT: GREEN。**已推入** integrate/ebpf 761556a → d578a05（只推一次）。下一节 §196。
+
+## §196 批 47 审查（编码1 r19-b6-dataplane @9906e72 + 编码2 r19-cgroup-backend @d4e233f，基于 integrate/ebpf d578a05；机动线非作者审）
+
+范围（确认 `git log d578a05..`）：
+- 编码1：2f8e1ef M1（SU-E4 域名回包单测）、494dc83 + 9906e72 M2（特权用例缺对象改 panic，改用 loader fixture shared_network.o）。4 文件 +64/−16。快通道 run 53056931970（@9906e72）VERDICT GREEN（确认 ck-cgi14）。
+- 编码2：47e3db2 M3（上游行号注释）、d4e233f T1（本地 UDP NAT 关闭时显式 close，LN5）。6 文件 +99/−18。快通道 run 53056541810（@d4e233f）VERDICT GREEN（确认 ck-cgi14）。
+- 新增单测 4 条（sue4_shared_reply_from_a_domain_is_invalid_input、privileged_object_is_an_aligned_elf、ln5_close_closes_the_nat_and_the_next_start_is_fresh、ln5_listener_close_closes_the_local_udp_nat），删 0（确认 diff）。
+
+### 编码1 M1（2f8e1ef）
+- 对照 8fcc403 shared_rewrite_connection.go:178-189（确认打开）：WritePacket 在 :182 `ensureReplyBinding(destination.AddrPort())`，FQDN 的 AddrPort 无效 → 拒绝。用例断言 InvalidInput、文案与 shared_udp.rs:229 一致、无 reserve、会话保留、session_ended 后表清空。**§193 须修 1 全部落实**（确认）。
+- 差异（可接受，推断）：上游错误经 udpReplyRejected 包装并带 "recover missing shared-network UDP token for <dst>"；本仓库在写回前即以 InvalidInput 拒绝，文案不同。对客户端均为该次写失败，无行为差异。
+
+### 编码1 M2（494dc83、9906e72）
+- 494dc83 暴露出 BL/JB4/SP8 此前在 privileged-tc 中一直静默跳过（run 53056434586 三条 panic，确认编码1 报告）；§195 中「推断真跑」的判断错，此处更正。
+- **测试专用函数放在非测试文件**：`privileged_shared_network_object` 在 tc/src/shared_backend_prod.rs，**已加 `#[cfg(test)]`、`pub(crate)`**（确认读 diff），不进生产构建，不进公开 API。放在此处而非某个 *_tests.rs 的理由成立：shared_backend_prod_tests 与 shared_rewrite_prod_tests 两个测试模块共用，且与 `built_in_shared_network_object` 相邻便于对照（推断）。有单测 privileged_object_is_an_aligned_elf（8 字节对齐、ELF 小端、有内置对象时即内置对象）。**可接受**。
+- 8 字节对齐：`Aligned<[u8]>` 经 unsize 强转，与 embedded 一致；CI 编译并跑过（确认 run 53056931970 privileged-tc 日志 bl_prepare/jb4/sp8/se_shared_udp 四条 ok）。
+- **测 fixture 而非构建产物的取舍**：privileged-tc 作业不设 CORE_EBPF_TC_OBJ_DIR，测的是提交入库的 loader/tests/fixtures/shared_network.o。fixture 与构建对象的一致性由 core-ebpf 作业「BPF objects (paths, r11, stack, md5, fixtures, golden)」步（release.yml:307-312，`--fixtures native/core-ebpf/loader/tests/fixtures`）保证（确认读 release.yml），所以 jobs=all 下 fixture 过期会在 core-ebpf 作业红；但 jobs=privileged-tc 单跑时若 ebpf-progs 改了而 fixture 未更新，特权用例测的是旧对象（推断）。**可接受，记待办 P1**：privileged-tc 改为拿 bpf-objects 产物并设 CORE_EBPF_TC_OBJ_DIR（需动 release.yml、作业依赖，单跑 privileged-tc 时无上游产物须保留 fixture 回退）。
+- 注：tools/bpf-golden.sha256 记的是代码段哈希，不是文件 sha256（文件 sha256 d43704bd… ≠ 表中 b4547dac…，属正常，确认 release.yml:175 注释「code hashes」）。
+
+### 编码2 M3（47e3db2）
+- 仅注释（确认 diff 无代码行）。C1 :102-118（selections :103）、C3 :294-296 与 §195 核对一致；G2 改为 inbound_connection.go:100-111 → :125-169 并逐用例标子段。**§195 M3 落实**（确认）。
+
+### 编码2 T1（d4e233f）对照 8fcc403 lifecycle_close.go:32-47、:129-135，udp_nat.go:130-139、:582-602（确认打开）
+- 上游 closeResources 顺序：:36-39 TC dataPlane.Disable → :40 closeCgroupBackendOwner → :41 closeUDPResources（:130 closeListeners、:131 udpNat.Close）→ :42 closeTakenTCDataPlane → :46 保留检查。本仓库：stop_policy → udp_nat(StartOnce) → resources.close()（hooks：监听器、cgroup、TC hook 全部关闭）→ **close_local_udp** → 保留检查。监听器→NAT 相对顺序与上游一致；「保留失败 detach 时也关 NAT」与上游 :41 在 :46 之前一致（确认）。
+- **差异 D1：NAT 在 TC data plane 完全关闭之后才关**（上游 NAT 在 :42 之前，此时 TC 仅 Disable 未 Close）。影响：NAT 关闭时逐会话的 TC 返回释放落到已关闭后端 → EBADF，按 tc_connection.go:215（tc_udp.rs:146-149 is_ebadf）静默，不告警；映射随后端一起释放，无残留（推断）。cgroup 侧两边都是后端先关（上游 :40 亦早于 :41），CU10 删除 redirect 对已关后端的告警行为两边相同（推断；udp-nat cgroup_packet.rs:380 限流告警）。**可接受**，且不晚于改动前（改动前 NAT 只在最后持有者 drop 时关，更晚）。
+- **差异 D2：关闭后下次启动新建 NAT，上游同一 NAT 关闭后不可再 start**（udp_nat.go:133 `if s.started || s.closed.Load()`，NAT 只在 inbound.go:423 New 时建一次）。本仓库 LocalUdpNat::close 取走 current、清 routes，下次 acquire 新建 NAT+表（沿用 LN2「已关闭的不复用」）。上游 inbound 关闭后不重启，新配置生成新 inbound → 新 NAT；本仓库监听器可再 start，新建 NAT 与「新 inbound」语义等价，且不会把已关闭 NAT 交给新读循环（确认 acquire :88 过滤 is_closed）。**可接受**（推断）。
+- 关闭实现：`current.lock().take()` 的守卫在语句末释放，nat.close() 在锁外（确认读），无锁嵌套；弱引用已失效（NAT 已因 drop 关闭）时无操作；重复 close 无操作（LN5c，有单测）。close 与 acquire 都在监听器 owned 锁内串行，routes.clear 不会误清新一轮 start 的路径（推断，依据 close_resources 持 &mut Owned）。
+- 用例：local_udp_nat ln5 覆盖空 close、活会话被关、已关 NAT 不收包、新 NAT/新表、旧路径不再使用；listener ln5 覆盖 close_resources 路径调用。**足够**（确认读）。
+- **§194 T1 落实**（确认）。
+
+### 须修项 / 待办（均不阻塞批 47）
+- P1（编码1 或机动，可选）：privileged-tc 拿 bpf-objects 产物测真实构建对象，fixture 作为单跑回退。
+- 沿用：M4（veth+netns 挂 shared TC 的真端到端）、M5（cgroup selections 待 registry）、T2（resets/stats cgroup 槽收单槽，可选）、编码2 项 2（recordCounterSample cgroup 样本）、项 3（PK12 bypass-mark 探测运行/判定）、E1（上游 shared_rewrite.go e04d310→8fcc403 漂移，待用户定）。
+
+### 结论
+- **批 47 审查：过**（确认逐段读 diff 并对照上游 8fcc403）。M1/M2/M3/T1 落实；`privileged_shared_network_object` 已 `#[cfg(test)]`；D1/D2 可接受；无正确性/死锁问题。合入后预跑 jobs=all 全绿方可推 integrate/ebpf。
