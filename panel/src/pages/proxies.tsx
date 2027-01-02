@@ -55,7 +55,8 @@ export function Delay(props: { name: string; proxy?: Proxy; onTest?: () => void;
       cls = 'bad';
       text = '失败';
     } else {
-      cls = d < 600 ? 'good' : 'slow';
+      // r14 A5R-3: 0-799 ms good, 800-1499 slow, 1500+ bad (NetProxy PolicyNodeCard.kt:171-175)
+      cls = d < 800 ? 'good' : d < 1500 ? 'slow' : 'bad';
       text = `${d} ms`;
     }
   }
