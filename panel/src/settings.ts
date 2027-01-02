@@ -1,7 +1,7 @@
 // settings.ini keys the panel may change (scripts/settings.def "edit" flag) and the core options
 // file (override/options), through the module API.
 import { useEffect, useState } from 'preact/hooks';
-import { applyFailed, getJson, post, type OkResult, type Options, type Settings } from './api';
+import { applyFailed, applyResultText, getJson, post, undoSummary, type OkResult, type Options, type Settings } from './api';
 import { refreshStatus } from './data';
 import { run, toast } from './store';
 
@@ -19,7 +19,8 @@ export async function loadSettings(): Promise<Settings | null> {
 }
 
 function resultText(r: OkResult): string {
-  const parts = [r.message, r.apply && r.apply.message].filter(Boolean);
+  // N-5: an undone apply shows the files and the core's runtime apart (api.ts undoSummary)
+  const parts = [r.message, r.apply && r.apply.message, undoSummary(r)].filter(Boolean);
   return parts.join('；');
 }
 
@@ -87,7 +88,7 @@ export async function saveOptions(patch: Partial<Options>): Promise<boolean> {
   });
   if (!r?.ok) return false;
   const failed = applyFailed(r.apply);
-  toast(r.apply?.message || '已保存', failed ? 'error' : 'success');
+  toast(applyResultText(r, '已保存'), failed ? 'error' : 'success');
   return true;
 }
 

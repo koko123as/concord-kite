@@ -118,7 +118,9 @@ fn routing_mark(s: &str) -> f64 {
 }
 
 pub fn opt_get(lay: &Layout, k: &str) -> String {
-    read_text(&lay.options()).and_then(|t| kv_get(&t, k)).unwrap_or_default()
+    // API-5: a check-only generation for a=options reads the candidate options file
+    let f = std::env::var_os(CHECK_OPTIONS_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
+    read_text(&f.unwrap_or_else(|| lay.options())).and_then(|t| kv_get(&t, k)).unwrap_or_default()
 }
 
 fn meta_get(lay: &Layout, id: &str, k: &str) -> String {
@@ -640,6 +642,10 @@ fn is_exec(p: &Path) -> bool {
 /// them. Such a run records nothing for the live profile (mode.rs direct_for_gen, kite-bypass.txt
 /// is written only when missing); the profile itself goes to `out`.
 pub const CHECK_SETTINGS_ENV: &str = "CONCORD_GEN_CHECK_SETTINGS";
+
+/// API-5: the override/options file a check-only generation reads instead (a=options checks the
+/// options as its write would leave them, like settings)
+pub const CHECK_OPTIONS_ENV: &str = "CONCORD_GEN_CHECK_OPTIONS";
 
 pub fn check_settings() -> Option<PathBuf> {
     std::env::var_os(CHECK_SETTINGS_ENV).filter(|v| !v.is_empty()).map(PathBuf::from)

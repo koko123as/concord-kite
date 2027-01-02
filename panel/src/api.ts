@@ -52,34 +52,83 @@ function qs(q: Query): string {
  * script behind it (native/concordd/src/util.rs Limit) plus its 20 s wait for the state lock and
  * a margin. Reads answer at once.
  */
+/** util.rs Limit::Apply (APPLY_WORST_SECS: generation + two PUTs + a stop) */
+export const APPLY_LIMIT_SECS = 150;
+/** util.rs Limit::Recover (APPLY_RECOVER_SECS, NetProxy config_transaction.go:339 rollback budget
+ *  2×30 s + 2×10 s + 10 s): the runtime recovery after a settings / options apply that failed */
+export const RECOVER_LIMIT_SECS = 90;
+/** api.rs LOCK_WAIT: how long a request waits for the state lock before its 409 */
+export const LOCK_WAIT_SECS = 20;
+/** util.rs Limit::Download (one subscription / kite-cn download) */
+export const DOWNLOAD_LIMIT_SECS = 180;
+/** util.rs Limit::UpdateAll (`profile update-all`) */
+export const UPDATE_ALL_LIMIT_SECS = 300;
+/** util.rs Limit::Start (`service start` / `restart`) */
+export const START_LIMIT_SECS = 120;
+/** util.rs Limit::Stop (`service stop`) */
+export const STOP_LIMIT_SECS = 45;
+/** util.rs Limit::Quick (`service status` after a core op) */
+export const QUICK_LIMIT_SECS = 15;
+/** what the panel waits on top of the daemon's worst case */
+export const WAIT_MARGIN_SECS = 30;
+
+/** B2 (r12): the daemon's worst case per action, from its own limits (api.rs mode / profile_add /
+ *  profile_update / kitecn_update: the state lock, then the download, then `service apply` —
+ *  kitecn.rs update_now runs its reload under Limit::Apply too). api.rs
+ *  panel_waits_at_least_the_daemons_worst_case checks these against the Rust constants. */
+export const BACKEND_WORST_SECS = {
+  mode: LOCK_WAIT_SECS + APPLY_LIMIT_SECS,
+  profile_add: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS,
+  profile_update: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS,
+  profile_update_all: LOCK_WAIT_SECS + UPDATE_ALL_LIMIT_SECS + APPLY_LIMIT_SECS,
+  kitecn_update: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS,
+  // A1 (r12): a script saved with a remote address on the current profile: the script's download
+  // (profile.rs put-script, Limit::Download), the apply, the transaction's recovery
+  script_url: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
+  // the candidate check (APPLY), the apply, the recovery (R1-3)
+  settings: LOCK_WAIT_SECS + 2 * APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
+  // a profile edit of the current profile (yaml / rules / script without url) and the other POSTs
+  profile_edit: LOCK_WAIT_SECS + APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
+  // A3 (r12): core op=stop / start / restart, then `service status` when the core is gone
+  core_stop: LOCK_WAIT_SECS + STOP_LIMIT_SECS + QUICK_LIMIT_SECS,
+  core_start: LOCK_WAIT_SECS + START_LIMIT_SECS + QUICK_LIMIT_SECS,
+} as const;
+
 export function timeoutFor(a: string, q: Query = {}, post = false): number {
-  const s = (sec: number) => (sec + 30) * 1000;
+  const s = (sec: number) => (sec + WAIT_MARGIN_SECS) * 1000;
   switch (a) {
     case 'diag':
       return s(60);
     case 'ebpf_diag':
       return s(15);
     case 'mode':
-      return s(120 + 15);
+      return s(BACKEND_WORST_SECS.mode);
     case 'update':
       // op=module only starts the background job (202 at once, N-1); its end is read with
       // op=progress (upgradeModule below, UPGRADE_WAIT_MS)
       return q.op === 'module' ? s(20) : s(30);
     case 'profile_add':
-      return s(180 + 90);
+      return s(BACKEND_WORST_SECS.profile_add);
     case 'profile_update':
-      return q.id ? s(180 + 90) : s(300 + 90);
+      return q.id ? s(BACKEND_WORST_SECS.profile_update) : s(BACKEND_WORST_SECS.profile_update_all);
     case 'kitecn_update':
-      return s(180);
+      return s(BACKEND_WORST_SECS.kitecn_update);
     case 'core':
-      return q.op === 'stop' ? s(45) : s(120 + 15);
+      return q.op === 'stop' ? s(BACKEND_WORST_SECS.core_stop) : s(BACKEND_WORST_SECS.core_start);
     case 'settings':
-      return post ? s(120 + 90) : 20000;
+    case 'options':
+      // R1-3 (r12): the candidate check (APPLY), the apply, and the recovery when it failed
+      return post ? s(BACKEND_WORST_SECS.settings) : 20000;
+    case 'script':
+      // A1 (r12): with a remote address the script is downloaded first
+      if (post && q.url) return s(BACKEND_WORST_SECS.script_url);
+      return post ? s(BACKEND_WORST_SECS.profile_edit) : 20000;
     case 'groupicon':
       return s(20);
     default:
-      // profile_set / select / delete / yaml / rules / script / options / apply / revisions
-      return post ? s(60 + 90) : 20000;
+      // profile_set / select / delete / yaml / rules / script / apply / revisions (a profile edit
+      // of the current profile is a transaction too: its recovery after the apply)
+      return post ? s(BACKEND_WORST_SECS.profile_edit) : 20000;
   }
 }
 
@@ -218,6 +267,8 @@ export interface ApplyInfo {
   state: string;
   message: string;
 }
+/** N-5: how the core is after an apply that did not keep the change (api.rs Undo.runtime) */
+export type RuntimeState = 'unchanged' | 'restored' | 'failed' | 'unknown';
 export interface OkResult {
   ok: boolean;
   message?: string;
@@ -225,6 +276,11 @@ export interface OkResult {
   apply?: ApplyInfo;
   id?: string;
   changed?: string;
+  /** N-5: the files were put back (api.rs Undo; only when the apply did not keep the change) */
+  restored?: boolean;
+  /** N-5: the core's runtime after the put-back, apart from the files */
+  runtime?: RuntimeState;
+  runtime_error?: string;
 }
 export interface Status {
   running: boolean;
@@ -360,6 +416,34 @@ export interface UpdateCheck {
  *  (host/config.go:325-326 → rollbackConfigApply). BUG-2: it used to count as success. */
 export function applyFailed(a?: ApplyInfo): boolean {
   return !!a && !/^(OK|SAVED)$/.test(a.state);
+}
+
+const RUNTIME_ZH: Record<RuntimeState, string> = {
+  unchanged: '未受影响',
+  restored: '已按原设置恢复',
+  failed: '恢复失败',
+  unknown: '状态未知',
+};
+
+/** N-5: an apply that did not keep the change answers the files (`restored`) and the core's
+ *  runtime (`runtime`, `runtime_error`) apart (api.rs Txn::finish, NetProxy config_transaction.go
+ *  :361-400: 磁盘恢复 and 旧 runtime 恢复 each reported on its own). Shown as two parts, the files
+ *  first; '' for an answer without them (the change was kept). */
+export function undoSummary(r?: Pick<OkResult, 'restored' | 'runtime' | 'runtime_error'> | null): string {
+  if (!r || r.restored === undefined) return '';
+  const files = `设置文件：${r.restored ? '已还原' : '未能还原'}`;
+  if (!r.runtime) return files;
+  const rt = RUNTIME_ZH[r.runtime] || r.runtime;
+  const err = r.runtime_error && r.runtime !== 'unchanged' && r.runtime !== 'restored' ? `：${r.runtime_error}` : '';
+  return `${files} · 核心运行：${rt}${err}`;
+}
+
+/** The toast of a settings / options / profile-edit answer: the apply's message, and for an apply
+ *  that was undone the files and the runtime apart (N-5) */
+export function applyResultText(r: OkResult, fallback = ''): string {
+  const undo = undoSummary(r);
+  const main = r.apply?.message || r.message || fallback;
+  return undo ? `${main}（${undo}）` : main;
 }
 
 // ---------------------------------------------------------------- concordd (contract §11 / §12.3)

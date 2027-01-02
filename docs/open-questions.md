@@ -716,3 +716,82 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   download holds no state lock: apply meanwhile runs at once」；`kitecn::tests::one_download_at_a_time`、
   `reload_marker_compare_and_clear`；`updater::tests::plan_from_files`；金样 `tests/api/golden/update-module.{meta,body}`；
   `tests/panel/e2e.py`「module upgrade (background job) says it is applied」。
+
+## R1（r12）：应用事务里核心被强制终止后不再拉起：已定
+
+- 决定：`service apply` / `rollback` / `reload` 改配置期间，核心停止超时（STOP_TIMEOUT 10 s）后被 SIGKILL（强制终止），
+  或事务里 `restart` 的停止一步被强制终止时，concordd 写 `run/apply.phase = cleanup_failed` 与 `run/cleanup_failed`（本次开机的
+  boot_id）。之后：
+  1. API 的事务恢复（`api.rs` `runtime_fix` → `RuntimeFix::Forced`）只还原设置文件，**不** start、**不** re-apply；应答
+     `restored:true, runtime:"failed"`，`runtime_error` 为「核心在应用配置时被强制终止，无法确认入站及路由清理，自动恢复运行已暂停，请重启设备后重试」。
+  2. 同一次开机内任何 `service start`（面板启动、restart、重试）都被拒绝（`service.rs` `start` → `util::start_blocked`），
+     last_error 同上；重启设备后 `concordd boot`（`util::clean_stale_run`）删掉上次开机的标记。boot_id 缺失时按 NetProxy 视为同一次开机。
+     boot_id 读不到（标记内容为空，或当前开机读不到）时重启设备也不会自动清除（`util::cleanup_blocks`，与 NetProxy :363-368 相同）；
+     确认核心已退出、入站与路由已清理后，可手动 `rm /data/adb/concord/run/cleanup_failed` 解除（r12 bughunt C3，review §271）。
+  3. 事务外的手动 `service stop` 被强制终止只让这次停止失败（status 1，已有行为），不写标记，之后仍可启动——与 NetProxy 一致。
+  4. M1（review §271）：API 事务恢复里的 `service start`（`RuntimeFix::Start`）若启动失败、清理时不得不强制终止核心
+     （last_error 为「核心已强制终止…」），同样写上述标记（`util::mark_cleanup_failed`，与 `service apply` 共用），`runtime_error`
+     改为上面那句「…自动恢复运行已暂停，请重启设备后重试」，同一次开机之后的启动被拒绝（NetProxy `config_transaction.go`:390-394
+     `restoreRuntime` 返回 `ErrForcedTermination` → `markCleanupFailed`）。普通手动 `service start` 失败时的强制终止**不**写标记
+     （NetProxy `lifecycle.go`:604-616 `failServiceStart` 只终止、不 `markCleanupFailed`）。
+- NetProxy 引用（dfa0788 `src/netproxyd/internal/host/`）：`config_transaction.go`:332-335 `markCleanupFailed`（phase
+  cleanup_failed + BootID）、:341-349 `rollbackConfigApply`（`ErrForcedTermination`：只恢复磁盘，「内核被强制终止，自动恢复运行已暂停，
+  请重启设备后重试」，`config.unsafe_recovery`）、:363-368 `restoreConfigApply`（cleanup_failed 且同一 boot 或无 boot id →
+  `ErrForcedTermination`）；`lifecycle.go`:114-120 `startService` 先 `recoverConfigApply`（:118），所以同一次开机的启动也失败；
+  `lifecycle.go`:89-91 只有存在事务时 stop 的强制终止才 `markCleanupFailed`；:100-103 restart 停止失败不启动；
+  `lifecycle_process.go`:132 `ErrForcedTermination`、:134-157 `terminateService`。
+- 理由：被 SIGKILL 的核心来不及拆掉自己的 eBPF 程序、入站监听与路由，新核心在旁边起来会抢同样的端口和挂载点，结果不可预期；
+  NetProxy 用同样的文案要求重启设备。此前 `Txn::finish` 看到「之前在跑、现在没跑」就 `RuntimeFix::Start`，正好在强制终止后把核心拉了起来。
+- 单测：`api.rs` `forced_kill_is_never_started_again`、`recovery_start_killed_is_forced`（M1）；`util.rs`
+  `cleanup_marker_blocks_its_own_boot_only`、`cleanup_marker_is_phase_and_boot`（M1）；
+  `supervisor.rs` `forced_text_is_recognised`；集成 `tests/service.rs`（同 boot 标记拒绝启动且不起核心、旧 boot 标记照常启动）。
+
+## R1-3（r12）：应用事务各阶段的超时上限：已定
+
+- 决定：
+  - 停核心：STOP_TIMEOUT 10 s 后 SIGKILL（`supervisor::terminate`，既有），脚本内按 `APPLY_STOP_SECS` = 11 s 计；被强制终止的按 R1 处理（不再拉起）。
+  - 启动：就绪等待 `APPLY_READY_SECS` = 30 s（既有，`lifecycle.go`:23）。
+  - 应用：`Limit::Apply` = `APPLY_WORST_SECS` = 150 s（既有 API-3，脚本按 `CONCORDD_DEADLINE_MS` 自裁每一步）。
+  - 回滚（应用失败后的核心运行恢复）：新增 `Limit::Recover` = `APPLY_RECOVER_SECS` = 2×30 + 2×10 + 10 = 90 s，恢复里的 `service start`
+    和「按原设置重新应用」都在这个预算里跑（原来分别是 START 120 s 和又一整次 APPLY）。超时即终止脚本及其子进程，应答
+    `runtime:"failed"`、`runtime_error` =「启动超时（90 秒），已终止，未再次启动核心」/「重新应用原设置超时（90 秒），已终止，未再次启动核心」，
+    不重试、不再启动；重新应用里核心被强制终止（phase cleanup_failed）时按 R1 报「自动恢复运行已暂停」。
+  - 面板等待：`panel/src/api.ts` `timeoutFor` 的 settings / options 为 2×APPLY + RECOVER + 30 s，其余 POST 为 APPLY + 30 s（原来 210 s / 150 s，
+    比守护进程的上限短，会先于应答放弃）。
+  - B2：mode / profile_add / profile_update（单个、全部）/ kitecn_update 的面板等待由 `BACKEND_WORST_SECS`（锁等待 20 s + 下载
+    180 s 或 update-all 300 s + APPLY 150 s）+ 30 s 推出：200 / 380 / 380 / 500 / 380 s（原来 165 / 300 / 300 / 420 / 210 s，都短于后台最坏耗时）；
+    `api.rs` `panel_waits_at_least_the_daemons_worst_case` 断言面板常量与 Rust 上限一致、公式在用、等待 ≥ 后台最坏耗时。
+  - A1 / A3：`script` POST 带远程地址（当前配置）= 锁 20 + 下载 180 + APPLY 150 + RECOVER 90 = 440 s（原来 270 s）；`core` op=stop =
+    锁 20 + STOP 45 + QUICK 15 = 80 s（原来 75 s），start/restart = 20 + 120 + 15；settings/options 与其余配置编辑 POST 也计入锁等待。
+    全部进 `BACKEND_WORST_SECS`，测试逐项从面板常量求值并与 Rust 上限比较。
+- A2（r12）：`a=options` 的 IPV6 / SNIFFER / SUB_DNS 各自只收 ""、"0"、"1"（`api.rs` `options_bool`）；原来三者拼起来查每个字符，
+  `IPV6=11`、`SNIFFER=10` 能写进 override/options。单测 `options_switches_are_single_bits`，金样 `options-bad-v6-multi`、`options-bad-sniffer`（400 bad value，文件不变）。
+- NetProxy 引用（dfa0788 `src/netproxyd/internal/host/`）：`lifecycle.go`:23-24 `serviceReadyTimeout` 30 s / `serviceStopTimeout` 10 s；
+  `config_transaction.go`:337-340 `rollbackConfigApply` 用 `context.WithTimeout(..., 2*serviceReadyTimeout+2*serviceStopTimeout+10*time.Second)`，
+  「旧实例已受影响后，调用方取消也不能跳过有界恢复」；`lifecycle_process.go`:134-157 `terminateService`。
+- 理由：恢复阶段原来没有自己的上限（一次 120 s 的 start 或一整次 150 s 的 apply），状态锁可被占到请求自身预算的两倍以上；
+  NetProxy 给回滚一个固定的有界预算，超时就是失败，不会再追加一次启动。
+- 单测：`util.rs` `recover_limit_is_netproxys_rollback_budget`、`panel_waits_for_the_apply_and_recover_limits`；`api.rs`
+  `recovery_timeout_is_said_with_its_limit`。
+
+## N-5：面板把「文件已还原」和「核心运行状态」分开显示：已定（72cffc9 的 docs pending 补齐）
+
+- 接口约定（concordd `api.rs`）：`a=settings` / `a=options` / 当前配置的 yaml / rules / script 编辑走应用事务；应用没留下新设置时应答
+  200，除 `apply{state,message}` 外带 `restored:true`（文件已放回快照）与 `runtime`：`unchanged`（核心没被动过或之前没在跑）、
+  `restored`（已按原设置恢复运行）、`failed`（恢复失败，原因在 `runtime_error`；含 R1 强制终止后「自动恢复运行已暂停」与 R1-3 恢复超时）、
+  `unknown`（控制器无应答且没有时间重启，核心原样留着，`runtime_error` 说明）。文件放不回去时是 500，`error` 写「磁盘恢复失败」，
+  核心不动。写入本身失败（`Txn::write_failed`）是 500，`restored` 表示文件是否已放回。
+- last_error 前缀（`service.rs` `stopped_error`）：回退的配置也起不来监听器而把核心停掉时，`run/last_error` 以
+  `<what>失败，核心已停止：` 开头（what = 应用 / 回滚 / 重载），后接监听器错误，强制终止时再接一行强制终止文案。
+- 面板（`panel/src`）：
+  - `api.ts` `undoSummary` / `applyResultText`：提示条写「设置文件：已还原 · 核心运行：恢复失败：…」，文件与运行分两段；
+    `settings.ts`（设置、覆写）和 `pages/profiles.tsx` `applyToast`（配置编辑）都用它。
+  - `pages/dashboard.tsx` `errorTitle`：错误卡标题先看 last_error 前缀（「应用失败，核心已停止」等），再看强制终止（核心未运行时
+    「核心已强制终止」），再看监听器故障（「启动失败」），否则「上次错误」；`stoppedBadge`：核心未运行且是上述前缀或强制终止时状态徽章为
+    「已停止」，不再一律「启动失败」。
+- NetProxy 引用：dfa0788 `src/netproxyd/internal/host/config_transaction.go`:361-400 `restoreConfigApply`（磁盘恢复与旧 runtime
+  恢复分别失败、分别报告：「磁盘恢复失败」/「旧 runtime 恢复失败」），:341-349（强制终止：`partial`，`config.unsafe_recovery`）。
+- 理由：原面板只看 `apply.message`，文件已还原但核心没起来时和「什么都没改」看起来一样；错误卡把应用引起的停止叫「启动失败」，
+  用户会去查启动问题。
+- 单测：`api.rs` `undo_answer_keys`、`forced_kill_is_never_started_again`；`service.rs` `stopped_error_names_the_cause`；
+  面板 e2e（`tests/panel/e2e.py`）：last_error 前缀 → 错误卡标题「应用失败，核心已停止」；覆写应答 restored/runtime → 提示条两段。

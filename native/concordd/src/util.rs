@@ -234,6 +234,59 @@ pub fn clean_stale_run(p: &Paths) {
     if lock.exists() && !pid_matches(holder, &[self_exe(p).as_path()]) {
         let _ = fs::remove_dir_all(&lock);
     }
+    // R1 (r12): a core killed during a profile change blocks its start until the device reboots;
+    // the marker of an earlier boot goes
+    let cf = p.run.join(CLEANUP_FAILED_FILE);
+    if !cleanup_blocks(read_text(&cf).as_deref(), &now) {
+        let _ = fs::remove_file(&cf);
+    }
+}
+
+// ------------------------------------------------------------------ forced kill in a transaction (R1)
+// Decision (r12 R1): a core that had to be killed (SIGKILL after the stop timeout) while an apply,
+// a rollback or a reload changed its profile is not started again, neither by the transaction's
+// runtime recovery (api.rs RuntimeFix::Forced) nor by a later `service start`, until the device
+// has rebooted: run/cleanup_failed holds the boot it happened in.
+// NetProxy dfa0788: config_transaction.go:332-335 markCleanupFailed (phase cleanup_failed + boot
+// id), :341-349 rollbackConfigApply (ErrForcedTermination: the files restored, runtime recovery
+// paused, config.unsafe_recovery), :363-368 restoreConfigApply (cleanup_failed in the same boot,
+// or with no boot id to compare: ErrForcedTermination), lifecycle.go:114-120 startService
+// (recoverConfigApply first, :118, so a start in that boot fails too), lifecycle.go:100-103 (restart:
+// a failed stop starts nothing).
+// Reason: the killed core's inbounds, eBPF programs and routes may still be in place; a new core
+// started beside them takes the same ports and hooks (NetProxy ErrForcedTermination 「无法确认入站及路由
+// 清理，请重启设备后重试」). A forced stop outside a profile change (`service stop`) blocks nothing, as in
+// NetProxy (markCleanupFailed only with a transaction, lifecycle.go:89-91).
+
+/// run/cleanup_failed: the boot id of a forced kill during a profile change (R1)
+pub const CLEANUP_FAILED_FILE: &str = "cleanup_failed";
+
+/// R1: whether the marker (its content, None when absent) still blocks a start in boot `now`:
+/// the same boot, or no boot id on either side to tell (NetProxy restoreConfigApply :363-368)
+pub fn cleanup_blocks(marker: Option<&str>, now: &str) -> bool {
+    match marker {
+        None => false,
+        Some(b) => {
+            let b = b.trim();
+            b.is_empty() || now.is_empty() || b == now
+        }
+    }
+}
+
+/// R1 (r12): the core had to be killed while a profile change ran: run/apply.phase =
+/// cleanup_failed (the API's runtime recovery starts nothing, api.rs RuntimeFix::Forced) and
+/// run/cleanup_failed = this boot's id (`service start` is refused until the device reboots).
+/// Written by `service apply` (service.rs Svc::mark_cleanup_failed) and by the API's recovery
+/// start that had to kill the core (api.rs RuntimeFix::Start, M1). NetProxy
+/// config_transaction.go:332-335 markCleanupFailed (BootID + phase cleanup_failed)
+pub fn mark_cleanup_failed(p: &Paths) {
+    let _ = fs::write(p.run.join(crate::service::APPLY_PHASE_FILE), "cleanup_failed\n");
+    let _ = fs::write(p.run.join(CLEANUP_FAILED_FILE), format!("{}\n", boot_id()));
+}
+
+/// R1: `service start` is refused (run/cleanup_failed of this boot)
+pub fn start_blocked(p: &Paths) -> bool {
+    cleanup_blocks(read_text(&p.run.join(CLEANUP_FAILED_FILE)).as_deref(), &boot_id())
 }
 
 /// A socket of /proc/net/<files> bound to local port `port` in state `st` (the local-address
@@ -428,10 +481,14 @@ pub enum Limit {
     Download,
     /// `profile update-all` (one download per profile, one after the other)
     UpdateAll,
-    /// service apply / rollback (regenerate, override script, reload)
+    /// service apply / rollback (regenerate, override script, reload). API-3: the sum of its worst
+    /// steps ([`APPLY_WORST_SECS`]), not a guess
     Apply,
     /// service start / restart (waits for the core's listener)
     Start,
+    /// R1-3 (r12): the runtime recovery after an apply that did not keep the new settings (a start
+    /// or a re-apply on the restored files): [`APPLY_RECOVER_SECS`]
+    Recover,
     /// service stop (supervisor stop, kill -9 fallback, data plane down)
     Stop,
     /// quick reads (service status, pm)
@@ -447,8 +504,9 @@ impl Limit {
             Limit::Check => ("CHECK", 30),
             Limit::Download => ("DOWNLOAD", 180),
             Limit::UpdateAll => ("UPDATE_ALL", 300),
-            Limit::Apply => ("APPLY", 90),
+            Limit::Apply => ("APPLY", APPLY_WORST_SECS),
             Limit::Start => ("START", 120),
+            Limit::Recover => ("RECOVER", APPLY_RECOVER_SECS),
             Limit::Stop => ("STOP", 45),
             Limit::Quick => ("QUICK", 15),
             Limit::Icon => ("ICON", 20),
@@ -464,6 +522,50 @@ impl Limit {
     }
     pub fn dur(self) -> Duration {
         Duration::from_secs(self.secs())
+    }
+}
+
+/// API-3: the steps of `service apply` in its worst case, each at its own cap (NetProxy gives every
+/// lifecycle step its own timeout, host/lifecycle.go:23-24 serviceReadyTimeout 30 s /
+/// serviceStopTimeout 10 s, and the rollback its own budget, config_transaction.go:339):
+/// generation, the hot reload (PUT /configs, API_MAX_TIME 60 s), the put-back of the running
+/// profile (another PUT) and the stop of a core whose listeners still fail (STOP_TIMEOUT 10 s + 1 s),
+/// and a margin. The restart path (PUT with no answer, stop 11 s + 1 s + start with its 30 s
+/// ready wait) is shorter. Was 90 s, less than two PUTs.
+pub const APPLY_GEN_SECS: u64 = 15;
+pub const APPLY_PUT_SECS: u64 = 60;
+pub const APPLY_STOP_SECS: u64 = 11;
+pub const APPLY_READY_SECS: u64 = 30;
+pub const APPLY_WORST_SECS: u64 = APPLY_GEN_SECS + 2 * APPLY_PUT_SECS + APPLY_STOP_SECS + 4;
+
+/// R1-3 (r12): the whole runtime recovery after a failed apply (the rollback stage) has one budget:
+/// two ready waits, two stop timeouts and 10 s, NetProxy dfa0788 host/config_transaction.go:339
+/// rollbackConfigApply `2*serviceReadyTimeout+2*serviceStopTimeout+10*time.Second` (lifecycle.go
+/// :23-24: 30 s / 10 s) = 90 s. Was a second open-ended `service start` (START 120 s) or a whole
+/// second apply (APPLY). A recovery that runs out of it is killed and reported; nothing starts
+/// the core after it (R1-1).
+pub const APPLY_RECOVER_SECS: u64 = 2 * APPLY_READY_SECS + 2 * (APPLY_STOP_SECS - 1) + 10;
+
+/// API-3: the end of the time limit a script runs under (unix ms), set by the daemon on every
+/// script it starts; a step inside the script takes at most what is left of it
+pub const DEADLINE_ENV: &str = "CONCORDD_DEADLINE_MS";
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+/// What is left of this process's deadline (DEADLINE_ENV); None without one (run by hand)
+pub fn deadline_left() -> Option<Duration> {
+    let end: u128 = std::env::var(DEADLINE_ENV).ok()?.trim().parse().ok()?;
+    Some(Duration::from_millis(end.saturating_sub(now_ms()).min(u64::MAX as u128) as u64))
+}
+
+/// API-3: the time a step may take: its own cap, at most what is left of the deadline less
+/// `reserve` (what must still run after it), and never under 1 s
+pub fn step_cap(want: Duration, left: Option<Duration>, reserve: Duration) -> Duration {
+    match left {
+        Some(l) => want.min(l.saturating_sub(reserve)).max(Duration::from_secs(1)),
+        None => want,
     }
 }
 
@@ -521,6 +623,9 @@ fn run_child<S: AsRef<OsStr>>(
     } else {
         c.env_remove("CONCORD_LOCKED");
     }
+    // API-3: the script learns its own deadline (what it starts itself inherits it); always this
+    // run's, never one the daemon may have inherited from the script that started it
+    c.env(DEADLINE_ENV, (now_ms() + limit.dur().as_millis()).to_string());
     let o = run_limited(c, stdin, limit.dur());
     if o.timed_out {
         log(p, "concordd", &format!("{what} {} timed out after {} s, killed", arg_line(args), limit.secs()));
@@ -670,6 +775,55 @@ pub fn protect_pid(pid: u32) {
 mod tests {
     use super::*;
 
+    // R1 (r12): a forced kill during a profile change blocks the start in its own boot only
+    // (NetProxy config_transaction.go:363-368)
+    #[test]
+    fn cleanup_marker_blocks_its_own_boot_only() {
+        assert!(!cleanup_blocks(None, "b1"));
+        assert!(cleanup_blocks(Some("b1\n"), "b1"));
+        assert!(!cleanup_blocks(Some("b1\n"), "b2"));
+        // no boot id to compare: blocked, as NetProxy
+        assert!(cleanup_blocks(Some(""), "b1"));
+        assert!(cleanup_blocks(Some("b1"), ""));
+    }
+
+    // API-3: a step takes its own cap, at most what is left less what must still run after it
+    #[test]
+    fn step_cap_keeps_to_the_deadline() {
+        let s = Duration::from_secs;
+        assert_eq!(step_cap(s(60), None, s(20)), s(60));
+        assert_eq!(step_cap(s(60), Some(s(200)), s(20)), s(60));
+        assert_eq!(step_cap(s(60), Some(s(50)), s(20)), s(30));
+        assert_eq!(step_cap(s(60), Some(s(10)), s(20)), s(1));
+    }
+
+    // R1-3 (r12): the recovery budget is NetProxy's rollback budget (config_transaction.go:339,
+    // 2×30 s + 2×10 s + 10 s), and its stop timeout is the supervisor's
+    #[test]
+    fn recover_limit_is_netproxys_rollback_budget() {
+        assert_eq!(APPLY_RECOVER_SECS, 90);
+        assert_eq!(Limit::Recover.secs(), 90);
+        assert_eq!(APPLY_READY_SECS, 30);
+        assert_eq!(APPLY_STOP_SECS - 1, crate::supervisor::STOP_TIMEOUT.as_secs());
+    }
+
+    // R1-3 (r12): the panel waits at least the daemon's limits (panel/src/api.ts timeoutFor)
+    #[test]
+    fn panel_waits_for_the_apply_and_recover_limits() {
+        let ts = include_str!("../../../panel/src/api.ts");
+        assert!(ts.contains(&format!("export const APPLY_LIMIT_SECS = {APPLY_WORST_SECS};")));
+        assert!(ts.contains(&format!("export const RECOVER_LIMIT_SECS = {APPLY_RECOVER_SECS};")));
+    }
+
+    // API-3: the apply limit is the sum of its worst steps (two PUTs + generation + a stop), and
+    // the restart path fits in it too
+    #[test]
+    fn apply_limit_covers_the_worst_steps() {
+        assert!(Limit::Apply.secs() >= APPLY_GEN_SECS + 2 * APPLY_PUT_SECS + APPLY_STOP_SECS);
+        assert!(Limit::Apply.secs() >= APPLY_GEN_SECS + APPLY_PUT_SECS + APPLY_STOP_SECS + 1 + APPLY_READY_SECS);
+        assert_eq!(APPLY_STOP_SECS, crate::supervisor::STOP_TIMEOUT.as_secs() + 1);
+    }
+
     #[test]
     fn json_escapes_like_json_str() {
         assert_eq!(json_str("a\"b\\c\td"), "\"a\\\"b\\\\c\\td\"");
@@ -783,6 +937,25 @@ mod pid_tests {
             clean_stale_run(&p);
             assert!(core.exists());
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // R1 / M1 (r12): the marker that both `service apply` and the API's recovery start write
+    // (NetProxy config_transaction.go:332-335 markCleanupFailed: phase cleanup_failed + boot id;
+    // :363-368 the same boot is refused; :390-394 a recovery that had to kill the core marks it)
+    #[test]
+    fn cleanup_marker_is_phase_and_boot() {
+        let d = tmp("cleanup");
+        let p = Paths::at(d.clone(), |_, v| PathBuf::from(v));
+        fs::create_dir_all(&p.run).unwrap();
+        assert!(!start_blocked(&p));
+        mark_cleanup_failed(&p);
+        assert_eq!(read_text(&p.run.join(crate::service::APPLY_PHASE_FILE)).unwrap(), "cleanup_failed\n");
+        assert_eq!(read_text(&p.run.join(CLEANUP_FAILED_FILE)).unwrap(), format!("{}\n", boot_id()));
+        // this boot (or no boot id at all): the start is refused, and the boot clean-up keeps it
+        assert!(start_blocked(&p));
+        clean_stale_run(&p);
+        assert!(p.run.join(CLEANUP_FAILED_FILE).exists());
         let _ = fs::remove_dir_all(&d);
     }
 
