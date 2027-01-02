@@ -209,7 +209,7 @@ export function Access() {
         <p class="counter" style={{ padding: '0 4px' }}>
           {mode === 'proxy' ? '只有选中的应用走代理' : '选中的应用不走代理，其余都走代理'} · 已选 {curPkgs.size} 个
         </p>
-        <SearchField value={q} onInput={setQ} placeholder="搜索应用名或包名" />
+        <SearchField value={q} onInput={setQ} placeholder="搜索包名" />
       </div>
       <Section>
         <ListItem icon="filter" title="显示系统应用" onClick={() => setShowSys(!showSys)} trailing={<Switch value={showSys} />} />
