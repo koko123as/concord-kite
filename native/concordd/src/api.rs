@@ -837,7 +837,7 @@ fn apps(p: &Paths) -> String {
     let sys: std::collections::HashSet<String> =
         cat(&sp).lines().map(|l| l.split_whitespace().next().unwrap_or("").to_string()).collect();
     let list_read = read_text(&p.pkg_list);
-    let list_ok = list_read.is_ok();
+    let list_ok = list_read.is_some();
     let list = list_read.unwrap_or_default();
     // Android users besides the main one (work profile, app clones): the per-user selection
     // (`user:package` entries) needs to know which of them have each app
