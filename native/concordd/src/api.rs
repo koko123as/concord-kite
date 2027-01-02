@@ -4,7 +4,7 @@
 //! that start / stop / apply run `concordd service ...` as a child process, under the state lock;
 //! module updates are update.rs, the kite-cn refresh kitecn.rs.
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::http::{percent_decode, Request, Response};
@@ -297,20 +297,41 @@ impl Undo {
 
 impl Txn {
     fn begin(c: &Ctx, files: &[&Path]) -> Result<Txn, Response> {
+        Txn::of(files, c.running())
+            .map_err(|(n, e)| fail(&format!("无法读取当前的 {n}（{e}），本次修改未应用"), "500 Internal Server Error"))
+    }
+
+    /// the snapshots of `files` (N-4: a read error other than NotFound is the file's name and
+    /// the error, nothing is written then)
+    fn of(files: &[&Path], was_running: bool) -> Result<Txn, (String, std::io::Error)> {
         let mut snaps = Vec::new();
         for f in files {
             match snapshot(f) {
                 Ok(b) => snaps.push((f.to_path_buf(), b)),
-                Err(e) => {
-                    let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    return Err(fail(
-                        &format!("无法读取当前的 {n}（{e}），本次修改未应用"),
-                        "500 Internal Server Error",
-                    ));
-                }
+                Err(e) => return Err((file_name(f), e)),
             }
         }
-        Ok(Txn { snaps, was_running: c.running() })
+        Ok(Txn { snaps, was_running })
+    }
+
+    /// fix14-2 #2 / #6: a write inside the transaction failed (the first of several files, or a
+    /// key half way through a settings write): every file goes back to its snapshot and the answer
+    /// is a 500 that says whether they did (`restored`). Nothing is applied. NetProxy host/config.go
+    /// :280-282 (the rename of the candidate fails → rollbackConfigApply) and :170-182 (a candidate
+    /// write error is the answer, never ignored)
+    fn write_failed(&self, what: &str, e: &dyn std::fmt::Display) -> Response {
+        let (restored, back) = match self.restore_disk() {
+            Ok(()) => (true, "，已恢复原设置（本次修改未保存）".to_string()),
+            Err(re) => (false, format!("，且恢复原设置失败：{re}")),
+        };
+        json(
+            "500 Internal Server Error",
+            format!(
+                "{{\"ok\":false,\"error\":{},\"detail\":{},\"restored\":{restored}}}",
+                json_str(&format!("写入 {what} 失败{back}")),
+                json_str(&e.to_string())
+            ),
+        )
     }
 
     /// every file back to its snapshot; the failures, joined
@@ -318,11 +339,7 @@ impl Txn {
         let errs: Vec<String> = self
             .snaps
             .iter()
-            .filter_map(|(p, b)| {
-                restore_file(p, b.as_deref()).err().map(|e| {
-                    format!("{}：{e}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
-                })
-            })
+            .filter_map(|(p, b)| restore_file(p, b.as_deref()).err().map(|e| format!("{}：{e}", file_name(p))))
             .collect();
         if errs.is_empty() {
             Ok(())
@@ -398,6 +415,19 @@ impl Txn {
                 runtime_error: e,
             },
         }))
+    }
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// the answer of an apply inside a transaction: the apply alone when it kept the change, else
+/// what was undone (message, restored, runtime) and the apply
+fn undo_extra(undo: Option<Undo>, a: &Applied) -> String {
+    match undo {
+        Some(u) => format!("\"message\":{},{},{}", json_str(&u.message), u.json(), a.json()),
+        None => a.json(),
     }
 }
 
@@ -702,13 +732,46 @@ fn profile_set(c: &Ctx) -> R {
     Ok(ok(""))
 }
 
+/// fix14-2 #2: the files of profile `dir` a put-yaml / put-rules / put-script writes (put-yaml
+/// also copies config.yaml to config.bak and stamps meta; put-script with a URL writes script_url
+/// then downloads script.js)
+fn profile_files(dir: &Path, op: &str) -> Vec<PathBuf> {
+    let names: &[&str] = match op {
+        "put-yaml" => &["config.yaml", "config.bak", "meta"],
+        "put-rules" => &["rules"],
+        "put-script" => &["script.js", "script_url"],
+        _ => &[],
+    };
+    names.iter().map(|n| dir.join(n)).collect()
+}
+
+/// a=profile_yaml / rules / script POST. fix14-2 #2: an edit of the profile the core runs is the
+/// same transaction as a=settings / a=options: the files it writes are snapshotted first, put back
+/// when the write stops half way or the apply does not keep it (REJECTED / ERROR / a timeout before
+/// the core took it), with the runtime as [`Txn::finish`] says. NetProxy host/config.go:254-257
+/// (beginConfigApply before any write), :325-326 (an apply error → rollbackConfigApply),
+/// config_transaction.go:361-400 (disk first, then the runtime). An edit of another profile is not
+/// applied and stays a plain write, as before.
 fn post_then_apply(c: &Ctx, args: &[&str]) -> R {
     let _g = lock!(c);
-    c.profiles(args, Some(&c.req.body))?;
-    if current_id(c.p) == c.id {
-        return Ok(ok(&c.apply_json()));
+    if !(valid_id(&c.id) && current_id(c.p) == c.id) {
+        c.profiles(args, Some(&c.req.body))?;
+        return Ok(ok(""));
     }
-    Ok(ok(""))
+    let files = profile_files(&c.p.prof.join(&c.id), args.first().copied().unwrap_or(""));
+    let refs: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+    let txn = Txn::begin(c, &refs)?;
+    if let Err(r) = c.profiles(args, Some(&c.req.body)) {
+        // a write that stopped half way (put-yaml: config.bak copied, config.yaml not written)
+        if let Err(e) = txn.restore_disk() {
+            crate::util::log(c.p, "concordd", &format!("profile write failed and the files were not put back: {e}"));
+            return Err(fail(&format!("写入配置失败，且恢复原文件失败：{e}"), "500 Internal Server Error"));
+        }
+        return Err(r);
+    }
+    let mut a = c.apply_run();
+    let undo = txn.finish(c, &mut a)?;
+    Ok(ok(&undo_extra(undo, &a)))
 }
 
 fn profile_yaml(c: &Ctx) -> R {
@@ -763,7 +826,6 @@ fn options(c: &Ctx) -> R {
     let of = c.p.ovr.join("options");
     if c.req.method == "POST" {
         let _g = lock!(c);
-        let _ = fs::create_dir_all(&c.p.ovr);
         let b = c.body_text().replace('\r', "");
         let field = |k: &str| -> String {
             b.lines()
@@ -798,19 +860,21 @@ fn options(c: &Ctx) -> R {
         if sd_changes || read_text(&of).as_deref() != Some(body.as_str()) {
             check_before_save(c, &sp, &sd_line, Some(&body))?;
         }
-        let written = crate::util::write_atomic(&of, body.as_bytes(), 0o600).is_ok()
-            && (!sd_changes || ini_set(&sp, "SUB_DNS", &sd).is_ok());
-        if !written {
-            let back = if txn.restore_disk().is_ok() { "，已恢复原设置" } else { "，且恢复原设置失败" };
-            return Err(fail(&format!("写入覆写选项失败{back}"), "500 Internal Server Error"));
+        // fix14-2 #2: each write's error is the answer (500, both files put back, nothing applied);
+        // override/ itself was created with its error ignored before
+        if let Err(e) =
+            fs::create_dir_all(&c.p.ovr).and_then(|()| crate::util::write_atomic(&of, body.as_bytes(), 0o600))
+        {
+            return Err(txn.write_failed("覆写选项 override/options", &e));
+        }
+        if sd_changes {
+            if let Err(e) = ini_set(&sp, "SUB_DNS", &sd) {
+                return Err(txn.write_failed("settings.ini（SUB_DNS）", &e));
+            }
         }
         let mut a = c.apply_run();
         let undo = txn.finish(c, &mut a)?;
-        let extra = match undo {
-            Some(u) => format!("\"message\":{},{},{}", json_str(&u.message), u.json(), a.json()),
-            None => a.json(),
-        };
-        return Ok(ok(&extra));
+        return Ok(ok(&undo_extra(undo, &a)));
     }
     let o = read_text(&of).unwrap_or_default();
     let g = |k: &str| kv_get(&o, k).unwrap_or_default();
@@ -911,10 +975,10 @@ fn settings(c: &Ctx) -> R {
         if now.raw(k).is_some() && now.get(k) == *v {
             continue;
         }
-        if ini_set(&sp, k, v).is_err() {
-            // the keys written before this one go back too
-            let back = if txn.restore_disk().is_ok() { "，已恢复原设置" } else { "，且恢复原设置失败" };
-            return Err(fail(&format!("写入 settings.ini 失败{back}"), "500 Internal Server Error"));
+        if let Err(e) = ini_set(&sp, k, v) {
+            // fix14-2 #6: the keys written before this one go back too (the before snapshot), a
+            // 500 that says whether they did; nothing is applied
+            return Err(txn.write_failed(&format!("settings.ini（{k}）"), &e));
         }
         changed.push(k.clone());
         regen |= d.regen;
@@ -1542,6 +1606,76 @@ mod tests {
         assert!(!sp.exists());
         restore_file(&sp, None).unwrap();
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn write_failed_puts_every_file_back() {
+        // fix14-2 #2 / #6 (NetProxy host/config.go:280-282: a failed write rolls the transaction
+        // back): options writes override/options then SUB_DNS, settings key after key; a write
+        // that fails half way puts back the ones before it and answers 500 with restored
+        let d = std::env::temp_dir().join(format!("concordd-fx2-wf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let (sp, of) = (d.join("settings.ini"), d.join("options"));
+        let ini0 = b"SUB_UA=\"a\"\nAUTO_START=\"1\"\n".to_vec();
+        fs::write(&sp, &ini0).unwrap();
+        // override/options did not exist before the write: it is removed again
+        let txn = Txn::of(&[of.as_path(), sp.as_path()], false).unwrap();
+        crate::util::write_atomic(&of, b"LOG_LEVEL=debug\n", 0o600).unwrap();
+        ini_set(&sp, "SUB_UA", "b").unwrap();
+        // the next key cannot be written (its temporary file is taken by a directory)
+        let tmp = sp.with_extension("tmp.concordd");
+        fs::create_dir_all(&tmp).unwrap();
+        let e = ini_set(&sp, "AUTO_START", "0").unwrap_err();
+        fs::remove_dir_all(&tmp).unwrap();
+        let r = txn.write_failed("settings.ini（AUTO_START）", &e);
+        assert_eq!(r.status, "500 Internal Server Error");
+        let b = String::from_utf8(r.body).unwrap();
+        assert!(b.contains("\"restored\":true"), "{b}");
+        assert!(b.contains("写入 settings.ini（AUTO_START） 失败，已恢复原设置"), "{b}");
+        assert_eq!(fs::read(&sp).unwrap(), ini0);
+        assert!(!of.exists());
+        // the put-back itself fails: restored false, and it says why
+        let txn = Txn::of(&[sp.as_path()], false).unwrap();
+        ini_set(&sp, "SUB_UA", "c").unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        let r = txn.write_failed("settings.ini（SUB_UA）", &"x");
+        fs::remove_dir_all(&tmp).unwrap();
+        let b = String::from_utf8(r.body).unwrap();
+        assert!(b.contains("\"restored\":false") && b.contains("且恢复原设置失败"), "{b}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn profile_edit_files_and_undo_answer() {
+        // fix14-2 #2: post_then_apply snapshots what each put writes (NetProxy config.go:254-257:
+        // the snapshots before any write)
+        let d = Path::new("/p/id1");
+        assert_eq!(profile_files(d, "put-yaml"), vec![d.join("config.yaml"), d.join("config.bak"), d.join("meta")]);
+        assert_eq!(profile_files(d, "put-rules"), vec![d.join("rules")]);
+        assert_eq!(profile_files(d, "put-script"), vec![d.join("script.js"), d.join("script_url")]);
+        assert!(profile_files(d, "select").is_empty());
+        // a rejected apply: the rules file back to what it held
+        let t = std::env::temp_dir().join(format!("concordd-fx2-pf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        fs::create_dir_all(&t).unwrap();
+        fs::write(t.join("rules"), b"DOMAIN,a,DIRECT\n").unwrap();
+        let files = profile_files(&t, "put-rules");
+        let refs: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let txn = Txn::of(&refs, false).unwrap();
+        fs::write(t.join("rules"), b"DOMAIN,b,DIRECT\n").unwrap();
+        txn.restore_disk().unwrap();
+        assert_eq!(fs::read(t.join("rules")).unwrap(), b"DOMAIN,a,DIRECT\n");
+        let _ = fs::remove_dir_all(&t);
+        // the answer: the apply alone when kept, else message + restored + runtime + apply
+        let a = applied("OK", false, "committed");
+        assert_eq!(undo_extra(None, &a), a.json());
+        let u = Undo { message: "m2".into(), runtime: "unchanged", runtime_error: String::new() };
+        let r = applied("REJECTED", false, "untouched");
+        assert_eq!(
+            undo_extra(Some(u), &r),
+            format!("\"message\":\"m2\",\"restored\":true,\"runtime\":\"unchanged\",{}", r.json())
+        );
     }
 
     #[test]

@@ -719,6 +719,19 @@ esac
     a.post(&mut c, "rules-post", &q("a=rules&id=pb"), "DOMAIN,x.example,DIRECT\n# comment\njunk");
     let rules = read(d.join("profiles/pb/rules"));
     c.check(rules.trim_end_matches('\n') == "DOMAIN,x.example,DIRECT", "rules: stored", format!("rules: {rules}"));
+    if daemon {
+        // fix14-2 #2 (NetProxy host/config.go:325-326 → config_transaction.go:361-400): an edit of
+        // the current profile whose apply is REJECTED puts the file back, like a=settings
+        let rules0 = read(d.join("profiles/pb/rules"));
+        write(t.join("apply.reject"), "");
+        a.post(&mut c, "rules-post-rejected", &q("a=rules&id=pb"), "DOMAIN,y.example,DIRECT");
+        let _ = std::fs::remove_file(t.join("apply.reject"));
+        c.check(
+            read(d.join("profiles/pb/rules")) == rules0,
+            "rules: fix14-2 #2 rejected apply restores the rules file",
+            format!("rules: kept {}", read(d.join("profiles/pb/rules"))),
+        );
+    }
     a.post(&mut c, "profile-yaml-bad", &q("a=profile_yaml&id=pb"), "hello: world");
     a.req(
         &mut c,
