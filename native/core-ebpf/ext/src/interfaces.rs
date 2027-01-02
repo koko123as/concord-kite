@@ -6,7 +6,9 @@
 //! path (`networkManager.NetworkMonitor() == nil`): the listener's own rtnetlink monitor and a
 //! default-interface monitor over `core_ebpf_probe::default_iface`. The coordinated network change
 //! (`InterfaceUpdated`) is the core's `EngineHooks::subscribe_network_change` callback, called after
-//! `Engine::reset_network` closed the old generation's connections (0002).
+//! `Engine::reset_network` closed the old generation's connections (0002); on Linux/Android the
+//! listener itself asks for that reset when its default interface changes ([`crate::network_reset`],
+//! DP-1), on the monitor pair this monitor registers on.
 //!
 //! [`Interfaces`] is what `lifecycleAccess` guards for the loop: the interface state and the data
 //! plane slots, which stay empty until the TC data plane (b.2) and the shared packet-rewrite data
@@ -382,26 +384,30 @@ impl TcInterfaceMonitor {
     /// rule sets: each round retries a failed one (`interface_reconcile.go:95-96`); their own worker
     /// wakes the loop through `notify` (inbound_policy.go:158). `policy_warnings` is the inbound's
     /// one limiter (inbound.go:106), the one the rule sets' host warns through (review §42 ②).
+    ///
+    /// DP-1: `shared` is the listener's started network / default-interface monitor pair
+    /// (`StartState::listener_network`), the one the network reset is armed
+    /// on; this monitor registers on it and unregisters on stop, the listener closes it.
     pub fn start(
         interfaces: SharedInterfaces,
         deps: &ListenerDeps,
+        shared: (Arc<NetworkUpdateMonitor>, Arc<DefaultInterfaceMonitor>),
         rule_sets: Option<BypassRuleSets<RuleSetHost>>,
         policy_warnings: Arc<WarningLimiter>,
         notify: NotifySlot,
     ) -> Result<Self, String> {
-        let android = core_ebpf_probe::default_iface::is_android();
-        let network = NetworkUpdateMonitor::new(android, monitor_log())
-            .map_err(|e| format!("create TC eBPF network monitor: {e}"))?;
-        let default = DefaultInterfaceMonitor::new(Arc::new(default_lookup), monitor_log());
+        let (network, default) = shared;
         let (drift, history) = {
             let i = lock(&interfaces);
             (interface_drift_check_interval(i.tc.is_some(), i.shared.is_some()), i.state.history.clone())
         };
         let channel = LoopChannel::new(drift);
         let monitor = Arc::new(InterfaceMonitor::default());
-        // the default monitor's first synchronous check (monitor_shared.go:70) happens in start()
-        // below; the state starts from the current default like upstream's line 196
-        monitor.activate(channel.clone(), None);
+        // the shared default monitor ran its first synchronous check (monitor_shared.go:70) when
+        // the listener started it; the state starts from the current default like upstream's
+        // line 196, and later changes reach the callback below
+        let current = default.default_interface();
+        monitor.activate(channel.clone(), current.as_ref().map(|i| i.name.as_str()));
         let network_cb = {
             let m = monitor.clone();
             network.register(Arc::new(move || m.notify_update()))
@@ -489,12 +495,6 @@ impl TcInterfaceMonitor {
             }))
         };
         this.network_change = Some(sub);
-        if let Err(e) = network.start() {
-            let stop = this.stop().err();
-            return Err(join(format!("start TC eBPF network monitor: {e}"), stop));
-        }
-        // the first synchronous check emits the current default to the callback above
-        default.start(network.as_ref());
         monitor.notify_update();
         Ok(this)
     }
@@ -514,18 +514,12 @@ impl TcInterfaceMonitor {
         self.network.unregister(self.callbacks.0);
         self.default.unregister(self.callbacks.1);
         self.channel.cancel();
-        self.default.close(self.network.as_ref());
-        let close = self.network.close().err().map(|e| e.to_string());
+        // DP-1: the pair is the listener's (StartState::stop_network closes it)
         if let Some(t) = self.loop_thread.take() {
             let _ = t.join();
         }
-        close.map_or(Ok(()), Err)
+        Ok(())
     }
-}
-
-/// `E.Errors(a, b)`
-fn join(a: String, b: Option<String>) -> String {
-    core_ebpf_runtime_core::cleanup::join_errors([Some(a), b]).map(String::from).unwrap_or_default()
 }
 
 impl Drop for TcInterfaceMonitor {

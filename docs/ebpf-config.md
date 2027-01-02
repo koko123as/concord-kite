@@ -308,7 +308,7 @@ local:
 | `Start(StageInitialize)` | `ExternalListener::initialize`：claim self-bypass → 重试登记的遗留 → 回收重定向路由 / route_localnet → UDP NAT → 选重定向前缀 → startSelfBypass（失败退回 cookie 注册，只记 Debug） |
 | `Start(StageStart)` → `startInbound` | `ExternalListener::start`：20 步照 `lifecycle_start.go`；失败 = `combineStartError(err, cleanupStartFailure())` |
 | `Close` | `ExternalListener::close`：`retainForRetry` → `closeResources`（固定顺序与屏障，任一后端仍在就不拆重定向路由与 self-bypass）→ 无保留才 `releaseRetained` |
-| `NetworkManager` 切网 → `InterfaceUpdated` | engine hooks：`Engine::reset_network` 关完连接之后回调 listener 的 `interface_updated`（唯一清流边界） |
+| `NetworkManager` 切网 → `InterfaceUpdated` | engine hooks：`Engine::reset_network` 关完连接之后回调 listener 的 `interface_updated`（唯一清流边界）；Linux/Android 上由 listener 级默认接口监视器在默认接口真变时调 `EngineHooks::reset_network`（启动首检不调，ext `network_reset`，DP-1） |
 | `router.RuleSet` | engine hooks：provider 快照 + 更新回调（`RouteRuleStatusSource` / 规则快照 / 模式不需要：预匹配对 concord 恒为空前缀，§8） |
 | `NetworkManager.EBPFSelfBypass` / dialer 注册 | socket 注册钩子：concord 自建 socket（出站 TCP / UDP、DNS 上游、入站监听、TProxy 回包、控制器、ICMP 等）创建后注册 cookie，关闭 / 拨号失败时注销 |
 | `router.NeedFindProcess` / ProcessInfo | engine hooks：concord `find-process-mode` 与规则里 PROCESS-* / UID 条件 → `need_find_process`；连接元数据带进程信息 |

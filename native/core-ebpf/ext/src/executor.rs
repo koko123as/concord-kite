@@ -33,7 +33,7 @@ use core_ebpf_selfbypass::process_tracker::{
 };
 use core_ebpf_tc::bypass_host::{NotifySlot, RuleSetHost};
 use core_ebpf_tc::destination_backend::rule_set_backend_provider;
-use core_ebpf_tc::rtnl_monitor::DefaultInterfaceMonitor;
+use core_ebpf_tc::rtnl_monitor::{DefaultInterfaceMonitor, NetworkUpdateMonitor};
 
 use crate::android::{android_users, PackagesList};
 use crate::interfaces::{
@@ -70,6 +70,14 @@ pub struct StartState {
     /// `networkManager.InterfaceMonitor()`, which concord does not have): created on first use and
     /// kept for the listener's life, so a failed check keeps the last default (review O3).
     default_interface: Option<Arc<DefaultInterfaceMonitor>>,
+    /// DP-1: the network monitor the default-interface monitor above runs on once started
+    /// (`StartState::listener_network`): one pair per listener, shared by the TC interface
+    /// monitor and the network reset (sing-box's `NetworkManager` owns one pair per box,
+    /// route/network.go:132-153).
+    network_monitor: Option<Arc<NetworkUpdateMonitor>>,
+    /// DP-1: the engine reset armed on the pair once the inbound started
+    /// ([`crate::network_reset`]).
+    network_reset: Option<crate::network_reset::NetworkReset>,
     /// `i.tcListeners` (L2–L10).
     pub tc_listeners: crate::tc_dataplane::TcListeners,
     /// `i.tcNamespace`
@@ -530,9 +538,11 @@ impl EbpfExecutor<'_> {
     fn start_tc_interface_monitor(&mut self, resources: &mut Resources) -> Result<(), String> {
         let interfaces = self.interfaces();
         let rule_sets = self.state.workers.lock().unwrap_or_else(|e| e.into_inner()).bypass.clone();
+        let shared = self.state.listener_network("TC eBPF network monitor")?;
         let monitor = TcInterfaceMonitor::start(
             interfaces,
             self.deps,
+            shared,
             rule_sets,
             self.state.policy_warnings.clone(),
             self.state.notify.clone(),
@@ -979,6 +989,63 @@ impl StartState {
             .default_interface
             .get_or_insert_with(|| DefaultInterfaceMonitor::new(Arc::new(default_lookup), monitor_log()));
         core_ebpf_tc::rtnl_monitor::current_default_interface_name(monitor)
+    }
+
+    /// DP-1: the listener's network monitor and default-interface monitor, started on first use
+    /// and kept until `StartState::stop_network` (sing-box route/network.go:132-153 creates the
+    /// pair, :176-206 starts it; the default monitor's `start` runs its first check). `what`
+    /// names the monitor in the errors (`create {what}: …`).
+    pub(crate) fn listener_network(
+        &mut self,
+        what: &str,
+    ) -> Result<(Arc<NetworkUpdateMonitor>, Arc<DefaultInterfaceMonitor>), String> {
+        let default = self
+            .default_interface
+            .get_or_insert_with(|| DefaultInterfaceMonitor::new(Arc::new(default_lookup), monitor_log()))
+            .clone();
+        if let Some(network) = &self.network_monitor {
+            return Ok((network.clone(), default));
+        }
+        let android = core_ebpf_probe::default_iface::is_android();
+        let network = NetworkUpdateMonitor::new(android, monitor_log()).map_err(|e| format!("create {what}: {e}"))?;
+        network.start().map_err(|e| format!("start {what}: {e}"))?;
+        default.start(network.as_ref());
+        self.network_monitor = Some(network.clone());
+        Ok((network, default))
+    }
+
+    /// DP-1: arms the engine's network reset on the listener's default-interface monitor once
+    /// the inbound runs ([`crate::network_reset`]). A listener without a TC interface monitor
+    /// starts the pair here; when it cannot (no rtnetlink), the listener runs without the reset
+    /// as before and says so.
+    pub(crate) fn arm_network_reset(&mut self, engine: Arc<dyn concord_common::ext::EngineHooks>) {
+        if self.network_reset.is_some() {
+            return;
+        }
+        match self.listener_network("eBPF network monitor") {
+            Ok((_, default)) => {
+                let reset = crate::network_reset::engine_reset(engine);
+                self.network_reset = Some(crate::network_reset::NetworkReset::arm(&default, reset));
+            }
+            Err(e) => tracing::warn!("eBPF: no network reset on default interface changes: {e}"),
+        }
+    }
+
+    /// DP-1: disarms the reset and closes the pair (upstream closes the monitors with the box,
+    /// route/network.go:176-206 `scope.Add`); the next start creates a new pair.
+    pub(crate) fn stop_network(&mut self) {
+        if let Some(mut reset) = self.network_reset.take() {
+            reset.disarm();
+        }
+        let default = self.default_interface.take();
+        if let Some(network) = self.network_monitor.take() {
+            if let Some(d) = &default {
+                d.close(network.as_ref());
+            }
+            if let Err(e) = network.close() {
+                tracing::debug!("close eBPF network monitor: {e}");
+            }
+        }
     }
 }
 
