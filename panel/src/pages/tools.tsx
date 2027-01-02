@@ -663,7 +663,7 @@ function ModuleLogsPage() {
 function AboutPage() {
   const st = useStore((s) => s.status);
   const running = useRunning();
-  const { s } = useSettings();
+  const { s, get } = useSettings();
   const pending = usePending();
   const coreOp = async (op: 'restart') => {
     const r = await run('正在重启核心', () => post('core', { op }), runLimitFor('core', { op }));
@@ -681,7 +681,25 @@ function AboutPage() {
         <ListItem title="Concord TProxy" subtitle={st?.version || ''} />
         <ListItem title="核心" value={running ? `运行中 · pid ${st?.pid}` : '未运行'} />
         <ListItem title="核心守护" value={st?.watchdog?.startsWith('running') ? '运行中' : '已停止'} />
-        <ListItem title="自动更新" value={st?.updater?.startsWith('running') ? '运行中' : '已停止'} />
+        {/* r14 A3-11: the updater thread runs for either job (updater.rs ACTIVE: SUB_AUTO_UPDATE=1
+            or a bypass-mainland switch on), so one "自动更新：运行中" row read as the subscription
+            switch not working: each job says its own state, the thread's "stopped" stays */}
+        <ListItem
+          title="订阅自动更新"
+          value={!st?.updater?.startsWith('running') ? '已停止' : !s ? '' : get('SUB_AUTO_UPDATE').replace(/"/g, '') === '1' ? '已开启' : '已关闭'}
+        />
+        <ListItem
+          title="国内网段每日刷新"
+          value={
+            !st?.updater?.startsWith('running')
+              ? '已停止'
+              : !s
+                ? ''
+                : ['EBPF_LOCAL_BYPASS_CN', 'EBPF_SHARED_BYPASS_CN'].some((k) => get(k).replace(/"/g, '') === '1')
+                  ? '已开启'
+                  : '已关闭（未开启绕过中国大陆 IP）'
+          }
+        />
       </Section>
       <Section title="操作" icon="terminal">
         <ListItem icon="restart" title={pending.includes('正在重启核心') ? '正在重启核心…' : '重启核心'} disabled={!running || pending.some((p) => ['正在启动', '正在停止', '正在重启核心'].includes(p))} onClick={() => coreOp('restart')} />

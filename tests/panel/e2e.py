@@ -949,6 +949,8 @@ def main():
         back()
         open_tool("关于")
         page.wait_for_selector("text=CONTROLLER_PORT")  # (TPROXY_PORT retired in b3)
+        # r14 A3-11: the updater's two jobs each say their own state (no single "自动更新：运行中")
+        check(row("订阅自动更新").count() == 1 and row("国内网段每日刷新").count() == 1, "about: subscription auto-update and the daily kite-cn refresh are separate rows")
         shot("22-about")
         n = read(CALLS).count("service restart")
         row("重启核心").click()
