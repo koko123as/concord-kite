@@ -1,5 +1,11 @@
 # Changelog
 
+## 未发布（r11 之后）
+
+### Wi-Fi 策略
+- 判断实际出口改为与 NetProxy 一致（`worker/network_route_unix.go:36-88`）：默认网络规则按优先级逐条试、表内默认路由（IPv4/IPv6 都看）按 metric 排序，跳过 tun / tuntap / wireguard、未启用、回环接口，另排除 concord6 与 `sbt…` 投递接口。IPv6-only Wi-Fi + 464XLAT 时出口不再被算成 clat 的 `v4-wlan0`（非 Wi-Fi），黑 / 白名单恢复生效。
+- 等状态锁超过 60 秒或切换核心模式失败时，本次判定不再丢弃：记为待判定，1 分钟后重试、每次翻倍、最长 1 小时（NetProxy `worker/worker.go:25-26`、`:297-350`、`:365` 的瞬时失败退避），期间有网络事件或设置变化仍立即判定；重试成功后状态里的失败说明清掉。
+
 ## r11（2027-01-02）
 
 > 模块版本 v0.1.3（versionCode 1001）。本版经 CI 验证（含 build 与模拟器集成测试），尚未真机验证；真机点按清单见 `docs/device-check.md`。

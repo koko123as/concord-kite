@@ -494,3 +494,23 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   FAKE6_PREFER=ipv4 下本就走 IPv4」；改 settings.def 要同步 `tests/entries/golden.txt` 的 settings.def 哈希（含 tests/entries.sh
   set_ini 派生行），单独一个小提交、跑含 build 的 run。面板「虚拟 IPv6」说明如有同样措辞一并改（待查）。
 - 不改代码，无新单测。
+
+## DP-3 / API-4（第十四轮修复）：Wi-Fi 策略的出口判定与失败重试：已定（按 NetProxy）
+
+- DP-3 决定：`wifipolicy::rtnl::pick_uplink` 逐条移植 NetProxy dfa0788 `src/netproxyd/internal/worker/network_route_unix.go:36-88`
+  `ReadActiveNetworkInterface`：两族规则合并按 Priority 稳定排序，逐条试 `fwmark 0x0/0xffff` 默认网络规则的表（:43-54）；
+  表内两族默认路由（dst_len 0）按 Priority（RTA_PRIORITY）稳定排序（:66），跳过无出接口、链路不存在、名称为空、未 up、
+  `tun`/`tuntap`/`wireguard`（IFLA_LINKINFO/IFLA_INFO_KIND）、loopback（:71-84）。kite 额外：排除 concord6（核心的 fake6 dummy）
+  和 `sbt` + 8 位小写十六进制的投递接口（同 core-ebpf probe `is_tc_delivery_interface`；concordd 不依赖该 crate，按同规则在本地实现）；
+  保留原有的 uid range / oif / 保留表过滤与「没有默认网络规则就用 main 表」（NetProxy Linux 分支只看表 254，:48-51），
+  保留只认 unicast 默认路由（blackhole/unreachable 默认路由本就没有可用出接口）。
+  理由：Android 13 起 Wi-Fi 也有 clat，IPv6-only Wi-Fi 的网络表里 IPv4 默认路由出口是 tun 设备 `v4-wlan0`，旧代码取第一条
+  IPv4 默认路由，Wi-Fi 被当成「非 Wi-Fi」（审计 ck33 DP-3）。单测：`uplink_464xlat_wifi_is_wlan0`、
+  `uplink_skips_unusable_links_and_sorts_routes`、`uplink_tables_in_rule_order`、`rtnl_link_and_route_parse`。
+- API-4 决定：`evaluate` 在状态锁 60 秒仍拿不到、或 `mode::switch` 失败时返回「未完成」，策略线程记待判定（`Pending`），
+  事件循环的 poll 改用有限超时到期重试；退避照 NetProxy `worker/worker.go:25-26` 瞬时失败 `workerTransientRetryBase` 1 分钟、
+  `workerTransientRetryMax` 1 小时与 `workerRetryDelay`（:330-350，每次翻倍、封顶）；NetProxy 对 `subscription.busy` /
+  `runtime_sync_failed` 归为瞬时失败按退避重试而不丢弃（:297-330、:365）。重试时即使判定未变也再调一次 `mode::switch`
+  （它只在核心模式与目标不同时动作，幂等）；第一次判定未完成时保留「未知网络按默认模式」的首轮语义直到完成。网络事件 / 设置变化
+  仍立即判定，不等退避。理由：旧代码放弃后要等下一次 netlink 事件，出站模式可能一直错（审计 ck32 API-4）。
+  单测：`retry_backoff_like_netproxy`、`evaluate_retry_settles_and_clears_the_failure_note`。
