@@ -924,3 +924,15 @@ b3 删除的 `src/apk.rs`（只保留图标，应用名不恢复）、`?a=appico
 |---|---|---|
 | 连接槽（MAX_CONN）占满：请求不读，单独线程回答（至多 MAX_BUSY 个，超出直接关闭） | 503 `text/plain` 正文 `busy\n` | `src/http.rs` `refuse_busy` / `busy_response`（6500aa8 已有 text/plain 503，本批加 Retry-After 与 linger） |
 | API 请求到达时，被延迟的错密码应答已达上限（`http::held_full`）：Host / Origin 之后、比对 token 之前 | 503 JSON `{"ok":false,"error":"忙，请稍后重试"}` | `src/api.rs` access（bughunt2 #8，新增；旧 CGI 与金样无此应答） |
+
+## concordd / 面板：r13 接口修复（fix/r13-panel-contract，api-review-819ee8f ②⑤⑦⑧⑨⑫）
+
+无删除、无 `#[ignore]`；以下为有意的应答变化（决定见 docs/open-questions.md「r13 接口修复」）。
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| 金样 `tests/api/golden/settings-apply-{rejected,reapply,untouched}`、`options-apply-rejected`：200 `{"ok":true,…,"restored":true}` | 同名金样：500 `{"ok":false,"error":…,"message":…,"detail":"REJECTED …",…,"restored":true,"runtime":…,"apply":{…}}`（settings 另有 `"changed":""`） | ⑤：撤销的应用按 NetProxy 应用失败回 500（host/config.go:326、httpapi/response.go:44-48）；撤销内容字段不变。单测 `api.rs` `undone_apply_is_an_error_answer` |
+| 金样 `tests/api/golden/kitecn-update`：`{"ok":true,"message":…}` | 同名金样加 `"reloaded":true,"pending":false` | ⑨：字段为新增；下载成功而锁忙由 409 改 200 `pending:true`（上节 `?a=kitecn_update` 一行的「留 r13」）。单测 `kitecn_answer_says_reload_and_pending` |
+| `tests/panel/e2e.py` N-5 撤销应答替身：200 `ok:true` | 替身改 500 `ok:false`，断言不变并加「红色横幅」一条 | ⑤ |
+| store.ts `RUN_LIMIT_MS` 6 min | `RUN_LIMIT_SECS` 540、`runLimitFor`；`panel_waits_at_least_the_daemons_worst_case` 加校验 | ② |
+

@@ -12,7 +12,7 @@ import { Logs } from './logs';
 import { Requests, RulesView } from './requests';
 import { Resources } from './resources';
 // (own line, away from the '../api' import above so edits of that line on other branches merge)
-import { applyFailed } from '../api';
+import { applyFailed, runLimitFor } from '../api';
 
 // ---------------------------------------------------------------- tools list (FlClash's ToolsView)
 export function Tools() {
@@ -402,10 +402,10 @@ function useKept() {
     };
   }, []);
 }
-async function keep<T>(k: Kept<T>, label: string, fn: () => Promise<T>) {
+async function keep<T>(k: Kept<T>, label: string, fn: () => Promise<T>, limitMs?: number) {
   k.error = '';
   keptL.forEach((l) => l());
-  const r = await runOr(label, fn);
+  const r = await runOr(label, fn, limitMs);
   if (r.ok) k.value = r.value;
   else {
     k.value = null;
@@ -420,7 +420,7 @@ function UpdatePage() {
   const chk = keptCheck.value;
   const err = keptCheck.error;
   const checking = pending.includes('正在检查更新');
-  const check = () => (checking ? Promise.resolve() : keep(keptCheck, '正在检查更新', () => getJson<UpdateCheck>('update', { op: 'check' })));
+  const check = () => (checking ? Promise.resolve() : keep(keptCheck, '正在检查更新', () => getJson<UpdateCheck>('update', { op: 'check' }), runLimitFor('update', { op: 'check' }, false)));
   const upgrading = pending.includes('正在升级模块');
   const upgrade = async () => {
     if (!(await confirmDialog({ title: '升级模块', message: '下载新版模块并安装（核心随模块更新），安装后立即生效：代理会短暂停止，面板后台会重启。', confirmText: '升级' }))) return;
@@ -479,7 +479,7 @@ function DiagPage() {
   const text = keptDiag.value || '';
   const err = keptDiag.error;
   const running = usePending().includes('正在诊断');
-  const runDiag = () => (running ? Promise.resolve() : keep(keptDiag, '正在诊断', () => postText('diag')));
+  const runDiag = () => (running ? Promise.resolve() : keep(keptDiag, '正在诊断', () => postText('diag'), runLimitFor('diag')));
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(text);
@@ -513,7 +513,7 @@ function EbpfProbePage() {
   const running = usePending().includes('正在检测 eBPF');
   const probe = async () => {
     setErr('');
-    const v = await runOr('正在检测 eBPF', () => ebpfDiagnostics());
+    const v = await runOr('正在检测 eBPF', () => ebpfDiagnostics(), runLimitFor('ebpf_diag', {}, false));
     if (v.ok) setText(v.value);
     else setErr(v.error);
   };
@@ -570,12 +570,12 @@ function AboutPage() {
   const { s } = useSettings();
   const pending = usePending();
   const coreOp = async (op: 'restart') => {
-    const r = await run('正在重启核心', () => post('core', { op }));
+    const r = await run('正在重启核心', () => post('core', { op }), runLimitFor('core', { op }));
     if (r?.ok) toast('核心已重启', 'success');
     refreshStatus();
   };
   const apply = async () => {
-    const r = await run('正在应用配置', () => post('apply'));
+    const r = await run('正在应用配置', () => post('apply'), runLimitFor('apply'));
     if (r?.ok) toast(r.apply?.message || (applyFailed(r.apply) ? '应用失败' : '已应用'), applyFailed(r.apply) ? 'error' : 'success');
     refreshStatus();
   };

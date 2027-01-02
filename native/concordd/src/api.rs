@@ -1042,8 +1042,11 @@ fn options(c: &Ctx) -> R {
             }
         }
         let mut a = c.apply_run();
-        let undo = txn.finish(c, &mut a)?;
-        return Ok(ok(&undo_extra(undo, &a)));
+        // r13 ⑤: an apply that was undone is an error answer, as in a=settings (undone_answer)
+        if let Some(u) = txn.finish(c, &mut a)? {
+            return Err(undone_answer(None, &u, &a));
+        }
+        return Ok(ok(&a.json()));
     }
     let o = read_text(&of).unwrap_or_default();
     let g = |k: &str| kv_get(&o, k).unwrap_or_default();
@@ -1166,12 +1169,11 @@ fn settings(c: &Ctx) -> R {
     // BUG-1 / N-2 / N-3: an apply that did not keep the new settings (REJECTED, ERROR, a timeout
     // before the core took them) puts settings.ini back, then the running core (Txn::finish). The
     // decision and its NetProxy reference: docs/open-questions.md "apply 事务".
-    let mut undo = None;
+    // r13 ⑤: the undone write is an error answer (undone_answer): nothing of it stays, so nothing
+    // is woken and the panel does not take it as saved
     if let Some(a) = applied.as_mut() {
-        undo = txn.finish(c, a)?;
-        if undo.is_some() {
-            changed.clear();
-            upd = false;
+        if let Some(u) = txn.finish(c, a)? {
+            return Err(undone_answer(Some(""), &u, a));
         }
     }
     if upd {
@@ -1185,19 +1187,34 @@ fn settings(c: &Ctx) -> R {
     if dpi {
         res = "iptables 数据面已在 r8-fix29 移除，数据面固定为 eBPF（DATAPLANE 设置已忽略）".into();
     }
-    if let Some(u) = &undo {
-        res = u.message.clone();
-    }
     let mut extra = format!("\"changed\":{},\"message\":{}", json_str(&changed.join(" ")), json_str(&res));
-    if let Some(u) = &undo {
-        extra.push(',');
-        extra.push_str(&u.json());
-    }
     if let Some(a) = applied {
         extra.push(',');
         extra.push_str(&a.json());
     }
     Ok(ok(&extra))
+}
+
+/// r13 ⑤: the answer of a=settings / a=options whose apply did not keep the write and was undone
+/// (the files put back, the runtime as [`Txn::finish`] says): an error, `ok:false`, with what was
+/// undone (`restored`, `runtime`, `runtime_error`) and the apply beside it. NetProxy answers a
+/// transaction that was rolled back with the apply's error, never a success: host/config.go:325-326
+/// (`配置应用失败` → rollbackConfigApply), config_transaction.go:337-359 (the cause is returned
+/// whether the rollback succeeded or not), httpapi/response.go:15-18,44-48 (an error without its own
+/// code is api.internal_error → 500). `changed` ("" for a=settings: nothing of the write stayed)
+fn undone_answer(changed: Option<&str>, u: &Undo, a: &Applied) -> Response {
+    let detail = format!("{} {}", a.state, a.message);
+    let mut j = format!(
+        "{{\"ok\":false,\"error\":{},\"message\":{},\"detail\":{}",
+        json_str(&u.message),
+        json_str(&u.message),
+        json_str(detail.trim())
+    );
+    if let Some(ch) = changed {
+        j.push_str(&format!(",\"changed\":{}", json_str(ch)));
+    }
+    j.push_str(&format!(",{},{}}}", u.json(), a.json()));
+    json("500 Internal Server Error", j)
 }
 
 /// BUG-1: a file back to what it held before the write (NetProxy config_transaction.go:461-476
@@ -1744,25 +1761,48 @@ fn kitecn_update(c: &Ctx) -> R {
     // worker/update.go:46-87: the subscription stays persisted with runtime_sync_pending and the
     // next sync applies it)
     crate::updater::wake();
+    // r13 ⑨: the answer says whether the core has the list (`reloaded`) and whether its reload is
+    // still owed (`pending`); the panel picks its toast from them
     let r = match r {
         Ok(changed) if changed || crate::kitecn::reload_pending(c.p) => {
-            let Some(_g) = STATE_LOCK.take(c.p, LOCK_WAIT) else {
-                return Err(fail("kite-cn 网段已下载，核心正忙，稍后自动重新加载", "409 Conflict"));
-            };
-            Ok(crate::kitecn::updated(c.p, crate::kitecn::apply_pending(c.p)))
+            match STATE_LOCK.take(c.p, LOCK_WAIT) {
+                // the list is written and its reload owed (the updater was woken): not a conflict,
+                // the download succeeded (NetProxy worker/update.go:64-68: persisted, pending)
+                None => Ok(kitecn_answer("kite-cn 网段已下载，核心正忙，稍后自动重新加载", None, true)),
+                Some(_g) => {
+                    let rl = crate::kitecn::apply_pending(c.p);
+                    let reloaded = !matches!(rl, crate::kitecn::Reload::Failed);
+                    let m = crate::kitecn::updated(c.p, rl);
+                    Ok(kitecn_answer(&m, Some(reloaded), crate::kitecn::reload_pending(c.p)))
+                }
+            }
         }
-        Ok(_) => Ok(crate::kitecn::unchanged()),
+        Ok(_) => Ok(kitecn_answer(&crate::kitecn::unchanged(), None, false)),
         Err(e) if e == crate::kitecn::BUSY => return Err(fail(&e, "409 Conflict")),
         Err(e) => Err(e),
     };
     match r {
-        Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m)))),
+        Ok(body) => Ok(ok(&body)),
         Err(_) if t0.elapsed() >= l.dur() => {
             crate::util::log(c.p, "concordd", &format!("kite-cn update timed out after {} s, killed", l.secs()));
             Err(timeout("更新 kite-cn 网段", l))
         }
         Err(e) => Err(fail(&redact(&e, &c.tok), "500 Internal Server Error")),
     }
+}
+
+/// r13 ⑨: the fields of a kitecn_update answer: `reloaded` when a reload was run for this list
+/// (true: the core has it, or was not running and reads it at its start; false: the reload failed
+/// and the core still runs the old list), absent when none was run (the list did not change, or
+/// the state lock stayed busy); `pending` (run/kite-cn-reload.pending is still there: the updater,
+/// woken, or the next press reloads it). NetProxy keeps a persisted
+/// subscription whose runtime sync did not happen as `runtime_synced:false` /
+/// `runtime_sync_pending:true` (worker/update.go:46-87, 119-132) and reports both; here the
+/// download itself succeeded, so the answer stays 200 with both fields (decision:
+/// docs/open-questions.md "r13 接口修复")
+fn kitecn_answer(message: &str, reloaded: Option<bool>, pending: bool) -> String {
+    let r = reloaded.map(|b| format!(",\"reloaded\":{b}")).unwrap_or_default();
+    format!("\"message\":{}{r},\"pending\":{pending}", json_str(message))
 }
 
 fn update(c: &Ctx) -> R {
@@ -1909,6 +1949,12 @@ fn ebpf_diag_answer(answer: Result<crate::ebpfdiag::ProbeData, crate::ebpfdiag::
 /// mode (run/mode.json) and brings the core to the actual mode (mode.rs). As NetProxy
 /// `internal/host/mode.go::ApplyMode`: the saved default mode is kept when the runtime switch
 /// fails (no rollback), and the answer says it was saved but not applied.
+/// r13 ⑦: the settings a=mode switches with, read under the state lock (not the request's
+/// [`Ctx::ini`], read before the lock wait)
+fn mode_ini(p: &Paths) -> Ini {
+    Ini::load(&p.dir.join("settings.ini"))
+}
+
 fn mode(c: &Ctx) -> R {
     use crate::mode::{self as m, State};
     let p = c.p;
@@ -1920,24 +1966,28 @@ fn mode(c: &Ctx) -> R {
             q
         }
     };
-    let view = |st: &State| {
+    let view = |st: &State, ini: &Ini| {
         let prof = m::profile_mode(&p.run);
         format!(
             "\"defaultMode\":{},\"actualMode\":{},\"available\":[\"rule\",\"global\",\"direct\"]",
             json_str(&m::default_mode_for(st, &prof)),
-            json_str(&m::actual_for(st, &c.ini, &prof))
+            json_str(&m::actual_for(st, ini, &prof))
         )
     };
     if c.req.method != "POST" {
         let st = State::load(&p.run);
         let core = if c.running() { m::core_mode(p, &c.ini).unwrap_or_default() } else { String::new() };
-        return Ok(ok(&format!("{},\"coreMode\":{}", view(&st), json_str(&core))));
+        return Ok(ok(&format!("{},\"coreMode\":{}", view(&st, &c.ini), json_str(&core))));
     }
     let want = m::norm(&body_mode());
     if want.is_empty() {
         return Err(bad("mode 只能是 rule、global 或 direct"));
     }
     let _g = lock!(c);
+    // r13 ⑦: settings.ini as it is now that the lock is held (c.ini was read before the wait, and a
+    // settings write or the Wi-Fi policy may have changed it meanwhile). NetProxy host/mode.go:25-31:
+    // ApplyMode takes lockManagedConfig first and reads the config it switches only then
+    let ini = mode_ini(p);
     let mut st = State::load(&p.run);
     if st.saved != want {
         st.saved = want.clone();
@@ -1954,14 +2004,18 @@ fn mode(c: &Ctx) -> R {
         }
     };
     let st = State::load(&p.run);
-    match m::switch(p, &c.ini, &apply) {
+    match m::switch(p, &ini, &apply) {
         Ok(sw) => {
             let how = match sw {
                 m::Switched::Saved => "saved",
                 m::Switched::Patched(_) => "patched",
                 m::Switched::Reloaded(_) => "reloaded",
             };
-            Ok(ok(&format!("{},\"persisted\":true,\"runtimeSynced\":{},\"how\":\"{how}\"", view(&st), how != "saved")))
+            Ok(ok(&format!(
+                "{},\"persisted\":true,\"runtimeSynced\":{},\"how\":\"{how}\"",
+                view(&st, &ini),
+                how != "saved"
+            )))
         }
         Err(e) => Ok(json(
             "500 Internal Server Error",
@@ -1969,7 +2023,7 @@ fn mode(c: &Ctx) -> R {
                 "{{\"ok\":false,\"error\":{},\"detail\":{},{},\"persisted\":true,\"runtimeSynced\":false}}",
                 json_str("默认模式已保存，但运行时同步失败"),
                 json_str(&redact(&e, &c.tok)),
-                view(&st)
+                view(&st, &ini)
             ),
         )),
     }
@@ -2426,6 +2480,102 @@ mod tests {
             assert!(ts.contains(&format!("s(BACKEND_WORST_SECS.{action})")), "{action}: timeoutFor uses it");
         }
         assert!(ts.contains("const s = (sec: number) => (sec + WAIT_MARGIN_SECS) * 1000;"));
+        // r13 ②: the busy marker's guard (store.ts run / runOr) never fires before the request's
+        // own abort: its default covers every action's request plus a read and the run margin,
+        // and runLimitFor adds the margin to the action's own timeoutFor
+        let store = include_str!("../../../panel/src/store.ts");
+        let run_limit: u64 = store
+            .lines()
+            .find_map(|l| l.strip_prefix("export const RUN_LIMIT_SECS = "))
+            .expect("RUN_LIMIT_SECS")
+            .trim_end_matches(';')
+            .parse()
+            .expect("RUN_LIMIT_SECS literal");
+        assert!(store.contains("export const RUN_LIMIT_MS = RUN_LIMIT_SECS * 1000;"));
+        assert!(!store.contains("6 * 60 * 1000"), "the fixed 360 s guard is gone");
+        let (run_margin, read) = (num("RUN_MARGIN_SECS"), num("READ_LIMIT_SECS"));
+        assert!(run_margin > 0);
+        for action in [
+            "mode",
+            "profile_add",
+            "profile_update",
+            "profile_update_all",
+            "kitecn_update",
+            "script_url",
+            "settings",
+            "profile_edit",
+            "core_stop",
+            "core_start",
+        ] {
+            let need = eval(action) + margin + read + run_margin;
+            assert!(run_limit >= need, "{action}: run guard {run_limit} s < request {need} s");
+        }
+        assert!(ts.contains("return timeoutFor(a, q, post) + (reads * READ_LIMIT_SECS + RUN_MARGIN_SECS) * 1000;"));
+        // r13 ⑫: a=appicon has its own limit, about 45 s, at least its two `pm` runs (Limit::Quick)
+        let icon = ts
+            .lines()
+            .find_map(|l| l.strip_prefix("export const APPICON_LIMIT_SECS = "))
+            .expect("APPICON_LIMIT_SECS")
+            .trim_end_matches(';');
+        assert_eq!(icon, "2 * QUICK_LIMIT_SECS + 15");
+        let icon = 2 * num("QUICK_LIMIT_SECS") + 15;
+        assert!(icon >= 2 * Limit::Quick.secs() + 10 && icon <= 60, "appicon {icon} s");
+        assert!(ts.contains("return APPICON_LIMIT_SECS * 1000;"));
+    }
+
+    // r13 ⑤: an undone settings / options apply is an error answer (NetProxy host/config.go:325-326
+    // → config_transaction.go:337-359, httpapi/response.go:44-48: 500), with what was undone
+    #[test]
+    fn undone_apply_is_an_error_answer() {
+        let a = applied("REJECTED", false, "affected");
+        let u = Undo {
+            message: "应用失败，已恢复原设置（本次修改未保存）".into(),
+            runtime: "failed",
+            runtime_error: "x".into(),
+        };
+        let r = undone_answer(Some(""), &u, &a);
+        assert_eq!(r.status, "500 Internal Server Error");
+        let b = String::from_utf8(r.body.clone()).unwrap();
+        assert!(b.starts_with("{\"ok\":false,\"error\":\"应用失败，已恢复原设置（本次修改未保存）\""), "{b}");
+        for part in [
+            "\"detail\":\"REJECTED m\"",
+            "\"changed\":\"\"",
+            "\"restored\":true",
+            "\"runtime\":\"failed\"",
+            "\"runtime_error\":\"x\"",
+            "\"apply\":{\"state\":\"REJECTED\"",
+        ] {
+            assert!(b.contains(part), "{part}: {b}");
+        }
+        // a=options has no `changed`
+        let b = String::from_utf8(undone_answer(None, &u, &a).body).unwrap();
+        assert!(!b.contains("changed"), "{b}");
+    }
+
+    // r13 ⑨: kitecn_update says whether a reload ran and took (reloaded) and whether it is still
+    // owed (pending); NetProxy worker/update.go:46-87, 119-132 (runtime_synced / runtime_sync_pending)
+    #[test]
+    fn kitecn_answer_says_reload_and_pending() {
+        assert_eq!(kitecn_answer("m", Some(true), false), "\"message\":\"m\",\"reloaded\":true,\"pending\":false");
+        assert_eq!(kitecn_answer("m", Some(false), true), "\"message\":\"m\",\"reloaded\":false,\"pending\":true");
+        // busy lock / unchanged list: no reload ran
+        assert_eq!(kitecn_answer("m", None, true), "\"message\":\"m\",\"pending\":true");
+        assert_eq!(kitecn_answer("m", None, false), "\"message\":\"m\",\"pending\":false");
+    }
+
+    // r13 ⑦: a=mode reads settings.ini again once it holds the lock (NetProxy host/mode.go:25-31)
+    #[test]
+    fn mode_reads_settings_under_the_lock() {
+        let d = std::env::temp_dir().join(format!("concordd-mode-ini-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let p = Paths { dir: d.clone(), run: d.join("run"), ..Paths::from_env() };
+        fs::write(d.join("settings.ini"), "WIFI_POLICY_ENABLED=\"0\"\n").unwrap();
+        let before = mode_ini(&p);
+        assert_eq!(before.raw("WIFI_POLICY_ENABLED"), Some("0"));
+        // changed while the request waited for the lock: the switch sees the new value
+        fs::write(d.join("settings.ini"), "WIFI_POLICY_ENABLED=\"1\"\n").unwrap();
+        assert_eq!(mode_ini(&p).raw("WIFI_POLICY_ENABLED"), Some("1"));
+        let _ = fs::remove_dir_all(&d);
     }
 
     // A2 (r12): every a=options switch on its own (IPV6=11 / SNIFFER=10 / a repeated key are refused)

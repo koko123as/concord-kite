@@ -1,5 +1,5 @@
 import { useState } from 'preact/hooks';
-import { applyFailed, type WifiPolicyStatus, post } from '../api';
+import { applyFailed, type WifiPolicyStatus, post, runLimitFor } from '../api';
 import { setCoreMode as setMode } from '../api';
 import {
   orderedGroups,
@@ -106,7 +106,7 @@ function StatusCard() {
     if (coreBusy) return;
     const op = running ? 'stop' : 'start';
     setOpErr('');
-    const r = await runOr(op === 'start' ? '正在启动' : '正在停止', () => post('core', { op }));
+    const r = await runOr(op === 'start' ? '正在启动' : '正在停止', () => post('core', { op }), runLimitFor('core', { op }));
     // what the daemon really did, whatever the answer was
     await refreshStatus();
     if (r.ok && r.value?.ok) toast(op === 'start' ? '已启动' : '已停止', 'success');
@@ -315,7 +315,7 @@ function ProfileCard() {
   const used = ui ? ui.upload + ui.download : 0;
   const update = async () => {
     if (!cur) return;
-    const r = await run('正在更新配置', () => post('profile_update', { id: cur.id }));
+    const r = await run('正在更新配置', () => post('profile_update', { id: cur.id }), runLimitFor('profile_update', { id: cur.id }));
     // the update of the current profile is applied: an apply that failed is an error, as on the
     // profiles page (applyToast)
     if (r?.ok) toast(r.apply?.message || (applyFailed(r.apply) ? '应用失败' : '已更新'), applyFailed(r.apply) ? 'error' : 'success');
