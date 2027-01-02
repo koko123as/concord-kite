@@ -203,6 +203,10 @@ pub struct EbpfLocalOptions {
     pub bypass_port_range: Listable<String>,
     /// kite extension (docs/ebpf-config.md §5): the fake IPv6 source address; absent = off.
     pub fake6: Option<String>,
+    /// kite extension (docs/ebpf-config.md §5, fix/fake6-core-route): the core's own socket
+    /// routing mark; its rule `not fwmark <mark>/<mark>` keeps the core's IPv6 off concord6.
+    /// Absent = no fwmark selector (the core's IPv6 reaches concord6 too).
+    pub fake6_core_mark: Option<FwMark>,
 }
 
 /// sing-box `option/ebpf.go::EBPFSharedOptions`
@@ -275,6 +279,7 @@ const LOCAL_KEYS: &[&str] = &[
     "bypass-port",
     "bypass-port-range",
     "fake6",
+    "fake6-core-mark",
 ];
 const SHARED_KEYS: &[&str] = &[
     "enabled",

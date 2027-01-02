@@ -43,12 +43,15 @@ CORE_GID=3005
 # reserved ranges (the core's own queries stay exempt by its routing mark)
 DNS_UPSTREAMS="223.5.5.5 119.29.29.29 1.12.12.12"
 
-# experimental (needs EBPF_LOCAL_IPV6=1): on networks without IPv6 (most Wi-Fi), kited creates a dummy
-# interface concord6 with a fake IPv6 (FAKE6_PREFER below) and adds an IPv6 default route through it
-# to that network's routing table, so apps use IPv6 through the core, like FlClash's VPN does.
-# Real interfaces are not touched. Needs dummy interface support in the kernel (CONFIG_DUMMY);
-# without it fake IPv6 stays off (reported in the panel). IPv6 the core would not get fails fast
-# and apps fall back to IPv4.
+# experimental (needs EBPF_LOCAL_IPV6=1): on networks without IPv6 (most Wi-Fi), the core creates a
+# dummy interface concord6 with a fake IPv6 (FAKE6_PREFER below) and an IPv6 default route through it
+# in its own table, reached only after the network's own tables, so apps use IPv6 through the core,
+# like FlClash's VPN does. Real interfaces and the network's tables are not touched. The core's own
+# IPv6 (its routing mark) never takes concord6: without real IPv6 an IPv6 node is unreachable
+# (ENETUNREACH), so IPv6 nodes need a real IPv6 network. App IPv6 the core does not take (bypassed)
+# is dropped in concord6 and times out; with FAKE6_PREFER=ipv4 dual-stack sites use IPv4 anyway.
+# Needs dummy interface support in the kernel (CONFIG_DUMMY); without it the core fails to start
+# with fake IPv6 on.
 IPV6_FAKE=0
 
 # Which fake IPv6 address concord6 gets, and so whether dual-stack sites use IPv4 or IPv6:

@@ -48,7 +48,8 @@
           "kite-bypass",
           "kite-cn"
         ],
-        "fake6": "2001:db8:c0c0::1"
+        "fake6": "2001:db8:c0c0::1",
+        "fake6-core-mark": 67239936
       },
       "shared": {
         "enabled": true,

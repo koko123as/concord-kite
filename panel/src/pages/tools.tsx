@@ -245,7 +245,7 @@ function NetworkPage() {
         <EnumSetting k="EBPF_FAKEIP_ICMP" title="FakeIP ICMP" options={FAKEIP_ICMP_OPTS} fallback="off" />
       </Section>
       <Section title="IPv6" icon="ipv6">
-        <Bool k="IPV6_FAKE" title="虚拟 IPv6" sub="实验性：没有 IPv6 的网络上建 concord6 虚拟网卡" />
+        <Bool k="IPV6_FAKE" title="虚拟 IPv6" sub="实验性：没有 IPv6 的网络上建 concord6 虚拟网卡，只给应用用；IPv6 节点需要真实 IPv6 网络" />
         <Fake6Prefer />
       </Section>
       <Fake6Status />

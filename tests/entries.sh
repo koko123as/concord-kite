@@ -125,6 +125,11 @@ tree() {
         ./run/service.log) c="($(wc -l < "$p") lines)" ;;
         ./profiles/current|./profiles/order) c=$(sed 's/^p[0-9a-f]\{8\}$/<id>/' "$p") ;;
         ./bin/concordd) c="(wrapper)" ;;
+        # settings.ini takes its comments from settings.def; tests/settings/*.out and the
+        # settings.ini generation check compare both word for word, so here only the setting
+        # lines count and rewording a comment does not move this golden
+        ./settings.ini|./settings.ini.new|./scripts/settings.def)
+          c="kv:$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$p" | sha256sum | cut -c1-12)" ;;
         *) c=$(sha256sum < "$p" | cut -c1-12) ;;
       esac
       echo "tree: $f $m $c"

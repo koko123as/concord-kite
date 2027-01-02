@@ -494,3 +494,97 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   FAKE6_PREFER=ipv4 下本就走 IPv4」；改 settings.def 要同步 `tests/entries/golden.txt` 的 settings.def 哈希（含 tests/entries.sh
   set_ini 派生行），单独一个小提交、跑含 build 的 run。面板「虚拟 IPv6」说明如有同样措辞一并改（待查）。
 - 不改代码，无新单测。
+
+## F1d（r11 真机跟进）：核心自己连 IPv6 节点走进 concord6 假路由：已定（核心出站不走 concord6，专用表 + 规则）
+
+- 现象（确认，按代码；调查 /workspace/work/ck33-fake6-eperm.md）：fake6 原先在每个无真实 IPv6 的网络表里加
+  `default dev concord6 src <fake6> metric 4096`。核心出站套接字只打 routing-mark（ROUTING_MARK|0x20000 = 0x2020000，
+  低 16 位 netId = 0），走 netd 默认网络规则（Android 13 RULE_PRIORITY_DEFAULT_NETWORK 31000）进默认网络的表，
+  命中 concord6 默认路由；concord6 上的 local egress 程序对核心自身套接字放行，包进 dummy 被丢。结果是开了假 IPv6 后
+  IPv6 节点超时 / 报 EPERM（EPERM 来源推断在主机侧出站过滤），不开时是内核立即 ENETUNREACH。F1c 只讨论了应用放行的 IPv6。
+- 决定：核心自身的出站一律不走 concord6。假默认路由改放专用表 `FAKE6_TABLE`（0xc0c6），加 IPv6 规则
+  `not fwmark <核心 mark>/<核心 mark> lookup FAKE6_TABLE`，优先级 = 最后一条（优先级数值最大的）非 fake6 `unreachable`
+  规则 − 1（netd 兜底 32000 → 31999），没有则 32768（main 32766、default 32767 之后）；核心 mark 由 concordd 投影为
+  listener `local.fake6-core-mark`（= profile 的 routing-mark）。关闭时先删规则（链路已不在也删），再删路由与链路；
+  切网 / 重启时旧版本留在各网络表里的 concord6 默认路由一并删掉，优先级或 mark 不对的旧规则换成新的。
+- NetProxy 引用（确认）：NetProxy dfa0788 没有 fake6（`src/` 下无 fake6；ext/src/fake6.rs:6 记录），eBPF 模式下核心出站
+  完全按内核路由走（host/config_validation.go:94-110 只在 TUN 时要求 auto_detect_interface / default_interface），v6-less
+  网络上核心连 IPv6 就是 ENETUNREACH 快速失败。
+- netd 规则优先级（确认：android.googlesource.com platform/system/netd android13-release server/RouteController.h）：
+  VPN_OVERRIDE_SYSTEM 10000、VPN_OVERRIDE_OIF 11000、VPN_OUTPUT_TO_LOCAL 12000、SECURE_VPN 13000、PROHIBIT_NON_VPN 14000、
+  UID_EXPLICIT_NETWORK 15000、EXPLICIT_NETWORK 16000、OUTPUT_INTERFACE 17000、LEGACY_SYSTEM 18000、LEGACY_NETWORK 19000、
+  LOCAL_NETWORK 20000、TETHERING 21000、UID_IMPLICIT_NETWORK 22000、IMPLICIT_NETWORK 23000、
+  BYPASSABLE_VPN_NO_LOCAL_EXCLUSION 24000、UID_LOCAL_ROUTES 25000、LOCAL_ROUTES 26000、BYPASSABLE_VPN_LOCAL_EXCLUSION 27000、
+  VPN_FALLTHROUGH 28000、UID_DEFAULT_NETWORK 29000、UID_DEFAULT_UNREACHABLE 30000、DEFAULT_NETWORK 31000、UNREACHABLE 32000。
+  31999 排在全部 VPN / explicit / local / tethering / 默认网络规则之后，所以：有真实 IPv6 的网络（任一规则查到的表有 IPv6
+  路由）照旧走真实路由；没有时应用落到专用表（同以前）；显式绑定某网络的应用套接字查不到路由时同样落到专用表（以前是该网络
+  表里的假路由，行为相同）；UID_DEFAULT_UNREACHABLE（30000，unreachable 类型）先命中的 uid 不变。
+- 理由：
+  1. fake6 是 kite 唯一扩展（Q6），作用对象是「应用看到可用的 IPv6」，不是核心；让核心回到与 NetProxy 一致是扩展不改上游语义的
+     最小做法。BPF 不动（符合 Q6），只改内核路由层。
+  2. 规则不能同时写 `iif lo`：FIB_RULE_INVERT 取反的是整条规则的全部条件（内核 fib_rules.c fib_rule_match 末尾
+     `(rule->flags & FIB_RULE_INVERT) ? !ret : ret`，推断按 v5.15 源码），`not iif lo fwmark` 会变成「非本机或未标记」。
+     所以转发流量（网络共享）无 IPv6 时也落到专用表；以前网络共享规则查上游网络表，那里同样有假路由，行为基本不变（推断）。
+  3. mask 用核心 mark 本身（含 0x20000 protect 位），只有同时带 ROUTING_MARK 位与 protect 位的套接字被排除；只带 protect
+     位的 VPN / 系统套接字照旧能用假 IPv6。第三方 VPN 不支持 IPv6 时 Android 在其表里加 `unreachable ::/0`（Vpn.java，推断），
+     在 13000 就命中，不会到 31999（以前旧实现可能把假路由加进 VPN 的表，现已不会）。
+  4. 备选 `not uidrange 0-0`（不用改配置）会把所有 root 进程和转发流量（flowi uid 0）都排除，不采用；在 ext SocketHook 里拒绝
+     AF_INET6 出站拿不到目的地址、会误伤双栈 UDP 与局域网 ULA，不采用。
+- 单测：`core_ebpf_tc::fake6_runtime_tests` F2b（优先级：netd 布局 31999、只有 uid unreachable 时 29999、纯 Linux 32768、
+  fake6 自己的规则不参与、规则匹配）、F4（路由只进专用表、切网不动、旧表路由与错位规则被替换、无 mark 时不带条件、纯 Linux
+  32768、错误汇总）、F5 / F5b（路由与规则请求、dump 解码）、F6（先删规则、链路已删也删规则、失败保留状态）、F8（特权 netns：
+  未标记查询走 concord6、核心 mark 查询 unreachable、加 netd 式 32000 unreachable 后规则移到 31999、真实 IPv6 优先、关闭删规则）；
+  config `inbound.rs fake6_rules`（`fake6-core-mark` 十六进制 / 数字、缺 fake6、为 0）；concordd `gen.rs`
+  `gen_device_socket_assign_settings_never_reach_cgroup`（默认 33685504）与 tests/gen 金样 `ebpf-settings`（67239936）。
+- 附带：`settings.def` IPV6_FAKE 注释改为新行为（核心 IPv6 不走假路由、IPv6 节点需要真实 IPv6、放行的应用 IPv6 超时），同步
+  `files/settings.ini`、tests/settings/*.out 与 tests/entries 金样哈希；面板「虚拟 IPv6」说明加「IPv6 节点需要真实 IPv6 网络」。
+  FAKE6_PREFER 只决定假地址，与核心能否连 IPv6 节点无关（调查结论 4，推断）。
+
+## F1e（ck33 数据面审计 DP-2 / DP-4 / DP-5）：fake6 的重算时机、关闭后回调、concord6 丢失：已定
+
+- 现象（确认，按代码；审计 /workspace/work/ck33-audit-dp.md）：DP-2 fake6 只在协调切网回调里重算，默认接口不变时（netd 重建网络表、
+  RA 变化、concord6 被删/被 down）不会补；DP-4 回调不检查是否已关闭，关闭与回调并发时可能把旧后端的 egress 程序挂到重载后新建的
+  concord6 上；DP-5 reconcile 只用启动时的 ifindex，concord6 丢失后每次只报 WARN、永不恢复。
+- 决定：
+  1. DP-2：Fake6Resource 自带一个 `core_ebpf_tc::rtnl_monitor::NetworkUpdateMonitor`（与 TC 接口循环同一个 sing-tun 移植，
+     link/addr/route，Android 另加 rule 组，1 秒去抖），每次更新调用同一个重算；创建/启动失败只 WARN，协调切网回调照旧。
+     自己加删路由/规则/链路会再触发一次，那次重算无事可做（present==wanted、链路健康），不会循环。
+  2. DP-4：Fake6State 加 `closed`，close 一开始置位；回调拿锁后先判 closed 直接返回；close 后 attachment 已清空时同时释放旧
+     backend（egress = None）。Resource::close 先注销订阅与监视器回调并 join 监视器线程（在 state 锁外），再锁 state 关闭。
+  3. DP-5：`Fake6::reconcile` 先读链路与地址，`link_needs_ensure`（不存在 / ifindex 变了 / 没 up / 假地址不在）为真就重跑
+     `ensure_link`，再按新 ifindex 补路由与规则；egress 的 refresh 已按 ifindex 变化重挂。已关闭（index=None）时不重建。
+- 引用：NetProxy dfa0788 没有 fake6（无对照）；重算触发照 sing-tun @6aa3075 monitor_linux.go（`NetworkUpdateMonitor`，
+  loopUpdate 1 秒）与 sing-box e04d310 route/network.go:132-153 的监视器用法；关闭后回调直接返回照 ext/src/interfaces.rs
+  回调先查 `is_cancelled()`（sing-box interface_events.go stop 先清状态再注销，port-review E6）。kited r9 的 fake6 也是由自己的
+  网络事件驱动（fake6_runtime.rs 头注释）。
+- 理由：fake6 的正确性取决于路由表与链路的实际状态，而不只是默认接口；事件驱动 + 幂等重算是最小且不改 BPF 的做法。
+  DP-1（reset_network 接线）由 fix/dp1-reset-network 另做，本节不涉及。
+- 单测：tc `fake6_runtime_tests` F9（`link_needs_ensure` 四种情况、down 后修复、删除后重建、健康时无动作、关闭后不重建、重建失败
+  报错）、F8 特权 netns 增加 down / 删除后重算修复；ext `fake6::tests::network_update_after_close_does_nothing`。
+
+
+## 2027-01-02 静态审查（问题 7、13、14）：fake6 关闭只删自己的、规则 dump 头长、与 DP-1 的监视器重复
+
+- 问题 7（确认，按代码）：`Fake6::close` 删掉 FAKE6_TABLE 里所有规则、按名字找 concord6 删路由和链路；重载时新 listener 先起、
+  旧的后关，旧的会删掉新 listener 的规则（另一个核心 mark）和新 listener 重建的 concord6（另一个 ifindex）。
+  决定：close 只删与自己精确匹配的规则（上次 reconcile 装上的那条 `Fake6::rule`，加上按当前 dump 与自己核心 mark 算出的
+  `Fake6Rule::wanted`，用 `Fake6Rule::matches` 比较），FAKE6_TABLE 里别的形状不碰；删路由与链路前核对 concord6 的 ifindex
+  等于自己记下的 `self.index`，不等（或已没有、或自己从未建过）就视为自己的已随链路消失，只清状态。
+  参照 NetProxy dfa0788 `src/netproxyd/internal/host/google_firewall.go:232-275`（`repairGoogleFirewall` 先 `-S` 列规则，只删
+  `isGoogleFirewallRule` 精确匹配的，注释「unfamiliar rule shapes must remain untouched」）。
+  未解决（推断）：新旧 listener 核心 mark 相同（常见的同配置重载）时两边的规则是内核里同一条、链路也是被新 listener 接管的同一个
+  ifindex，旧的关闭仍会删掉；新 listener 的 fake6 监视器在 link 事件（及 Android 的 rule 事件）后 1 秒内 reconcile 补回
+  （F4 / F9），非 Android 的 Linux 上规则被删不会触发重算，要等下一次网络事件。彻底解决需进程内按规则 / ifindex 记引用，另议。
+- 问题 13（确认，按代码）：fake6 的 RTM_GETRULE dump 头原用 `IFINFOMSG_LEN`（16）；规则请求的固定头是 `struct fib_rule_hdr`
+  （12，`FIB_RULE_HDR_LEN`），内核在 NETLINK_GET_STRICT_CHK 套接字上会把多出的 4 字节当「header 后的非法数据」拒绝，普通套接字忽略。
+  改为 `fake6_rule_dump_header()`（12 字节，只填 family）。NetProxy dfa0788 无 fake6；它的规则 dump
+  （`src/netproxyd/internal/worker/network_route_unix.go:36` `handle.RuleList`）经 sagernet/netlink `RuleListFiltered`
+  （rule_linux.go:201-204）发的是 ifinfomsg、非 strict 套接字——这里不照搬，按内核 UAPI；TC 策略规则 dump（routing_netlink.rs NL4）
+  保持上游形状不动。
+- 问题 14（确认，按代码；不改代码）：本分支 `Fake6Resource` 自建一个 `NetworkUpdateMonitor`（DP-2），fix/dp1-reset-network 把
+  网络 / 默认接口监视器提到 listener 级（`StartState::listener_network()`）。两分支都合入后同一 listener 会有两个 rtnl 监视器，
+  一次网络变化 fake6 会被重算两次（第二次无事可做，但多一份 netlink 套接字和线程）。两分支未合并前无法在单分支修。
+  待办：**合入 dp1 后 Fake6Resource 改用 `StartState::listener_network()` 的 `NetworkUpdateMonitor`**（注册 / 注销回调，不自建、不自己 close），
+  并删掉 `start_fake6_monitor`（listener 级监视器是同一个 `NetworkUpdateMonitor`，Android 上同样订阅 rule 组，`network_groups(android)`）。
+- 单测：tc `fake6_runtime_tests` `f6_p7_close_leaves_what_is_not_ours`、`f6_p7_close_removes_the_recorded_rule_after_the_priority_moved`、
+  `f6b_p13_rule_dump_header_is_a_fib_rule_hdr`；FakeKernel 的 `rule_del` 改为按整条规则（优先级 + 选择器 + 表）删，与内核一致。
