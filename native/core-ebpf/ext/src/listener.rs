@@ -471,6 +471,8 @@ mod tests {
             redirect: None,
             start: StartState::default(),
             runtime: RuntimeState::default(),
+
+            fake6_diagnostics: None,
         };
         owned.resources.hooks.push(Box::new(StuckHook(fail.clone())));
         let err = close_owned(&mut owned, &slot).unwrap_err();
