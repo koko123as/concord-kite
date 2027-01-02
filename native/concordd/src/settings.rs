@@ -465,6 +465,19 @@ pub fn empty_is_value(k: &str) -> bool {
     Def::get().key(k).is_some_and(|d| d.kind == Kind::IfNames)
 }
 
+/// r14 A4-9: one editable key as the panel API reports it, the value gen really uses. Decision: a
+/// switch, number or choice (bool / int / enum) that is empty in settings.ini reports settings.def's
+/// default, as gen.rs (`gen_value`) and wifipolicy read it; every other key as written (`Ini::get`:
+/// a missing key is its default). Reference: NetProxy reads an unset scalar as its default
+/// (inbound/ebpf.go:95-102 dataPlane, enabledByDefault). Reason: `EBPF_LOCAL_ENABLED=` written by
+/// hand showed off in the panel while gen took the local path on.
+pub fn effective_value(ini: &Ini, k: &str) -> String {
+    match Def::get().key(k).map(|d| &d.kind) {
+        Some(Kind::Bool | Kind::Int { .. } | Kind::Enum(_)) => gen_value(ini, k),
+        _ => ini.get(k),
+    }
+}
+
 pub fn fake6_configured(ini: &Ini) -> String {
     let raw = ini.get("FAKE6");
     if !raw.is_empty() && fake6_ok(&raw) {

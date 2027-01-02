@@ -1353,7 +1353,8 @@ fn settings_get(ini: &Ini) -> String {
         ed.push(format!("{}:{}", json_str(k), json_str(v)));
     }
     for k in def.keys.iter().filter(|k| k.edit) {
-        ed.push(format!("{}:{}", json_str(&k.name), json_str(&ini.get(&k.name))));
+        // r14 A4-9: the value gen uses (an empty switch / choice is its default)
+        ed.push(format!("{}:{}", json_str(&k.name), json_str(&crate::settings::effective_value(ini, &k.name))));
     }
     let ro: Vec<String> = def
         .keys
@@ -2308,6 +2309,27 @@ fn mode(c: &Ctx) -> R {
 
 #[cfg(test)]
 mod tests {
+    /// r14 A4-9: an empty switch written by hand reports what gen uses (settings.def's default);
+    /// lists keep their empty value (DNS_UPSTREAMS empty = none, EBPF_SHARED_INTERFACE empty = [])
+    #[test]
+    fn settings_get_reports_the_value_gen_uses() {
+        let ini = Ini::parse("EBPF_LOCAL_ENABLED=\nEBPF_SHARED_ENABLED=\"\"\nAPP_MODE=\nDNS_UPSTREAMS=\nEBPF_SHARED_INTERFACE=\nSUB_UA=x\n");
+        let v = crate::json::parse(&settings_get(&ini)).unwrap();
+        let ed = |k: &str| v.get("editable").and_then(|e| e.get(k)).and_then(|x| x.as_str()).map(str::to_string);
+        assert_eq!(ed("EBPF_LOCAL_ENABLED").as_deref(), Some("1"));
+        assert_eq!(ed("EBPF_SHARED_ENABLED").as_deref(), Some("0"));
+        assert_eq!(ed("APP_MODE").as_deref(), Some("bypass"));
+        assert_eq!(ed("DNS_UPSTREAMS").as_deref(), Some(""));
+        assert_eq!(ed("EBPF_SHARED_INTERFACE").as_deref(), Some(""));
+        assert_eq!(ed("SUB_UA").as_deref(), Some("x"));
+        // a missing key: its default, as before
+        let v = crate::json::parse(&settings_get(&Ini::parse(""))).unwrap();
+        assert_eq!(
+            v.get("editable").and_then(|e| e.get("EBPF_SHARED_INTERFACE")).and_then(|x| x.as_str()),
+            Some("wlan2")
+        );
+    }
+
     use super::*;
 
     fn applied(st: &str, timed_out: bool, phase: &str) -> Applied {
