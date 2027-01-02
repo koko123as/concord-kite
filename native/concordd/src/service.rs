@@ -768,6 +768,10 @@ impl<'a> Svc<'a> {
                 let need = Duration::from_secs(APPLY_STOP_SECS + 1 + APPLY_GEN_SECS + APPLY_READY_SECS);
                 if deadline_left().is_some_and(|l| l < need) {
                     let _ = fs::remove_file(&next);
+                    // fix14 #5: the PUT went out unanswered and nothing follows it: whether the
+                    // core took it is unknown. Its own phase (not left at "reload"), so the caller
+                    // puts the files back without a second full apply under the lock
+                    self.phase("unknown");
                     self.log(&format!(
                         "controller did not take the profile ({code}), no time left to restart the core"
                     ));
@@ -1262,7 +1266,9 @@ const FAULT_SETTLE: Duration = Duration::from_millis(300);
 /// N-3: run/apply.phase, how far the last `service apply` got: prepared (generating; the core not
 /// touched) → reload (PUT sent) → committed (taken) | untouched (refused, or put back with its
 /// listeners running) | affected (put-back not taken, core stopped or restarted) | saved (core not
-/// running). NetProxy: the transaction journal's phase, config_transaction.go:191 / :369.
+/// running) | unknown (PUT unanswered and no time left to restart: the core left as it is, whether
+/// it took the profile is not known). NetProxy: the transaction journal's phase,
+/// config_transaction.go:191 / :369.
 pub const APPLY_PHASE_FILE: &str = "apply.phase";
 
 /// N-5: run/last_error of a core stopped because the profile put back after a failed apply /

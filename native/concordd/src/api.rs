@@ -225,6 +225,12 @@ enum RuntimeFix {
     /// it runs but on what is not the old profile, or nobody knows (put-back not taken, restarted,
     /// or the apply ran out of time after its PUT): the restored settings applied again
     Reapply,
+    /// fix14 #5: the PUT went unanswered and the apply had no time left to restart the core
+    /// (phase unknown): the files only, the answer says the core's state is unknown. No second
+    /// full apply under the state lock (NetProxy config_transaction.go:341-351: when the runtime
+    /// cannot be recovered safely the disk is restored, runtime recovery is not attempted and
+    /// the result is reported as partial)
+    Unknown,
 }
 
 /// N-2 / N-3: None when the new settings stay (the apply kept them, or ran out of time after the
@@ -240,6 +246,8 @@ fn runtime_fix(kept: bool, timed_out: bool, phase: &str, was_running: bool, runn
         RuntimeFix::Unchanged
     } else if !running_now {
         RuntimeFix::Start
+    } else if phase == "unknown" {
+        RuntimeFix::Unknown
     } else if matches!(phase, "reload" | "affected") {
         RuntimeFix::Reapply
     } else {
@@ -272,7 +280,7 @@ struct Txn {
 /// How an apply that did not keep the new settings was undone
 struct Undo {
     message: String,
-    /// unchanged | restored | failed
+    /// unchanged | restored | failed | unknown
     runtime: &'static str,
     runtime_error: String,
 }
@@ -353,6 +361,10 @@ impl Txn {
             RuntimeFix::Unchanged => {
                 return Ok(Some(Undo { message: base, runtime: "unchanged", runtime_error: String::new() }))
             }
+            RuntimeFix::Unknown => {
+                crate::util::log(c.p, "concordd", "apply failed, files put back, core state unknown (not re-applied)");
+                return Ok(Some(unknown_undo(&base)));
+            }
             RuntimeFix::Start => {
                 let o = run_service(c.p, &["start"], true, Limit::Start);
                 if o.timed_out {
@@ -387,6 +399,13 @@ impl Txn {
             },
         }))
     }
+}
+
+/// fix14 #5: the answer of an apply whose PUT went unanswered with no time left to restart: the
+/// files are back, the running core was left alone and its state is not known
+fn unknown_undo(base: &str) -> Undo {
+    let e = "核心控制器无应答，未重新应用原设置，核心当前状态未知".to_string();
+    Undo { message: format!("{base}；{e}，请检查或重启核心"), runtime: "unknown", runtime_error: e }
 }
 
 /// how long a request waits for the state lock before answering 409 (every holder now has a
@@ -1461,6 +1480,25 @@ mod tests {
         // not running before: the files only (NetProxy journal.WasRunning)
         assert_eq!(runtime_fix(false, false, "affected", false, false), Some(Unchanged));
         assert_eq!(runtime_fix(false, true, "reload", false, true), Some(Unchanged));
+    }
+
+    #[test]
+    fn no_time_left_is_unknown_not_reapply() {
+        use RuntimeFix::*;
+        // fix14 #5: PUT unanswered, no time left to restart (phase unknown): the files only, no
+        // second full `service apply` under the lock
+        assert_eq!(runtime_fix(false, false, "unknown", true, true), Some(Unknown));
+        assert_eq!(runtime_fix(false, true, "unknown", true, true), Some(Unknown));
+        // the core is gone meanwhile: started on the restored settings as before
+        assert_eq!(runtime_fix(false, false, "unknown", true, false), Some(Start));
+        // not running before: the files only
+        assert_eq!(runtime_fix(false, false, "unknown", false, true), Some(Unchanged));
+        // still a reload left at "reload" (cut off after the PUT) is re-applied
+        assert_eq!(runtime_fix(false, true, "reload", true, true), Some(Reapply));
+        let u = unknown_undo("应用失败，已恢复原设置（本次修改未保存）");
+        assert_eq!(u.runtime, "unknown");
+        assert!(u.message.contains("核心当前状态未知"));
+        assert!(u.json().starts_with("\"restored\":true,\"runtime\":\"unknown\",\"runtime_error\":"));
     }
 
     #[test]
