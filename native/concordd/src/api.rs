@@ -1182,9 +1182,18 @@ fn profile_get(c: &Ctx) -> R {
 /// of the current profile whose apply does not keep it puts them back too (r13 #1, 500). NetProxy
 /// subscription/edit.go:75-110 (Edit validates every field, ValidateSettings, before it writes the
 /// metadata once) and host/config.go:325-326.
+///
+/// A2-5 (r14): a new URL is downloaded at once (NetProxy subscription/edit.go:137-141: a changed
+/// URL sets requiresUpdate; host/subscriptions.go:142-162: EditSubscription saves the settings,
+/// then worker.UpdateGroup, and "更新失败不撤销已保存的订阅设置"). The download runs before the
+/// state lock (r13 #3, as profile_update_one); the settings are then saved in their own
+/// transaction, and the new subscription written in a second one over the profile directory as
+/// saved, applied when it is the current profile (one apply: the settings' own apply is left to
+/// it). A failed download, a write that stops or an apply that does not keep the subscription
+/// leaves the saved settings in place (only the subscription is put back): 500 with ok:false,
+/// saved:true, "设置已保存，但…" as the error.
 fn profile_set(c: &Ctx) -> R {
     c.post_only()?;
-    let _g = lock!(c);
     c.need_id()?;
     let d = c.p.prof.join(&c.id);
     if !(valid_id(&c.id) && d.is_dir()) {
@@ -1197,9 +1206,17 @@ fn profile_set(c: &Ctx) -> R {
         }
     }
     let fl = c.first_line_body();
+    let new_url = String::from_utf8_lossy(&fl).trim_end_matches('\n').to_string();
     if fl.len() > 1 {
-        let u = String::from_utf8_lossy(&fl);
-        crate::profile::check_url(u.trim_end_matches('\n')).map_err(|e| c.profile_err(&e))?;
+        crate::profile::check_url(&new_url).map_err(|e| c.profile_err(&e))?;
+    }
+    // A2-5: the new address, downloaded without the state lock
+    let changed = fl.len() > 1 && cat(&d.join("url")).lines().next().unwrap_or("") != new_url;
+    let fetched =
+        if changed { Some(crate::profile::fetch_update_url(c.p, &c.id, &new_url, download_deadline())) } else { None };
+    let _g = lock!(c);
+    if !(valid_id(&c.id) && d.is_dir()) {
+        return Err(c.profile_err("配置不存在"));
     }
     let (meta, url) = (d.join("meta"), d.join("url"));
     let txn = Txn::begin(c, &[meta.as_path(), url.as_path()])?;
@@ -1214,10 +1231,63 @@ fn profile_set(c: &Ctx) -> R {
         txn_step(c, &txn, r)?;
     }
     crate::updater::wake();
-    if !m.is_empty() && current_id(c.p) == c.id {
-        return Ok(ok(&apply_in(c, &txn)?));
+    let current = current_id(c.p) == c.id;
+    let f = match fetched {
+        None => {
+            if !m.is_empty() && current {
+                return Ok(ok(&apply_in(c, &txn)?));
+            }
+            return Ok(ok(""));
+        }
+        Some(Ok(f)) => f,
+        Some(Err(e)) => {
+            // the settings stay; the mode change of the current profile is still applied
+            let apply = if !m.is_empty() && current { Some(apply_in(c, &txn)?) } else { None };
+            return Err(saved_but(&format!("拉取新订阅失败：{}", redact(&e, &c.tok)), "", apply.as_deref()));
+        }
+    };
+    // the subscription from the new address, over the directory as just saved
+    let txn = Txn::begin(c, &[])?.dir(&d)?;
+    let w = match crate::profile::commit_update(c.p, &c.id, f) {
+        Ok(w) => w,
+        Err(e) => {
+            let back = match txn.restore_disk() {
+                Ok(()) => String::new(),
+                Err(re) => format!("；且恢复原文件失败：{re}"),
+            };
+            return Err(saved_but(&format!("写入新订阅失败：{e}{back}"), "", None));
+        }
+    };
+    if !w.is_empty() {
+        crate::util::log(c.p, "profile", &redact(&w, &c.tok));
     }
-    Ok(ok(""))
+    if !current {
+        return Ok(ok(""));
+    }
+    let mut a = c.apply_run();
+    match txn.finish(c, &mut a)? {
+        None => Ok(ok(&a.json())),
+        Some(u) => {
+            let msg = u.message.replace("已恢复原设置（本次修改未保存）", "已恢复原订阅内容");
+            let detail = format!("{} {}", a.state, a.message).trim().to_string();
+            Err(saved_but(&format!("新订阅{msg}"), &detail, Some(&format!("{},{}", u.json(), a.json()))))
+        }
+    }
+}
+
+/// A2-5 (r14): a=profile_set saved the settings but the new subscription did not come in
+/// (NetProxy host/subscriptions.go:158-161: Persisted stays true with the update's error): 500
+/// with ok:false, saved:true, the cause after "设置已保存，但", and the apply / undo objects
+fn saved_but(cause: &str, detail: &str, extra: Option<&str>) -> Response {
+    let extra = extra.filter(|x| !x.is_empty()).map(|x| format!(",{x}")).unwrap_or_default();
+    json(
+        "500 Internal Server Error",
+        format!(
+            "{{\"ok\":false,\"saved\":true,\"error\":{},\"detail\":{}{extra}}}",
+            json_str(&format!("设置已保存，但{cause}")),
+            json_str(detail)
+        ),
+    )
 }
 
 /// fix14-2 #2: the files of profile `dir` a put-yaml / put-rules / put-script writes (put-yaml
@@ -2789,6 +2859,8 @@ mod tests {
             ("script_url", daemon(&[Download, Apply, Recover])),
             ("settings", daemon(&[Apply, Apply, Recover])),
             ("profile_edit", daemon(&[Apply, Recover])),
+            // A2-5 (r14): a new URL is downloaded (before the lock), then written and applied
+            ("profile_set", daemon(&[Download, Apply, Recover])),
             ("core_stop", daemon(&[Stop, Quick])),
             ("core_start", daemon(&[Start, Quick])),
         ] {
@@ -2821,6 +2893,7 @@ mod tests {
             "script_url",
             "settings",
             "profile_edit",
+            "profile_set",
             "core_stop",
             "core_start",
         ] {

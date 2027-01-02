@@ -776,6 +776,20 @@ pub fn fetch_update(lay: &Layout, id: &str, deadline: Instant) -> R<Fetched> {
     if !nonempty(&d.join("url")) {
         return Err("这个配置不是 URL 订阅".into());
     }
+    fetch_from(lay, id, url, deadline)
+}
+
+/// A2-5 (r14): download profile `id`'s subscription from `url`, the address a=profile_set is
+/// about to save (its remote override script as fetch_update does); nothing is written. Its
+/// commit_update succeeds once `url` is the saved address.
+pub fn fetch_update_url(lay: &Layout, id: &str, url: &str, deadline: Instant) -> R<Fetched> {
+    need_id(lay, id)?;
+    check_url(url)?;
+    fetch_from(lay, id, url.to_string(), deadline)
+}
+
+fn fetch_from(lay: &Layout, id: &str, url: String, deadline: Instant) -> R<Fetched> {
+    let d = dir(lay, id);
     let g = download(lay, &url, Kind::Profile, deadline)?;
     let su = cat(&d.join("script_url"));
     let su = su.lines().next().unwrap_or("").to_string();

@@ -102,6 +102,9 @@ export const BACKEND_WORST_SECS = {
   script_url: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
   // the candidate check (APPLY), the apply, the recovery (R1-3)
   settings: LOCK_WAIT_SECS + 2 * APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
+  // A2-5 (r14): a=profile_set with a new URL downloads it first (before the lock), then saves
+  // the settings, writes and applies the new subscription, and recovers when the apply fails
+  profile_set: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
   // a profile edit of the current profile (yaml / rules / script without url) and the other POSTs
   profile_edit: LOCK_WAIT_SECS + APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
   // A3 (r12): core op=stop / start / restart, then `service status` when the core is gone
@@ -138,6 +141,9 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
       // A1 (r12): with a remote address the script is downloaded first
       if (post && q.url) return s(BACKEND_WORST_SECS.script_url);
       return post ? s(BACKEND_WORST_SECS.profile_edit) : 20000;
+    case 'profile_set':
+      // A2-5 (r14): a changed URL is downloaded and applied in the same request
+      return post ? s(BACKEND_WORST_SECS.profile_set) : 20000;
     case 'groupicon':
       return s(20);
     case 'appicon':
@@ -145,7 +151,7 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
       // apk_path), about 45 s in all; the default 20 s gave up before the daemon did
       return APPICON_LIMIT_SECS * 1000;
     default:
-      // profile_set / select / delete / yaml / rules / script / apply / revisions (a profile edit
+      // select / delete / yaml / rules / script / apply / revisions (a profile edit
       // of the current profile is a transaction too: its recovery after the apply)
       return post ? s(BACKEND_WORST_SECS.profile_edit) : 20000;
   }

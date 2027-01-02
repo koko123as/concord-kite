@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { applyFailed, applyResultText, getJson, getText, intervalOk, post, runLimitFor, URL_RE, type OkResult, type Profile, type Revision } from '../api';
+import { ApiError, applyFailed, applyResultText, getJson, getText, intervalOk, post, runLimitFor, URL_RE, type OkResult, type Profile, type Revision } from '../api';
 import { profilesErr, refreshProfiles, refreshProxies, refreshStatus, useProfiles } from '../data';
 import { ago, bytes, dateTime, daysLeft } from '../fmt';
 import { back, go } from '../router';
@@ -165,11 +165,27 @@ function EditSheet(props: { p: Profile; close: () => void }) {
     }
     setSaving(true);
     setSaveErr('');
-    const r = await runOr('正在保存配置 ' + p.id, () => post('profile_set', q, body), runLimitFor('profile_set', q));
+    // A2-5 (r14): a changed URL is downloaded in the same request; when that fails the daemon
+    // keeps the saved settings and says so (500, saved: true, NetProxy host/subscriptions.go:158-161)
+    const kept = { saved: false };
+    const r = await runOr(
+      '正在保存配置 ' + p.id,
+      () =>
+        post('profile_set', q, body).catch((e) => {
+          if (e instanceof ApiError && e.body?.saved === true) kept.saved = true;
+          throw e;
+        }),
+      runLimitFor('profile_set', q),
+    );
     setSaving(false);
     if (r.ok && r.value?.ok) {
       props.close();
       applyToast(r.value);
+      after();
+    } else if (!r.ok && kept.saved) {
+      // the settings are saved: the form closes, the list shows them, the error stays visible
+      props.close();
+      toast(r.error, 'error');
       after();
     } else if (!r.ok) {
       setSaveErr(r.error);

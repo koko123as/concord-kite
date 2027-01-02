@@ -42,6 +42,19 @@ impl Dm {
             .arg(format!("http://127.0.0.1:{}/cgi-bin/api?{q}", self.wp)));
         (o.out, read(&body))
     }
+    /// a POST with a body (text/plain, as the panel sends it): (status code, body)
+    fn post_body(&self, q: &str, data: &str) -> (String, String) {
+        let body = self.t.join("body");
+        rm(&body);
+        let o = run(Command::new("curl")
+            .args(["-s", "-m", "60", "-o"])
+            .arg(&body)
+            .args(["-w", "%{http_code}", "-X", "POST", "-H", "X-Token: tok", "-H", "Content-Type: text/plain"])
+            .arg("--data-binary")
+            .arg(data)
+            .arg(format!("http://127.0.0.1:{}/cgi-bin/api?{q}", self.wp)));
+        (o.out, read(&body))
+    }
     fn headers(&self, q: &str) -> String {
         run(Command::new("curl")
             .args(["-s", "-D", "-", "-o", "/dev/null", "-H", "X-Token: tok"])
@@ -367,6 +380,66 @@ fn daemon() {
         .unwrap_or(0);
     c.check(r > now(), "updater: rejected update retried later (retry_at)", read(d.join("profiles/pc/meta")));
     let _ = std::fs::remove_file(t.join("apply.reject"));
+    // A2-5 (r14): a new URL saved with a=profile_set is downloaded at once; a failed download (or
+    // an apply that does not keep the new subscription) does not undo the saved URL. NetProxy
+    // subscription/edit.go:137-141 (URL changed → requiresUpdate), host/subscriptions.go:142-162
+    // (UpdateGroup; 更新失败不撤销已保存的订阅设置)
+    mkdirs(d.join("profiles/pd"));
+    let old_cfg = "proxies:\n  - {name: old, type: direct}\n";
+    write(d.join("profiles/pd/url"), "https://sub.example.com/x\n");
+    write(d.join("profiles/pd/meta"), format!("name=D\ntype=url\nmode=full\ninterval=0\nupdated={}\n", now()));
+    write(d.join("profiles/pd/config.yaml"), old_cfg);
+    write(d.join("profiles/current"), "pd\n");
+    wait_until(30, || m.no_lock());
+    write(&calls, "");
+    let (code, body) = m.post_body("a=profile_set&id=pd", "https://sub.example.com/a");
+    c.check(
+        code == "200" && has(&calls, "profile-dl https://sub.example.com/a"),
+        "profile_set: A2-5 a new URL is downloaded at once",
+        format!("{code} {body} calls: {}", read(&calls)),
+    );
+    c.check(
+        read(d.join("profiles/pd/config.yaml")).trim_end() == "proxies: []" && has(&calls, "service apply"),
+        "profile_set: A2-5 the current profile's new subscription is written and applied",
+        format!("config.yaml: {}", read(d.join("profiles/pd/config.yaml"))),
+    );
+    write(&calls, "");
+    let (code, body) = m.post_body("a=profile_set&id=pd", "https://sub.example.com/b2");
+    c.check(
+        code == "500"
+            && json_ok(&body, "assert j['ok'] is False and j['saved'] is True and '设置已保存' in j['error']")
+            && read(d.join("profiles/pd/url")).trim_end() == "https://sub.example.com/b2"
+            && read(d.join("profiles/pd/config.yaml")).trim_end() == "proxies: []",
+        "profile_set: A2-5 a failed download keeps the saved URL and the old subscription (500, saved)",
+        format!("{code} {body} url: {}", read(d.join("profiles/pd/url"))),
+    );
+    write(&calls, "");
+    let (code, _) = m.post_body("a=profile_set&id=pd&name=D2", "");
+    c.check(
+        code == "200" && !has(&calls, "profile-dl .*/b2"),
+        "profile_set: A2-5 no download when the URL is unchanged",
+        read(&calls),
+    );
+    let (code, _) = m.post_body("a=profile_set&id=pd", "https://sub.example.com/b2");
+    c.check(
+        code == "200" && !has(&calls, "profile-dl .*/b2"),
+        "profile_set: A2-5 the same URL again downloads nothing",
+        read(&calls),
+    );
+    write(d.join("profiles/pd/config.yaml"), old_cfg);
+    write(t.join("apply.reject"), "");
+    write(&calls, "");
+    let (code, body) = m.post_body("a=profile_set&id=pd", "https://sub.example.com/a");
+    let _ = std::fs::remove_file(t.join("apply.reject"));
+    c.check(
+        code == "500"
+            && json_ok(&body, "assert j['ok'] is False and j['saved'] is True and j['restored'] is True")
+            && read(d.join("profiles/pd/url")).trim_end() == "https://sub.example.com/a"
+            && read(d.join("profiles/pd/config.yaml")) == old_cfg,
+        "profile_set: A2-5 a rejected apply puts the old subscription back, the new URL stays saved",
+        format!("{code} {body} config.yaml: {}", read(d.join("profiles/pd/config.yaml"))),
+    );
+    rm(d.join("profiles/pd"));
     write(d.join("profiles/current"), "pa\n");
     m.b(&["web", "stop"]);
     // not due when the daemon starts again below (its download would meet the next bin/curl)
