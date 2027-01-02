@@ -365,6 +365,36 @@ pub fn sooner(a: i32, b: Option<i32>) -> i32 {
     }
 }
 
+/// How long the events must stay quiet before the policy judges (a connect is link + address +
+/// route + rule, a burst of events in a few hundred milliseconds)
+pub const SETTLE_MS: i32 = 800;
+/// B4: the longest a burst is let settle, from its first event. Events that never stay quiet for
+/// SETTLE_MS (RAs or addresses changing all the time, a flapping VPN or hotspot, nl80211 MLME
+/// events while scanning) would otherwise put off the judgement, and a pending retry, for as long
+/// as they last; at this limit the policy judges once anyway.
+pub const SETTLE_MAX: Duration = Duration::from_secs(4);
+
+/// How long to wait for the next event of a burst that began at `first`, at `now`: SETTLE_MS, or
+/// what is left of SETTLE_MAX when that is less; None once SETTLE_MAX has passed (judge now).
+pub fn settle_wait_ms(first: Instant, now: Instant) -> Option<i32> {
+    let left = SETTLE_MAX.checked_sub(now.saturating_duration_since(first)).filter(|d| !d.is_zero())?;
+    Some(ms_until(now, now + left).min(SETTLE_MS))
+}
+
+/// Let a burst of events that began at `first` settle. Each round `round(now, wait)` reads the
+/// events that came (now: the clock's reading for it) and, with Some(ms), waits up to ms for
+/// another, answering whether one came; with None (SETTLE_MAX has passed) it waits for nothing
+/// and the burst ends. It ends as well once a wait passes with no event.
+pub fn settle(first: Instant, now: &mut dyn FnMut() -> Instant, round: &mut dyn FnMut(Instant, Option<i32>) -> bool) {
+    loop {
+        let t = now();
+        let ms = settle_wait_ms(first, t);
+        if !round(t, ms) || ms.is_none() {
+            break;
+        }
+    }
+}
+
 /// One event socket the thread keeps open while the policy is on (rtnetlink or nl80211's mlme)
 pub struct Sub {
     name: &'static str,
@@ -644,19 +674,20 @@ pub fn start(p: std::sync::Arc<Paths>) {
                 }
                 let mut look = false;
                 if r[1] || r[2] {
-                    // let a burst of events settle (a connect is link + address + route + rule)
-                    loop {
-                        let now = Instant::now();
+                    // let a burst of events settle (a connect is link + address + route + rule),
+                    // for SETTLE_MAX at most from its first event (B4)
+                    settle(Instant::now(), &mut Instant::now, &mut |now, ms| {
                         for s in subs.iter_mut() {
                             if s.fd() >= 0 && !drain(s.fd()) {
                                 s.broke(now, &mut log);
                             }
                         }
                         let ev = [subs[0].fd(), subs[1].fd()];
-                        if ev.iter().all(|&fd| fd < 0) || !wait(&ev, 800).iter().any(|x| *x) {
-                            break;
+                        match ms {
+                            Some(ms) if ev.iter().any(|&fd| fd >= 0) => wait(&ev, ms).iter().any(|x| *x),
+                            _ => false,
                         }
-                    }
+                    });
                     look = true;
                 }
                 // a socket down and due: subscribe again; a new subscription looks once more,
@@ -1308,6 +1339,70 @@ pub mod nl80211 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settle_waits_for_quiet_but_never_past_its_limit() {
+        // B4: SETTLE_MS for the next event, what is left of SETTLE_MAX near its end, none after it
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(settle_wait_ms(t0, t0), Some(SETTLE_MS));
+        assert_eq!(settle_wait_ms(t0, t0 + ms(3000)), Some(SETTLE_MS));
+        assert_eq!(settle_wait_ms(t0, t0 + ms(3500)), Some(500));
+        assert_eq!(settle_wait_ms(t0, t0 + ms(3999)), Some(1));
+        assert_eq!(settle_wait_ms(t0, t0 + SETTLE_MAX), None);
+        assert_eq!(settle_wait_ms(t0, t0 + ms(60_000)), None);
+    }
+
+    /// `settle` on a clock the test moves: an event comes every `every` ms for `for_ms` ms from
+    /// the first; returns (when the burst ended, rounds, the longest wait asked for)
+    fn settle_on(every: u64, for_ms: u64) -> (Duration, u32, i32) {
+        use std::cell::Cell;
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let (mut rounds, mut longest) = (0u32, 0i32);
+        settle(t0, &mut || clock.get(), &mut |now, wait| {
+            assert_eq!(now, clock.get());
+            rounds += 1;
+            let Some(w) = wait else { return false };
+            longest = longest.max(w);
+            let gone = now.duration_since(t0).as_millis() as u64;
+            // the next event: at the next multiple of `every`, while the events last
+            let next = (gone / every + 1) * every;
+            if next < for_ms && next - gone <= w as u64 {
+                clock.set(t0 + Duration::from_millis(next));
+                true
+            } else {
+                clock.set(now + Duration::from_millis(w as u64));
+                false
+            }
+        });
+        (clock.get().duration_since(t0), rounds, longest)
+    }
+
+    #[test]
+    fn settle_ends_a_burst_that_goes_quiet() {
+        // three events 100 ms apart, then quiet: judged SETTLE_MS after the last one
+        let (end, rounds, longest) = settle_on(100, 300);
+        assert_eq!(end, Duration::from_millis(200 + SETTLE_MS as u64));
+        assert_eq!(rounds, 3);
+        assert_eq!(longest, SETTLE_MS);
+    }
+
+    #[test]
+    fn settle_judges_at_its_limit_while_events_never_stop() {
+        // an event every 250 ms for an hour (never quiet for SETTLE_MS): judged at SETTLE_MAX
+        let (end, rounds, _) = settle_on(250, 3_600_000);
+        assert_eq!(end, SETTLE_MAX);
+        // 0, 250, …, 3750 ms, then the round at 4000 ms that reads the last events and ends
+        assert_eq!(rounds, 17);
+        // every 300 ms: the wait at 3900 ms is cut to the 100 ms left, no event in it, judged
+        let (end, rounds, _) = settle_on(300, 3_600_000);
+        assert_eq!(end, SETTLE_MAX);
+        assert_eq!(rounds, 14);
+        // events faster than a millisecond apart: the same limit
+        let (end, _, _) = settle_on(1, 3_600_000);
+        assert_eq!(end, SETTLE_MAX);
+    }
 
     fn l(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
