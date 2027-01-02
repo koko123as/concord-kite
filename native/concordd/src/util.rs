@@ -421,17 +421,19 @@ impl StateLock {
         loop {
             match fs::create_dir(&dir) {
                 Ok(()) => {
-                    let _ = fs::write(dir.join("pid"), format!("{me}\n"));
+                    // a lock whose pid could not be written names no holder: given up at once
+                    // (r13 http-review #3; NetProxy host/service_lock.go:65-67 removes the lock
+                    // directory when its pid file cannot be written)
+                    if fs::write(dir.join("pid"), format!("{me}\n")).is_err() {
+                        let _ = fs::remove_dir_all(&dir);
+                        return None;
+                    }
                     return Some(LockGuard { _g: g, dir });
                 }
                 Err(_) => {
-                    let holder = cat(&dir.join("pid"));
-                    if let Ok(h) = holder.trim().parse::<u32>() {
-                        if !pid_alive(h) || h == me {
-                            // stale (holder gone), or left behind by this daemon before a restart
-                            let _ = fs::remove_dir_all(&dir);
-                            continue;
-                        }
+                    if lock_left_behind(p, &dir, me) {
+                        let _ = fs::remove_dir_all(&dir);
+                        continue;
                     }
                     if Instant::now() >= deadline {
                         return None;
@@ -441,6 +443,47 @@ impl StateLock {
             }
         }
     }
+}
+
+/// How long run/api.lock may name no holder (its pid file empty, missing or not a number) before
+/// it counts as left behind: its taker writes the pid right after making the directory, so only a
+/// taker that died in between (or could not write, ENOSPC) leaves it like that for longer.
+const LOCK_NO_PID_STALE: Duration = Duration::from_secs(5);
+
+/// Whether run/api.lock was left behind and may be taken over (r13 http-review #3). Before, a
+/// lock without a readable pid never counted as stale, and a holder counted as alive as long as
+/// any process had its pid, so a `concordd service` killed with -9 whose pid was then reused, or
+/// a taker that died before writing its pid, made every change answer 409 until a reboot.
+/// Now: no pid for LOCK_NO_PID_STALE (by the directory's mtime), this process's own pid (left by
+/// an earlier daemon with it), or a pid that is not a live concordd: pid_matches, the check the
+/// boot cleanup already made (clean_stale_run) and NetProxy's processMatches
+/// (service/control.go:381-394: /proc/<pid>/exe, else cmdline, against the executable; zombies
+/// do not count, host/service_process_unix.go). Every taker of this lock is a concordd: the
+/// daemon, `concordd service`, the update job and the installer (run from bin/concordd; a
+/// binary replaced by an upgrade still matches through its " (deleted)" name). NetProxy holds
+/// its service lock with an flock the kernel drops when the holder dies
+/// (processlock/lock.go:23-65, host/service_lock.go:36-43); the directory lock stays here for
+/// the scripts and CLI that know it, with the holder checked instead.
+fn lock_left_behind(p: &Paths, dir: &Path, me: u32) -> bool {
+    match cat(&dir.join("pid")).trim().parse::<u32>() {
+        Ok(h) => h == me || !pid_matches(h, &concordd_exes(p).iter().map(PathBuf::as_path).collect::<Vec<_>>()),
+        Err(_) => fs::metadata(dir)
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed().is_ok_and(|age| age >= LOCK_NO_PID_STALE))
+            // gone already: nothing to remove, the next create_dir tells
+            .unwrap_or(true),
+    }
+}
+
+/// The concordd binaries a state lock holder may run: the installed one (self_exe) and this one
+fn concordd_exes(p: &Paths) -> Vec<PathBuf> {
+    let mut v = vec![self_exe(p)];
+    if let Ok(me) = std::env::current_exe() {
+        if !v.contains(&me) {
+            v.push(me);
+        }
+    }
+    v
 }
 
 pub static STATE_LOCK: StateLock = StateLock::new();
@@ -968,6 +1011,83 @@ mod pid_tests {
         write_pid(&pf, std::process::id()).unwrap();
         assert_eq!(alive_exe(&pf, &[me.as_path()]), None);
         let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod state_lock_tests {
+    // r13 http-review #3: when run/api.lock counts as left behind (util.rs lock_left_behind;
+    // NetProxy service/control.go:381-394 processMatches, host/service_lock.go:58-70)
+    use super::*;
+
+    fn paths(n: &str) -> Paths {
+        let d = std::env::temp_dir().join(format!("concordd-r13-lock-{n}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("run")).unwrap();
+        fs::create_dir_all(d.join("bin")).unwrap();
+        Paths { dir: d.clone(), run: d.join("run"), ..Paths::from_env() }
+    }
+
+    fn hold(p: &Paths, pid: &str) {
+        fs::create_dir_all(p.run.join("api.lock")).unwrap();
+        fs::write(p.run.join("api.lock/pid"), pid).unwrap();
+    }
+
+    /// a live process running the installed concordd (a copy of sleep in its place)
+    fn concordd_holder(p: &Paths) -> std::process::Child {
+        let sleep = ["/bin/sleep", "/usr/bin/sleep"].into_iter().find(|s| Path::new(s).exists()).unwrap();
+        fs::copy(sleep, p.bin("concordd")).unwrap();
+        Command::new(p.bin("concordd")).arg("30").spawn().unwrap()
+    }
+
+    #[test]
+    fn a_live_concordd_holder_keeps_it() {
+        let p = paths("live");
+        let l = StateLock::new();
+        let mut h = concordd_holder(&p);
+        // give the child its exec
+        std::thread::sleep(Duration::from_millis(100));
+        hold(&p, &format!("{}\n", h.id()));
+        assert!(l.take(&p, Duration::ZERO).is_none());
+        assert!(p.run.join("api.lock").is_dir());
+        let _ = h.kill();
+        let _ = h.wait();
+        // the holder gone: taken over
+        assert!(l.take(&p, Duration::ZERO).is_some());
+        let _ = fs::remove_dir_all(&p.dir);
+    }
+
+    #[test]
+    fn a_reused_pid_is_no_holder() {
+        // the holder killed with -9 and its pid taken by some other program: taken over at once
+        let p = paths("reused");
+        let l = StateLock::new();
+        let mut other = Command::new("sleep").arg("30").spawn().unwrap();
+        hold(&p, &format!("{}\n", other.id()));
+        let g = l.take(&p, Duration::ZERO).expect("taken over");
+        assert_eq!(cat(&p.run.join("api.lock/pid")).trim(), std::process::id().to_string());
+        drop(g);
+        assert!(!p.run.join("api.lock").exists());
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = fs::remove_dir_all(&p.dir);
+    }
+
+    #[test]
+    fn no_pid_is_stale_after_a_few_seconds() {
+        let p = paths("nopid");
+        let l = StateLock::new();
+        for pid in ["", "\n", "x\n"] {
+            // just made (its taker about to write the pid): waited for
+            hold(&p, pid);
+            assert!(l.take(&p, Duration::ZERO).is_none(), "{pid:?}");
+            // older than LOCK_NO_PID_STALE: left behind, taken over
+            let old = SystemTime::now() - LOCK_NO_PID_STALE - Duration::from_secs(1);
+            fs::File::open(p.run.join("api.lock")).unwrap().set_modified(old).unwrap();
+            let g = l.take(&p, Duration::ZERO).expect("taken over");
+            drop(g);
+        }
+        let _ = fs::remove_dir_all(&p.dir);
     }
 }
 

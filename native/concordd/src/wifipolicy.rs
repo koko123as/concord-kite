@@ -1819,12 +1819,21 @@ mod tests {
         std::fs::create_dir_all(&p.run).unwrap();
         let st = State { policy_direct: true, note: "n".into(), ..State::default() };
         st.save(&p.run);
-        // run/api.lock held by another live process (pid 1 always is)
+        // run/api.lock held by another live concordd (r13 http-review #3: a holder must be a
+        // concordd, util.rs lock_left_behind; pid 1 used to stand in for it): a copy of sleep as
+        // the installed bin/concordd
+        std::fs::create_dir_all(d.join("bin")).unwrap();
+        let sleep = ["/bin/sleep", "/usr/bin/sleep"].into_iter().find(|s| std::path::Path::new(s).exists()).unwrap();
+        std::fs::copy(sleep, p.bin("concordd")).unwrap();
+        let mut holder = std::process::Command::new(p.bin("concordd")).arg("30").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
         std::fs::create_dir_all(p.run.join("api.lock")).unwrap();
-        std::fs::write(p.run.join("api.lock/pid"), "1\n").unwrap();
+        std::fs::write(p.run.join("api.lock/pid"), format!("{}\n", holder.id())).unwrap();
         assert_eq!(evaluate_within(&p, false, true, Duration::ZERO), Outcome::LockBusy);
         assert_eq!(State::load(&p.run), st);
         assert!(p.run.join("api.lock").is_dir());
+        let _ = holder.kill();
+        let _ = holder.wait();
         let _ = std::fs::remove_dir_all(&d);
     }
 
