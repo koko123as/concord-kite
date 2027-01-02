@@ -595,6 +595,7 @@ textarea.field-input { font-size: 14px; line-height: 20px; min-height: 120px; }
   background: var(--card); border-radius: 20px; padding: 12px 12px 11px; min-height: 88px;
 }
 .proxy-card.selected { box-shadow: inset 0 0 0 2px var(--primary); }
+.proxy-card:disabled { cursor: progress; color: inherit; }
 .proxy-top { display: flex; align-items: flex-start; gap: 4px; }
 .proxy-name {
   flex: 1; min-width: 0; font-size: 15px; line-height: 20px; font-weight: 600; color: var(--on-surface-variant);

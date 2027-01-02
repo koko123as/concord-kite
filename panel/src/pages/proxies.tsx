@@ -72,7 +72,7 @@ export function Delay(props: { name: string; proxy?: Proxy; onTest?: () => void;
   );
 }
 
-function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boolean; toggle: () => void; filter: string }) {
+function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boolean; toggle: () => void; filter: string; selecting: boolean; setSelecting: (v: boolean) => void }) {
   const g = props.group;
   const [, setN] = useState(0);
   const rerender = () => setN((n) => n + 1);
@@ -127,14 +127,19 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
       toast(`${g.name} 是自动选择的策略组（${g.type}），不能手动选择`);
       return;
     }
-    if (g.now === n) return;
-    const prev = g.now;
-    patchProxy(g.name, { now: n });
+    // r14 A5R-7: one selection at a time, and the core has the last word: afterwards the groups
+    // are read again, also after a refusal (no local roll back to a value that may be stale)
+    // (NetProxy PolicyViewModel.kt:78-80 canSelect needs !operating, 336-375; policy.go:286-295)
+    if (props.selecting || g.now === n) return;
+    props.setSelecting(true);
     try {
       await selectProxy(g.name, n);
+      patchProxy(g.name, { now: n });
     } catch (e) {
-      patchProxy(g.name, { now: prev });
       toast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      props.setSelecting(false);
+      await refreshProxies();
     }
   };
   const locate = () => {
@@ -176,7 +181,7 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
             const p = props.all[n];
             const on = g.now === n;
             return (
-              <button key={n} class={`proxy-card ${on ? 'selected' : ''}`} data-proxy={g.name + '\u0000' + n} onClick={() => select(n)}>
+              <button key={n} class={`proxy-card ${on ? 'selected' : ''}`} data-proxy={g.name + '\u0000' + n} disabled={props.selecting} onClick={() => select(n)}>
                 <span class="proxy-top">
                   <span class="proxy-name">{n}</span>
                   {on && <SelectionBadge size={22} />}
@@ -202,6 +207,7 @@ export function Proxies() {
   const mode = useMode().mode || 'rule';
   const [q, setQ] = useState('');
   const [search, setSearch] = useState(false);
+  const [selecting, setSelecting] = useState(false);
   const groups = orderedGroups(proxies, mode === 'global');
   const toggle = (n: string) => {
     const next = open.includes(n) ? open.filter((x) => x !== n) : [...open, n];
@@ -254,7 +260,7 @@ export function Proxies() {
             </div>
           )}
           {groups.map((g) => (
-            <GroupBlock key={g.name} group={g} all={proxies} open={open.includes(g.name) || !!q} toggle={() => toggle(g.name)} filter={q} />
+            <GroupBlock key={g.name} group={g} all={proxies} open={open.includes(g.name) || !!q} toggle={() => toggle(g.name)} filter={q} selecting={selecting} setSelecting={setSelecting} />
           ))}
         </div>
       )}
