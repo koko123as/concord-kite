@@ -721,10 +721,13 @@ def main():
         check(wait_for(lambda: page.evaluate(icon_ok, "com.example.chat") and page.evaluate(icon_ok, "com.example.video")), "access: app icons from the APKs (a=appicon: chat PNG, video adaptive WebP)")
         row("显示系统应用").click()
         # an app without a bitmap icon (settings: framework icon): 404 "no icon" -> the placeholder.
-        # Its first lookup runs `pm` (up to 2 x 15 s) and parses the APK before the 404, so it may
-        # take longer than 25 s on the runner (run 53294238990: asked and answered 404, past the wait).
-        settings_ok = wait_for(lambda: ("com.android.settings", 404) in appicon_answers and page.evaluate("""() => { const i = document.querySelector('img.app-icon[data-pkg="com.android.settings"]');
-            return !!i && i.src.startsWith('data:image/svg') }"""), 60)
+        # The page is asked first on every try: Playwright's sync API delivers the "response"
+        # events (appicon_answers) only while a Playwright call runs, never during wait_for's
+        # time.sleep, so with the list check first (short-circuit) the 404 that had already come
+        # was not seen until the wait was over (runs 53287975657 / 53292302460 / 53294238990).
+        # 25 s: the panel gives up an a=appicon request after 20 s (api.ts timeoutFor default GET).
+        settings_ok = wait_for(lambda: page.evaluate("""() => { const i = document.querySelector('img.app-icon[data-pkg="com.android.settings"]');
+            return !!i && i.src.startsWith('data:image/svg') }""") and ("com.android.settings", 404) in appicon_answers, 25)
         settings_img = page.evaluate("""() => { const i = document.querySelector('img.app-icon[data-pkg="com.android.settings"]');
             return i ? i.getAttribute('src').slice(0, 40) + ' ' + JSON.stringify(i.getBoundingClientRect()) : 'no img' }""")
         check(settings_ok, f"access: app without an icon -> 404 -> placeholder (answers {appicon_answers}, asked {appicon_asked}, failed {appicon_failed}, img {settings_img})")
