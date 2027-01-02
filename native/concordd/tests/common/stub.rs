@@ -305,6 +305,11 @@ fn daemon_cmd(args: &[String]) -> i32 {
         err("boom https://sub.example.com/x\n");
         return 1;
     }
+    // A2-1 (r14): the core rejects what the updater applied while $STUB_DIR/apply.reject exists
+    if arg(args, 0) == "apply" && flag("apply.reject") {
+        out("REJECTED 核心拒绝了新配置：bad proxy\n");
+        return 1;
+    }
     out("OK\n");
     0
 }
