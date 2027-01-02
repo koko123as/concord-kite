@@ -271,6 +271,9 @@ function ModeCard() {
     // save that mode as the default one (a=mode POST saves the default, NetProxy
     // host/mode.go::ApplyMode), e.g. 直连 shown while the Wi-Fi policy keeps the core direct
     if (m === mode) return;
+    // A1-7: also while the core is stopped, as NetProxy (CatalogDashboardContent.kt:229 enables the
+    // mode whatever the service state; host/mode.go ApplyMode saves it and returns when the core
+    // is not running; concordd a=mode answers how:"saved")
     // A1-6: one switch at a time, not while the core starts / stops (the daemon's state lock
     // would answer the second one 409 after 20 s and put the highlight back to a stale value)
     if (getState().pending.some((p) => p === MODE_OP || CORE_OPS.includes(p))) return;
@@ -299,7 +302,7 @@ function ModeCard() {
       <InfoHeader icon="outbound" title="出站模式" badge={busy ? <Spinner size={18} /> : undefined} />
       <Segmented
         stacked
-        disabled={!running || locked}
+        disabled={locked}
         value={mode}
         onChange={change}
         options={[

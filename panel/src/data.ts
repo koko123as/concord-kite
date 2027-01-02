@@ -1,6 +1,6 @@
 // Shared data: module status polling and the core's live streams (shared, ref-counted).
 import { useEffect, useState } from 'preact/hooks';
-import { getJson, type Profile, type Status } from './api';
+import { getJson, type ModeAnswer, type Profile, type Status } from './api';
 import { getState, setState, useStore } from './store';
 import { stream, type ConnSnapshot, getConfigs, getProxies, type Proxy } from './clash';
 
@@ -172,8 +172,17 @@ const modeL = new Set<() => void>();
 export async function refreshMode(): Promise<void> {
   const key = coreKey();
   if (!key) {
-    coreMode = '';
+    // A1-7: no core, so no mode of its own: the saved default mode is the one the next start
+    // takes (GET a=mode defaultMode), as NetProxy service/control.go:153-156 shows
+    // ConfiguredOutboundMode while stopped
     coreModeError = '';
+    try {
+      const v = await getJson<ModeAnswer>('mode');
+      if (coreKey()) return;
+      coreMode = String(v?.defaultMode || '').toLowerCase();
+    } catch {
+      coreMode = '';
+    }
   } else {
     try {
       const c = await getConfigs();
