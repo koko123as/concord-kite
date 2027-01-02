@@ -628,3 +628,25 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   3. 窗口剩余时间参与等待计算，到点不会多等一个 800 ms。
 - 单测（注入时钟）：`wifipolicy.rs` `settle_waits_for_quiet_but_never_past_its_limit`、`settle_ends_a_burst_that_goes_quiet`、
   `settle_judges_at_its_limit_while_events_never_stop`（每 250 / 300 / 1 ms 一条事件持续一小时，均在 4 秒判定）。
+
+## B1（r12 bughunt）：模块升级安装超时 / 失败后核心停着无人恢复：已定（concordd 侧兜底）
+
+- 问题（确认，r12-bughunt）：`update.rs` 的安装器运行超过 `CONCORDD_LIMIT_INSTALL`（默认 300 s）时，`run_limited` 对整个进程组
+  kill -9，`customize.sh` 一并被杀，它末尾的 `restore`（升级前在跑的核心再 `service start`）不会执行；核心可能停着，job 只写
+  「安装超时」，不说核心状态。
+- 决定：concordd 的升级流程在拿到状态锁后、运行安装器前记下核心是否在跑（`fetch::core_running`，与 `customize.sh` 的 `pidof`
+  同义）。安装器超时或以非 0 结束时，仍在锁内：原来在跑、现在没跑就补一次 `service start`（`Limit::Start`，`CONCORD_LOCKED`
+  传给它，沿用锁持有者），结束后再看核心是否在跑。job 结果（面板显示的 message）在原来的「安装超时 / 安装失败：…」后写明核心
+  状态：「核心已恢复运行」/「核心仍在运行」/「核心升级前未运行，保持停止」/「核心未能恢复（原因），请在面板手动启动核心」；
+  恢复前 job 的 step 为 `restore`。面板等待上限 `UPGRADE_WAIT_MS` 加上这一次启动的 120 s。`customize.sh` 不改。
+- 参考 NetProxy（dfa0788 `src/packaging/android/customize.sh`，确认）：`stop_proxy_if_running` :99-111 停服前记
+  `PROXY_WAS_RUNNING`（:105-106）；`restore_live_service` :115-128 只在停过服且原来在跑时以 `mode=resume` 启动，并等守护进程
+  报就绪才算恢复；热更新成功（:278）和失败（:320-321）都走它，恢复不成记 `service.restore_failed`。
+- 理由：
+  1. 兜底必须在不会被一起杀掉的一方：安装器整组被 SIGKILL，`customize.sh` 里的 `trap` 收不到 SIGKILL，靠 trap 的方案对超时这个
+     场景无效；job 进程本身不在安装器进程组里，安装器结束后仍在、仍持锁，所以由它补启动。
+  2. 只在「原来在跑且现在没跑」时启动，照 NetProxy 的 resume 条件；原来就停着的核心不会被升级失败拉起来。
+  3. 「恢复」以启动后核心确实在跑为准（NetProxy 等 daemon.pid.ready），`service start` 返回 0 但核心没起来也报未能恢复。
+  4. 成功路径不变：安装成功时由 `customize.sh` 的 `restore` 按原状态恢复（`applied_message`）。
+- 单测：`update.rs` `failed_install_restores_a_core_that_ran_before`（注入「核心是否在跑」与「启动」两个函数，覆盖未运行 / 仍在跑 /
+  恢复成功 / 启动成功但没起来 / 启动失败五种情况）。

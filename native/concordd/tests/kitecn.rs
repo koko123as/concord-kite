@@ -14,7 +14,7 @@ fn list(base: u32, n: u32) -> String {
 
 #[test]
 fn kitecn() {
-    need(&["curl"]);
+    need(&["curl", "flock"]);
     let mut c = Checks::new("kitecn");
     let t = Tmp::new("kitecn");
     let w = t.join("www");
@@ -106,6 +106,78 @@ fn kitecn() {
         "changed list: file differs",
     );
     c.check(read(&calls).trim_end() == "service reload", "changed list: core reloaded", read(&calls));
+    let pend = d.join("run/kite-cn-reload.pending");
+    c.check(!exists(&pend), "changed list: reload done, nothing owed", "changed list: reload still owed");
+
+    // ---- 问题 2: a reload still owed (the panel wrote the list but did not get the state lock, or
+    // the reload failed) is done by the next update although the list did not change again, instead
+    // of answering 已是最新 with the core on the old list (NetProxy runtime_sync_pending)
+    write(&pend, "left-by-the-panel\n");
+    let o = kc(&["update"], &url("cn2.list"));
+    c.check(
+        o.rc == 0 && o.out.trim_end() == "OK kite-cn 网段已更新（1001 条）",
+        "owed reload: done by the next update of the same list",
+        format!("owed: rc={} {}", o.rc, o.both()),
+    );
+    c.check(read(&calls).trim_end() == "service reload", "owed reload: core reloaded", read(&calls));
+    c.check(!exists(&pend), "owed reload: nothing owed after it", "owed reload: marker left");
+    // a reload that fails stays owed; the next update (same list) does it
+    write(&calls, "");
+    let o = run(Command::new(concordd())
+        .args(["kitecn", "update"])
+        .env("CONCORD_DIR", &d)
+        .env("CURL_NO_DOH", "1")
+        .env("KITE_CN_URL", url("cn.list"))
+        .env("CONCORDD_SERVICE_CMD", which("false").unwrap())
+        .env_remove("CONCORD_LOCKED"));
+    c.check(
+        o.rc == 0 && o.out.trim_end() == "OK kite-cn 网段已更新（1200 条），但核心重新加载失败，稍后自动重试",
+        "failed reload: said so",
+        format!("failed reload: rc={} {}", o.rc, o.both()),
+    );
+    c.check(exists(&pend), "failed reload: still owed", "failed reload: marker gone");
+    let o = kc(&["update"], &url("cn.list"));
+    c.check(
+        o.rc == 0
+            && o.out.trim_end() == "OK kite-cn 网段已更新（1200 条）"
+            && read(&calls).trim_end() == "service reload",
+        "failed reload: the next update of the same list reloads",
+        format!("after failed reload: rc={} {} calls={}", o.rc, o.both(), read(&calls)),
+    );
+    c.check(!exists(&pend), "failed reload: nothing owed once reloaded", "failed reload: marker left");
+    // back to the changed list for the cases below
+    let o = kc(&["update"], &url("cn2.list"));
+    c.check(o.rc == 0 && read(&file) == want, "back to the changed list", format!("back: rc={} {}", o.rc, o.both()));
+
+    // ---- 问题 4: one download at a time: while another holds run/kite-cn.lock (the daemon's
+    // updater or panel), the terminal's update is refused at once and writes nothing
+    // (sh takes the flock on its fd 9 and execs sleep with it: killing that one pid frees it)
+    let holder = Bg::spawn(
+        Command::new("sh")
+            .arg("-c")
+            .arg("exec 9>\"$1\"; flock 9; exec sleep 300")
+            .arg("sh")
+            .arg(d.join("run/kite-cn.lock")),
+    );
+    let t0 = std::time::Instant::now();
+    let mut held = false;
+    while !held && elapsed_ms(t0) < 5000 {
+        held = run(Command::new("flock").args(["-n"]).arg(d.join("run/kite-cn.lock")).arg("true")).rc != 0;
+    }
+    let m0 = mtime(&file);
+    let o = kc(&["update"], &url("cn.list"));
+    c.check(
+        held && o.rc == 1 && o.out.trim_end() == "ERROR 正在更新 kite-cn 网段，请稍后再试",
+        "second download while one runs: refused",
+        format!("busy: held={held} rc={} {}", o.rc, o.both()),
+    );
+    c.check(
+        read(&file) == want && mtime(&file) == m0 && read(&calls).is_empty() && !exists(&pend),
+        "second download: nothing written, nothing reloaded",
+        "second download touched the list",
+    );
+    c.check(no_scratch(), "second download: no scratch left", "second download: scratch left");
+    drop(holder);
 
     // ---- bad lists: the old file stays, no reload, the reason in the answer and service.log
     let bad: Vec<(&str, String, &str)> = vec![

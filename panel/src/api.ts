@@ -62,7 +62,9 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
     case 'mode':
       return s(120 + 15);
     case 'update':
-      return q.op === 'module' ? s(180) : s(30);
+      // op=module only starts the background job (202 at once, N-1); its end is read with
+      // op=progress (upgradeModule below, UPGRADE_WAIT_MS)
+      return q.op === 'module' ? s(20) : s(30);
     case 'profile_add':
       return s(180 + 90);
     case 'profile_update':
@@ -156,6 +158,45 @@ export async function post<T = OkResult>(a: string, q: Query = {}, body = ''): P
 }
 export async function postText(a: string, q: Query = {}, body = ''): Promise<string> {
   return (await raw(a, q, body)).text();
+}
+
+/** The module upgrade's background job (GET a=update&op=progress; run/upgrade.json). */
+export interface UpgradeJob {
+  state: 'idle' | 'running' | 'ok' | 'error';
+  step?: string;
+  message?: string;
+}
+
+/**
+ * How long the panel follows an upgrade job at most (API-7): the backend's worst case, the
+ * downloads' shared limit (CONCORDD_LIMIT_DOWNLOAD 180 s), the wait for the state lock the
+ * install runs under (120 s, step `lock`), the installer's (CONCORDD_LIMIT_INSTALL 300 s), the
+ * core's restart after a failed or timed-out install (B1, step `restore`, CONCORDD_LIMIT_START
+ * 120 s) and a margin. The job ends by those limits itself.
+ */
+export const UPGRADE_WAIT_MS = (180 + 120 + 300 + 120 + 60) * 1000;
+
+/**
+ * Upgrade the module (N-1): POST starts the backend's job, then its progress is read until it
+ * ends. The install restarts the panel backend, so a failed read in between (no connection for a
+ * moment) is waited out; the result survives the restart in run/upgrade.json.
+ */
+export async function upgradeModule(onStep?: (step: string) => void, waitMs = UPGRADE_WAIT_MS, everyMs = 1500): Promise<OkResult> {
+  let j = await post<UpgradeJob>('update', { op: 'module' });
+  const end = Date.now() + waitMs;
+  while (j.state === 'running') {
+    if (j.step) onStep?.(j.step);
+    if (Date.now() > end) throw new ApiError(`模块升级 ${Math.round(waitMs / 1000)} 秒内没有结束，请稍后在「检查更新」查看结果`, 0);
+    await new Promise((r) => setTimeout(r, everyMs));
+    try {
+      j = await getJson<UpgradeJob>('update', { op: 'progress' });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) throw e;
+      // the backend restarting (concordd install's web restart): read again
+    }
+  }
+  if (j.state === 'ok') return { ok: true, message: j.message };
+  throw new ApiError(j.message || '模块升级失败', 500);
 }
 
 /** Checks a password without touching the stored one. */

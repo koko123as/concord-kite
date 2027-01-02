@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart } from '../api';
+import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart, upgradeModule, UPGRADE_WAIT_MS } from '../api';
 import { refreshStatus, useRunning } from '../data';
 import { back, go } from '../router';
 import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
@@ -415,8 +415,8 @@ function UpdatePage() {
   const check = () => (checking ? Promise.resolve() : keep(keptCheck, '正在检查更新', () => getJson<UpdateCheck>('update', { op: 'check' })));
   const upgrading = pending.includes('正在升级模块');
   const upgrade = async () => {
-    if (!(await confirmDialog({ title: '升级模块', message: '下载新版模块并安装（核心随模块更新），重启手机后生效。', confirmText: '升级' }))) return;
-    const r = await run('正在升级模块', () => post('update', { op: 'module' }));
+    if (!(await confirmDialog({ title: '升级模块', message: '下载新版模块并安装（核心随模块更新），安装后立即生效：代理会短暂停止，面板后台会重启。', confirmText: '升级' }))) return;
+    const r = await run('正在升级模块', () => upgradeModule(), UPGRADE_WAIT_MS + 30000);
     if (r?.ok) toast(r.message || '完成', 'success');
     refreshStatus();
     check();

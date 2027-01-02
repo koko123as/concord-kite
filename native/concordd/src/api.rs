@@ -975,11 +975,29 @@ fn script_result(o: &Out, dflt: &str, tok: &str) -> R {
 /// the answer is the same 504 as for a script that timed out
 fn kitecn_update(c: &Ctx) -> R {
     c.post_only()?;
-    let _g = lock!(c);
+    // BUG-8: the download runs without the state lock (the list is written atomically); only the
+    // reload takes it. 问题 4: one download at a time is kitecn::update's own (a flock shared with
+    // the updater and the terminal): BUSY -> 409 at once.
     let l = Limit::Download;
     let t0 = std::time::Instant::now();
-    let r = crate::kitecn::update_now(c.p, t0 + l.dur());
+    let r = crate::kitecn::update(c.p, t0 + l.dur());
+    // 问题 2: a written list leaves its reload owed (run/kite-cn-reload.pending) until a holder of
+    // the state lock did it: here when the lock comes within LOCK_WAIT, else the updater (woken
+    // now) or the next press, which reloads even when the list did not change again (NetProxy
+    // worker/update.go:46-87: the subscription stays persisted with runtime_sync_pending and the
+    // next sync applies it)
     crate::updater::wake();
+    let r = match r {
+        Ok(changed) if changed || crate::kitecn::reload_pending(c.p) => {
+            let Some(_g) = STATE_LOCK.take(c.p, LOCK_WAIT) else {
+                return Err(fail("kite-cn 网段已下载，核心正忙，稍后自动重新加载", "409 Conflict"));
+            };
+            Ok(crate::kitecn::updated(c.p, crate::kitecn::apply_pending(c.p)))
+        }
+        Ok(_) => Ok(crate::kitecn::unchanged()),
+        Err(e) if e == crate::kitecn::BUSY => return Err(fail(&e, "409 Conflict")),
+        Err(e) => Err(e),
+    };
     match r {
         Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m)))),
         Err(_) if t0.elapsed() >= l.dur() => {
@@ -995,14 +1013,18 @@ fn update(c: &Ctx) -> R {
     match c.q("op").as_str() {
         // no state lock: a check changes nothing; it is bounded (update.rs)
         "check" | "" => Ok(json("200 OK", crate::update::check(c.p))),
+        // N-1 / API-7: a background job (update.rs job_start), no state lock held here (the
+        // installer's customize.sh stops the service with the lock it takes itself, and
+        // `concordd install` restarts this backend): 202 at once, then op=progress until it ends
         "module" => {
             c.post_only()?;
-            let _g = lock!(c);
-            match crate::update::module(c.p) {
-                Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m)))),
-                Err(e) => Err(fail(&e, "500 Internal Server Error")),
+            match crate::update::job_start(c.p) {
+                Ok(()) => Ok(json("202 Accepted", "{\"ok\":true,\"state\":\"running\"}".into())),
+                Err(e) => Err(fail(&e, "409 Conflict")),
             }
         }
+        // the job's step and result (run/upgrade.json, kept across the backend's restart)
+        "progress" => Ok(json("200 OK", crate::update::job_status(c.p))),
         _ => Err(bad("bad op")),
     }
 }

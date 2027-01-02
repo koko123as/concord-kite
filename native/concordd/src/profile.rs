@@ -718,6 +718,22 @@ pub fn disposition_name(cd: &str) -> String {
 
 /// download profile `id` into place; the previous copy stays when the new one is not usable
 fn update_one(lay: &Layout, id: &str, deadline: Instant) -> R<String> {
+    let f = fetch_update(lay, id, deadline)?;
+    commit_update(lay, id, f)
+}
+
+/// A subscription's new content, downloaded but not yet written (BUG-8: the auto update downloads
+/// without the state lock and takes it only to write and apply)
+pub struct Fetched {
+    url: String,
+    g: Got,
+    /// the remote override script, when the profile has one: its download or why it failed
+    script: Option<R<Got>>,
+}
+
+/// Download a URL profile's subscription (and its remote override script); nothing is written.
+pub fn fetch_update(lay: &Layout, id: &str, deadline: Instant) -> R<Fetched> {
+    need_id(lay, id)?;
     let d = dir(lay, id);
     let url = read_text(&d.join("url")).unwrap_or_default();
     let url = url.lines().next().unwrap_or("").to_string();
@@ -725,6 +741,26 @@ fn update_one(lay: &Layout, id: &str, deadline: Instant) -> R<String> {
         return Err("这个配置不是 URL 订阅".into());
     }
     let g = download(lay, &url, Kind::Profile, deadline)?;
+    let su = cat(&d.join("script_url"));
+    let su = su.lines().next().unwrap_or("").to_string();
+    let script = if nonempty(&d.join("script_url")) && !su.is_empty() {
+        Some(download(lay, &su, Kind::Script, deadline))
+    } else {
+        None
+    };
+    Ok(Fetched { url, g, script })
+}
+
+/// Write what fetch_update downloaded (the caller holds the state lock): refused when the profile
+/// was deleted or given another URL meanwhile. Ok: a warning ("" when none).
+pub fn commit_update(lay: &Layout, id: &str, f: Fetched) -> R<String> {
+    need_id(lay, id)?;
+    let d = dir(lay, id);
+    let now = read_text(&d.join("url")).unwrap_or_default();
+    if now.lines().next().unwrap_or("") != f.url {
+        return Err("订阅地址在下载期间被修改，已放弃这次更新".into());
+    }
+    let g = f.g;
     put(&d.join("config.yaml"), &g.body)?;
     let m = meta(lay, id);
     meta_set(&m, "updated", &util::now_secs().to_string());
@@ -741,8 +777,13 @@ fn update_one(lay: &Layout, id: &str, deadline: Instant) -> R<String> {
         }
     }
     let mut warn = String::new();
-    if nonempty(&d.join("script_url")) && fetch_script(lay, id, deadline).is_err() {
-        warn = "WARN: 覆写脚本下载失败，继续用旧脚本".into();
+    match f.script {
+        Some(Ok(s)) => {
+            put(&d.join("script.js"), &s.body)?;
+            meta_set(&m, "script_updated", &util::now_secs().to_string());
+        }
+        Some(Err(_)) => warn = "WARN: 覆写脚本下载失败，继续用旧脚本".into(),
+        None => {}
     }
     Ok(warn)
 }

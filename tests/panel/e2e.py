@@ -676,7 +676,8 @@ def main():
         page.locator(".dialog .btn", has_text="升级").click()
         check(wait_for(lambda: calls_has("ksud module install")), "update: module upgrade (update op=module) installs the verified zip")
         check(calls_has("curl https://x.invalid/m.zip.sha256"), "update: module upgrade fetched the zip's sha256")
-        check(banner("重启手机后生效"), "update: module upgrade says a reboot applies it")
+        # N-1: a background job the panel follows (op=progress); the install applies at once
+        check(banner("并已生效"), "update: module upgrade (background job) says it is applied, no reboot needed")
         idle()
         shot("19-update")
         back()
