@@ -15,22 +15,61 @@ pub enum Value {
     Obj(Map),
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Map {
     items: Vec<(String, Value)>,
+    /// key -> position in `items`, kept once the map has more than INDEX_FROM keys (r13
+    /// http-review #11: every insert scanned the keys, so a map of N keys cost O(N²) to build and
+    /// a subscription with a few hundred thousand keys ran the generator into its time limit).
+    /// A repeated key keeps its first position, as the scan found it.
+    index: Option<std::collections::HashMap<String, usize>>,
+}
+
+/// Keys up to which a linear scan is used (profiles have maps of a few dozen keys; below this a
+/// scan beats hashing)
+const INDEX_FROM: usize = 32;
+
+/// Maps are equal by their entries (the index is only a lookup aid)
+impl PartialEq for Map {
+    fn eq(&self, other: &Map) -> bool {
+        self.items == other.items
+    }
 }
 
 impl Map {
     pub fn new() -> Map {
-        Map { items: Vec::new() }
+        Map { items: Vec::new(), index: None }
     }
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
     fn pos(&self, k: &str) -> Option<usize> {
-        // profiles have maps of a few dozen keys at most; a linear scan beats hashing here, and a
-        // proxies list of 50 000 nodes is an array, not a map
-        self.items.iter().position(|(x, _)| x == k)
+        match &self.index {
+            Some(ix) => ix.get(k).copied(),
+            None => self.items.iter().position(|(x, _)| x == k),
+        }
+    }
+    /// the index after `items` changed other than by a push: built again (or dropped when small)
+    fn reindex(&mut self) {
+        self.index = None;
+        if self.items.len() > INDEX_FROM {
+            let mut ix = std::collections::HashMap::with_capacity(self.items.len());
+            for (i, (k, _)) in self.items.iter().enumerate() {
+                ix.entry(k.clone()).or_insert(i);
+            }
+            self.index = Some(ix);
+        }
+    }
+    /// `items` got one more entry at the end
+    fn pushed(&mut self) {
+        let i = self.items.len() - 1;
+        match &mut self.index {
+            Some(ix) => {
+                ix.entry(self.items[i].0.clone()).or_insert(i);
+            }
+            None if self.items.len() > INDEX_FROM => self.reindex(),
+            None => {}
+        }
     }
     pub fn get(&self, k: &str) -> Option<&Value> {
         self.pos(k).map(|i| &self.items[i].1)
@@ -49,15 +88,24 @@ impl Map {
         let k = k.into();
         match self.pos(&k) {
             Some(i) => self.items[i].1 = v,
-            None => self.items.push((k, v)),
+            None => {
+                self.items.push((k, v));
+                self.pushed();
+            }
         }
     }
     /// append without looking for the key (the caller knows it is new)
     pub fn push_new(&mut self, k: String, v: Value) {
         self.items.push((k, v));
+        self.pushed();
     }
     pub fn remove(&mut self, k: &str) -> Option<Value> {
-        self.pos(k).map(|i| self.items.remove(i).1)
+        let i = self.pos(k)?;
+        let v = self.items.remove(i).1;
+        if self.index.is_some() {
+            self.reindex();
+        }
+        Some(v)
     }
     pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
         self.items.iter().map(|(k, v)| (k, v))
@@ -69,7 +117,11 @@ impl Map {
         self.items.iter_mut().map(|(_, v)| v)
     }
     pub fn retain(&mut self, mut f: impl FnMut(&str, &mut Value) -> bool) {
+        let n = self.items.len();
         self.items.retain_mut(|(k, v)| f(k, v));
+        if self.index.is_some() && self.items.len() != n {
+            self.reindex();
+        }
     }
 }
 
@@ -456,7 +508,14 @@ impl P<'_> {
             }
         }
         let t = std::str::from_utf8(&self.b[s..self.i]).map_err(|_| self.err("invalid number"))?;
-        t.parse::<f64>().map(Value::Num).map_err(|_| self.err("invalid number"))
+        let n = t.parse::<f64>().map_err(|_| self.err("invalid number"))?;
+        // r13 http-review #10: 1e400 parsed to inf and was written back as null without a word;
+        // refused like Go's encoding/json, which NetProxy decodes with (httpapi/request.go:56:
+        // a number out of float64's range is an error, not an infinity)
+        if !n.is_finite() {
+            return Err(self.err("number out of range"));
+        }
+        Ok(Value::Num(n))
     }
     fn hex4(&mut self) -> Result<u32, String> {
         let h = self.b.get(self.i..self.i + 4).ok_or_else(|| self.err("bad \\u escape"))?;
@@ -491,11 +550,17 @@ impl P<'_> {
                         b'u' => {
                             let a = self.hex4()?;
                             let cp = if (0xD800..0xDC00).contains(&a) && self.b[self.i..].starts_with(b"\\u") {
+                                let back = self.i;
                                 self.i += 2;
                                 let lo = self.hex4()?;
                                 if (0xDC00..0xE000).contains(&lo) {
                                     0x10000 + ((a - 0xD800) << 10) + (lo - 0xDC00)
                                 } else {
+                                    // r13 http-review #10: a high surrogate whose next escape is
+                                    // no low one is U+FFFD by itself, and that escape is read
+                                    // again as its own character (it used to be swallowed), as
+                                    // Go's encoding/json unquote does (NetProxy's decoder)
+                                    self.i = back;
                                     0xFFFD
                                 }
                             } else {
@@ -560,5 +625,59 @@ mod tests {
         assert!(parse("{\"a\":1} x").is_err());
         assert!(parse("\"a\u{1}\"").is_err());
         assert!(parse(&"[".repeat(600)).is_err());
+    }
+
+    #[test]
+    fn surrogates_and_out_of_range_numbers() {
+        // r13 http-review #10 (Go encoding/json, NetProxy httpapi/request.go:56): a high surrogate
+        // followed by an escape that is no low one: U+FFFD, then that escape's own character
+        assert_eq!(parse(r#""\ud83d\u0041""#).unwrap(), Value::str("\u{FFFD}A"));
+        assert_eq!(parse(r#""\ud83d\ud83d\ude00""#).unwrap(), Value::str("\u{FFFD}😀"));
+        assert_eq!(parse(r#""\ud83d\ude00""#).unwrap(), Value::str("😀"));
+        assert_eq!(parse(r#""\ud83dx""#).unwrap(), Value::str("\u{FFFD}x"));
+        assert_eq!(parse(r#""\ude00""#).unwrap(), Value::str("\u{FFFD}"));
+        // numbers past f64: refused, never an infinity written back as null
+        for bad in ["1e400", "-1e400", "[1, 2e309]"] {
+            assert!(parse(bad).unwrap_err().contains("number out of range"), "{bad}");
+        }
+        assert_eq!(parse("1e308").unwrap(), Value::Num(1e308));
+        assert_eq!(parse("1e-400").unwrap(), Value::Num(0.0));
+    }
+
+    #[test]
+    fn big_maps_are_indexed() {
+        // r13 http-review #11: past INDEX_FROM keys lookups go through the index; order, repeated
+        // keys (replaced in place), removal and retain behave as with the scan
+        let mut m = Map::new();
+        for i in 0..200 {
+            m.insert(format!("k{i}"), Value::Num(i as f64));
+        }
+        assert!(m.index.is_some());
+        m.insert("k5", Value::Bool(true));
+        assert_eq!(m.get("k5"), Some(&Value::Bool(true)));
+        assert_eq!(m.keys().nth(5).map(String::as_str), Some("k5"));
+        assert_eq!(m.remove("k0"), Some(Value::Num(0.0)));
+        assert_eq!(m.get("k1"), Some(&Value::Num(1.0)));
+        assert_eq!(m.keys().next().map(String::as_str), Some("k1"));
+        m.retain(|k, _| k != "k7");
+        assert!(!m.contains("k7") && m.get("k8") == Some(&Value::Num(8.0)));
+        m.push_new("k199".into(), Value::Null);
+        // a key pushed twice: the first one is found, as by the scan
+        assert_eq!(m.get("k199"), Some(&Value::Num(199.0)));
+        // equality ignores the index
+        let small: Map = {
+            let mut s = Map::new();
+            s.insert("a", Value::Null);
+            s
+        };
+        let mut built = Map::new();
+        built.push_new("a".into(), Value::Null);
+        assert_eq!(small, built);
+        // 200 000 keys parse in well under a second's worth of work (was quadratic)
+        let doc = format!("{{{}}}", (0..200_000).map(|i| format!("\"k{i}\":{i}")).collect::<Vec<_>>().join(","));
+        let t0 = std::time::Instant::now();
+        let v = parse(&doc).unwrap();
+        assert_eq!(v.get("k199999"), Some(&Value::Num(199999.0)));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "{:?}", t0.elapsed());
     }
 }
