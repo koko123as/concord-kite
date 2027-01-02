@@ -69,7 +69,7 @@ pub enum ReadErr {
 }
 
 impl ReadErr {
-    fn answer(&self) -> Option<Response> {
+    pub(crate) fn answer(&self) -> Option<Response> {
         let (st, m): (&'static str, &str) = match self {
             ReadErr::Io => return None,
             ReadErr::Bad(m) => ("400 Bad Request", *m),
@@ -217,15 +217,21 @@ pub fn read_body(s: &mut TcpStream, pre: Vec<u8>, len: usize, start: Instant) ->
     Ok(body)
 }
 
-/// A refused request's body (the client may still be sending it): up to 64 KiB is read and
-/// dropped for a moment, so the answer is not lost to a reset; a bigger one is not waited for.
-fn drain(s: &mut TcpStream, pre: usize, req: &Request) {
-    let Ok(len) = body_len(req) else { return };
-    if len <= pre || len > 64 * 1024 {
-        return;
-    }
-    let deadline = Instant::now() + Duration::from_millis(500);
-    let mut left = len - pre;
+/// What is read and dropped after a refusal, at most (bughunt #10)
+const LINGER_BYTES: usize = 64 * 1024;
+const LINGER_TIME: Duration = Duration::from_millis(500);
+
+/// After a refused request's answer: the write side is closed and what the client is still
+/// sending (the body that was never read: 401/405/411/413/400/408/431) is read and dropped, at
+/// most LINGER_BYTES within LINGER_TIME, until the client closes its side. Closing with unread
+/// bytes in the receive queue makes the kernel send a reset, and the client may lose the answer
+/// to it (a 411/413/400 used to go out and be reset at once). NetProxy gets this from Go's
+/// net/http: an unread body up to 256 KiB is discarded and a closing connection does
+/// closeWriteAndWait (CloseWrite, then a 500 ms wait) so the answer is not lost to a reset.
+fn linger(s: &mut TcpStream) {
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let deadline = Instant::now() + LINGER_TIME;
+    let mut left = LINGER_BYTES;
     let mut chunk = [0u8; 8192];
     while left > 0 {
         match read_until(s, &mut chunk[..left.min(8192)], deadline) {
@@ -236,7 +242,8 @@ fn drain(s: &mut TcpStream, pre: usize, req: &Request) {
 }
 
 /// Whole request: headers, then `gate` (the access checks, before any body byte is read or
-/// allocated: API-1), then the body. Err(answer) when it must not reach the handler.
+/// allocated: API-1), then the body. Err(answer) when it must not reach the handler; its body is
+/// then never read (handle_conn lingers after the answer instead).
 fn read_request(
     s: &mut TcpStream,
     paths: &Paths,
@@ -245,7 +252,6 @@ fn read_request(
     let start = Instant::now();
     let (mut req, pre) = read_head(s, start).map_err(|e| e.answer())?;
     if let Some(r) = gate(paths, &req) {
-        drain(s, pre.len(), &req);
         return Err(Some(r));
     }
     let len = body_len(&req).map_err(|e| e.answer())?;
@@ -413,7 +419,10 @@ fn handle_conn(
             let resp = handler(paths, &req);
             write_response(s, &resp, req.method == "HEAD");
         }
-        Err(Some(r)) => write_response(s, &r, false),
+        Err(Some(r)) => {
+            write_response(s, &r, false);
+            linger(s);
+        }
         Err(None) => {}
     }
 }
@@ -583,6 +592,84 @@ mod tests {
         let (c, mut s) = pair();
         drop(c);
         assert!(read_request(&mut s, &p, refuse).err().unwrap().is_none());
+    }
+
+    #[test]
+    fn static_path_post_refused_before_the_body() {
+        // bughunt #1: the real gate (api.rs) on a non-API path: a 16 MiB POST is answered 405 on
+        // the headers, nothing waited for or read
+        let p = Paths::from_env();
+        let (mut c, mut s) = pair();
+        c.write_all(format!("POST /index.html HTTP/1.1\r\nHost: h\r\nContent-Length: {MAX_BODY}\r\n\r\n").as_bytes())
+            .unwrap();
+        let t0 = Instant::now();
+        let e = read_request(&mut s, &p, crate::api::gate).err().unwrap().unwrap();
+        assert_eq!(e.status, "405 Method Not Allowed");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        // a GET with a body: 413, equally on the headers
+        let (mut c, mut s) = pair();
+        c.write_all(format!("GET / HTTP/1.1\r\nContent-Length: {MAX_BODY}\r\n\r\n").as_bytes()).unwrap();
+        let e = read_request(&mut s, &p, crate::api::gate).err().unwrap().unwrap();
+        assert_eq!(e.status, "413 Payload Too Large");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    fn never(_: &Paths, _: &Request) -> Response {
+        panic!("a refused request reached the handler")
+    }
+
+    #[test]
+    fn refused_answer_survives_the_unread_body() {
+        // bughunt #10: 411 / 413 / 400 / 405 and the client still sending its body: the answer is
+        // written, the write side closed and the body drained (bounded), so the client reads the
+        // whole answer instead of a reset
+        let big = format!("POST /index.html HTTP/1.1\r\nContent-Length: {MAX_BODY}\r\n\r\n");
+        let cases: [(&str, &str); 4] = [
+            ("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", "411"),
+            ("GET / HTTP/1.1\r\nContent-Length: 1, 2\r\n\r\n", "400"),
+            ("GET / HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n", "413"),
+            (&big, "405"),
+        ];
+        for (head, code) in cases {
+            let (mut c, mut s) = pair();
+            let srv = std::thread::spawn(move || {
+                let t0 = Instant::now();
+                handle_conn(&mut s, &p_owned(), crate::api::gate, never);
+                t0.elapsed()
+            });
+            c.write_all(head.as_bytes()).unwrap();
+            // 48 KiB of body after the headers, then the client's side closed
+            let _ = c.write_all(&vec![b'x'; 48 * 1024]);
+            let _ = c.shutdown(std::net::Shutdown::Write);
+            let mut got = Vec::new();
+            let r = c.read_to_end(&mut got);
+            let took = srv.join().unwrap();
+            assert!(r.is_ok(), "{code}: {r:?}");
+            let text = String::from_utf8_lossy(&got).into_owned();
+            assert!(text.starts_with(&format!("HTTP/1.1 {code} ")), "{code}: {text}");
+            // bounded: never more than LINGER_TIME after the answer
+            assert!(took < Duration::from_secs(3), "{code}: {took:?}");
+        }
+        // a client that keeps sending without end: the linger stops at its byte / time bound
+        let (mut c, mut s) = pair();
+        c.write_all(b"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        let w = std::thread::spawn(move || {
+            let junk = vec![b'y'; 16 * 1024];
+            for _ in 0..64 {
+                if c.write_all(&junk).is_err() {
+                    break;
+                }
+            }
+        });
+        let t0 = Instant::now();
+        handle_conn(&mut s, &p_owned(), crate::api::gate, never);
+        assert!(t0.elapsed() < LINGER_TIME + Duration::from_secs(2));
+        drop(s);
+        let _ = w.join();
+    }
+
+    fn p_owned() -> Paths {
+        Paths::from_env()
     }
 
     #[test]

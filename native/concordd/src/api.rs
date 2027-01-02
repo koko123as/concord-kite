@@ -199,10 +199,10 @@ macro_rules! lock {
 
 pub fn handle(p: &Paths, req: &Request) -> Response {
     if req.path != "/cgi-bin/api" {
-        if req.method == "GET" || req.method == "HEAD" {
-            return crate::http::static_file(p, &req.path);
+        if let Some(r) = static_gate(req) {
+            return r;
         }
-        return Response::new("405 Method Not Allowed", "text/plain", b"method not allowed\n".to_vec());
+        return crate::http::static_file(p, &req.path);
     }
     match api(p, req) {
         Ok(r) | Err(r) => r,
@@ -216,10 +216,29 @@ pub fn handle(p: &Paths, req: &Request) -> Response {
 /// (httpapi/server.go:321, request.go:21-40). Some(answer) when the request is refused.
 pub fn gate(p: &Paths, req: &Request) -> Option<Response> {
     if req.path != "/cgi-bin/api" {
-        return None;
+        return static_gate(req);
     }
     let ini = Ini::load(&p.dir.join("settings.ini"));
     access(p, req, &ini).err()
+}
+
+/// Everything but /cgi-bin/api is a static panel file: GET only, with no body. Anything else is
+/// answered on the headers alone (405 for another method, HEAD included as on the API, API-10;
+/// 413 for a body, 411 / 400 for a chunked or bad length) and its body is never read: a POST to
+/// any path with a 16 MiB Content-Length used to be read whole before the 405 (bughunt #1).
+/// NetProxy serves its panel only for GET/HEAD without a secret (httpapi/server.go:316-318) and
+/// sends every other request through the secret check before a handler reads a byte.
+fn static_gate(req: &Request) -> Option<Response> {
+    if req.method != "GET" {
+        let mut r = Response::new("405 Method Not Allowed", "text/plain", b"method not allowed\n".to_vec());
+        r.headers.push(("Allow", "GET".into()));
+        return Some(r);
+    }
+    match crate::http::body_len(req) {
+        Ok(0) => None,
+        Ok(_) => Some(Response::new("413 Payload Too Large", "text/plain", b"no body on static files\n".to_vec())),
+        Err(e) => e.answer(),
+    }
 }
 
 /// Ok(token) when the request may use the API
@@ -817,7 +836,9 @@ fn apps(p: &Paths) -> String {
     }
     let sys: std::collections::HashSet<String> =
         cat(&sp).lines().map(|l| l.split_whitespace().next().unwrap_or("").to_string()).collect();
-    let list = read_text(&p.pkg_list).unwrap_or_default();
+    let list_read = read_text(&p.pkg_list);
+    let list_ok = list_read.is_ok();
+    let list = list_read.unwrap_or_default();
     // Android users besides the main one (work profile, app clones): the per-user selection
     // (`user:package` entries) needs to know which of them have each app
     let mut others: Vec<u32> = fs::read_dir(&p.user_dir)
@@ -849,7 +870,9 @@ fn apps(p: &Paths) -> String {
             sys.contains(pk) as u8
         ));
     }
-    icon_housekeeping(p, &known);
+    if list_ok {
+        icon_housekeeping(p, &known);
+    }
     format!("{{\"apps\":[{}]}}", items.join(","))
 }
 
@@ -911,7 +934,10 @@ fn icon_busy() -> Response {
 /// most every 6 hours
 fn icon_housekeeping(p: &Paths, known: &std::collections::HashSet<String>) {
     let ic = p.run.join("icons");
-    if !ic.is_dir() {
+    // no package list (packages.list unreadable or empty): nothing can be told to be uninstalled,
+    // so nothing is removed (bughunt #12: every icon used to go). NetProxy prunes its icon cache
+    // only after every user's app query succeeded (android-platform Main.java:119-124).
+    if known.is_empty() || !ic.is_dir() {
         return;
     }
     let stamp = p.run.join("icons.stamp");
@@ -924,9 +950,19 @@ fn icon_housekeeping(p: &Paths, known: &std::collections::HashSet<String>) {
     for e in fs::read_dir(&ic).into_iter().flatten().flatten() {
         let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
+        let mt = mtime(&path).unwrap_or(0);
+        // write_atomic's temporary file (pkg.tmp.concordd, pkg.png.tmp.concordd): an icon being
+        // written right now; removing it made that rename fail (bughunt #12). One left behind by
+        // a write that died goes after an hour (NetProxy also removes its *.png.*.tmp leftovers,
+        // Main.java:123, but only once its own writers are done).
+        if name.ends_with(".tmp.concordd") {
+            if now.saturating_sub(mt) > 3600 {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
         let pkg = name.strip_suffix(".none").unwrap_or(&name);
         let pkg = pkg.strip_suffix(".png").unwrap_or(pkg);
-        let mt = mtime(&path).unwrap_or(0);
         if !known.contains(pkg) || now.saturating_sub(mt) > 7 * 86400 {
             let _ = fs::remove_file(&path);
             continue;
@@ -946,8 +982,9 @@ fn icon_housekeeping(p: &Paths, known: &std::collections::HashSet<String>) {
 
 /// `?a=appicon&p=PACKAGE`: the app's launcher icon read from its APK (apk.rs), for managers
 /// whose WebUI cannot give it (`ksu://icon/<package>` is tried first by the panel, access.tsx).
-/// Cached in run/icons/<package>.png (or .png.none holding the APK's mtime when it has none)
-/// until the APK changes; at most two APKs read at once (busy: 404 + Retry-After).
+/// Cached in run/icons/<package>.png (or .png.none holding the APK's mtime when it has none, or 0
+/// for an unknown package) until packages.list or the APK changes; the cache is looked at first,
+/// and the APK lookup and read run in one of two slots (busy: 404 + Retry-After).
 fn appicon(c: &Ctx) -> R {
     let pkg = c.q("p");
     if pkg.is_empty()
@@ -961,24 +998,17 @@ fn appicon(c: &Ctx) -> R {
     let _ = fs::create_dir_all(&ic);
     let f = ic.join(format!("{pkg}.png"));
     let none = ic.join(format!("{pkg}.png.none"));
-    let apk = apk_path(c.p, &pkg);
-    let am = apk.as_deref().and_then(mtime).unwrap_or(0);
-    // a cached answer holds while the APK is the same file (an app update changes its mtime)
-    let fresh_png = nonempty(&f) && mtime(&f).unwrap_or(0) >= am;
-    let fresh_none = none.exists() && (apk.is_none() || cat(&none).trim() == am.to_string());
-    if !fresh_png && !fresh_none {
+    // the cache first, on files alone (no `pm`, no /data/app walk): bughunt #11, apk_path used to
+    // run before it for every request, outside the slots. NetProxy serves a cached icon by its key
+    // and never looks a package up per request (httpapi/apps.go:100-114).
+    if !app_icon_fresh(c.p, &pkg, &f, &none) {
         match APP_ICONS.take(&pkg) {
-            Some(_slot) => match apk.as_deref().and_then(crate::apk::icon) {
-                Some(b) => {
-                    if crate::util::write_atomic(&f, &b, 0o644).is_ok() {
-                        let _ = fs::remove_file(&none);
-                    }
+            // apk_path (up to two `pm` runs) and the APK read, both within the slot
+            Some(_slot) => {
+                if !app_icon_fresh(c.p, &pkg, &f, &none) {
+                    refresh_app_icon(apk_path(c.p, &pkg).as_deref(), &f, &none);
                 }
-                None => {
-                    let _ = fs::remove_file(&f);
-                    let _ = crate::util::write_atomic(&none, format!("{am}\n").as_bytes(), 0o644);
-                }
-            },
+            }
             // the icon from before the app's update is still better than none
             None if nonempty(&f) => {}
             None => return Err(icon_busy()),
@@ -992,13 +1022,61 @@ fn appicon(c: &Ctx) -> R {
     Ok(r)
 }
 
+/// The cached answer for `pkg` holds: written after packages.list last changed (an install,
+/// update or removal rewrites it; NetProxy keys its icons by version and update time, Main.java:160)
+/// and, when the APK is in the last `pm list packages -f` (run/pkgapks, read only), not older
+/// than it. An unknown package's `.none` holds the same way: its negative answer is not looked
+/// up again until packages.list changes (bughunt #11).
+fn app_icon_fresh(p: &Paths, pkg: &str, f: &Path, none: &Path) -> bool {
+    let list = mtime(&p.pkg_list).unwrap_or(0);
+    let am = listed_apk(&cat(&p.run.join("pkgapks")), pkg).and_then(|a| mtime(&a));
+    if nonempty(f) {
+        let m = mtime(f).unwrap_or(0);
+        return m > list && am.is_none_or(|am| m >= am);
+    }
+    none.exists() && mtime(none).unwrap_or(0) > list && am.is_none_or(|am| cat(none).trim() == am.to_string())
+}
+
+/// Within an APP_ICONS slot: the icon read from `apk` into `f`, or `none` (holding the APK's
+/// mtime, 0 for a package with no APK) when it has none. An answer that still matches the APK is
+/// only stamped fresh, not read again.
+fn refresh_app_icon(apk: Option<&Path>, f: &Path, none: &Path) {
+    let am = apk.and_then(mtime).unwrap_or(0);
+    if nonempty(f) && mtime(f).unwrap_or(0) >= am {
+        touch(f);
+        return;
+    }
+    if none.exists() && cat(none).trim() == am.to_string() {
+        touch(none);
+        return;
+    }
+    match apk.and_then(crate::apk::icon) {
+        Some(b) => {
+            if crate::util::write_atomic(f, &b, 0o644).is_ok() {
+                let _ = fs::remove_file(none);
+            }
+        }
+        None => {
+            let _ = fs::remove_file(f);
+            let _ = crate::util::write_atomic(none, format!("{am}\n").as_bytes(), 0o644);
+        }
+    }
+}
+
+fn touch(f: &Path) {
+    let _ = fs::OpenOptions::new().write(true).open(f).and_then(|h| h.set_modified(std::time::SystemTime::now()));
+}
+
+/// `pkg`'s APK in a run/pkgapks text ("package path" lines)
+fn listed_apk(text: &str, pkg: &str) -> Option<std::path::PathBuf> {
+    text.lines().find_map(|l| l.split_once(' ').filter(|(k, _)| *k == pkg).map(|(_, v)| std::path::PathBuf::from(v)))
+}
+
 /// APK of an installed package: `pm list packages -f` once (cached in run/pkgapks until
 /// packages.list changes), `pm path` for one that is not in the list, /data/app last
 fn apk_path(p: &Paths, pkg: &str) -> Option<std::path::PathBuf> {
     let cache = p.run.join("pkgapks");
-    let find = |t: &str| {
-        t.lines().find_map(|l| l.split_once(' ').filter(|(k, _)| *k == pkg).map(|(_, v)| std::path::PathBuf::from(v)))
-    };
+    let find = |t: &str| listed_apk(t, pkg);
     let stale = || !cache.exists() || mtime(&p.pkg_list).unwrap_or(0) > mtime(&cache).unwrap_or(0);
     let mut text = cat(&cache);
     if stale() || find(&text).is_none() && crate::util::now_secs().saturating_sub(mtime(&cache).unwrap_or(0)) > 60 {
@@ -1471,13 +1549,151 @@ mod tests {
         let r = gate(&p, &req("HEAD", "/cgi-bin/api", &tok)).expect("refused");
         assert_eq!(r.status, "405 Method Not Allowed");
         assert_eq!(handle(&p, &req("HEAD", "/cgi-bin/api", &tok)).status, "405 Method Not Allowed");
-        // GET with the token passes the gate; static files are not gated
+        // GET with the token passes the gate; static files need no token
         assert!(gate(&p, &req("GET", "/cgi-bin/api", &tok)).is_none());
-        assert!(gate(&p, &req("HEAD", "/index.html", "")).is_none());
+        assert!(gate(&p, &req("GET", "/index.html", "")).is_none());
+        // bughunt #1: static files are GET only, HEAD refused like on the API
+        assert_eq!(gate(&p, &req("HEAD", "/index.html", "")).expect("refused").status, "405 Method Not Allowed");
         // no Host: refused before the token is even looked at
         let mut r = req("POST", "/cgi-bin/api", &tok);
         r.headers.retain(|h| h.0 != "Host");
         assert_eq!(gate(&p, &r).expect("refused").status, "403 Forbidden");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn hreq(m: &str, path: &str, h: &[(&str, &str)]) -> Request {
+        Request {
+            method: m.into(),
+            path: path.into(),
+            query: String::new(),
+            headers: h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn static_files_get_only_refused_on_the_headers() {
+        // bughunt #1: a POST to a static path with a 16 MiB Content-Length is refused by the gate
+        // (http.rs runs it before any body byte is read), not read whole and then answered 405
+        let p = Paths::from_env();
+        let big = crate::http::MAX_BODY.to_string();
+        for m in ["POST", "PUT", "DELETE", "HEAD", "OPTIONS"] {
+            let r = gate(&p, &hreq(m, "/index.html", &[("Content-Length", &big)])).expect("refused");
+            assert_eq!(r.status, "405 Method Not Allowed", "{m}");
+            assert!(r.headers.iter().any(|h| h.0 == "Allow" && h.1 == "GET"), "{m}");
+            assert_eq!(handle(&p, &hreq(m, "/index.html", &[])).status, "405 Method Not Allowed", "{m}");
+        }
+        // a GET with a body: 413 on the headers; chunked 411; a bad length 400
+        let st = |h: &[(&str, &str)]| gate(&p, &hreq("GET", "/app.js", h)).map(|r| r.status);
+        assert_eq!(st(&[("Content-Length", "5")]), Some("413 Payload Too Large"));
+        assert_eq!(st(&[("Content-Length", &big)]), Some("413 Payload Too Large"));
+        assert_eq!(st(&[("Transfer-Encoding", "chunked")]), Some("411 Length Required"));
+        assert_eq!(st(&[("Content-Length", "x")]), Some("400 Bad Request"));
+        // a plain GET (or an explicit zero length) is served, no token needed
+        assert_eq!(st(&[]), None);
+        assert_eq!(st(&[("Content-Length", "0")]), None);
+    }
+
+    fn icon_dir(tag: &str) -> (std::path::PathBuf, Paths) {
+        let d = std::env::temp_dir().join(format!("concordd-icons-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("run/icons")).unwrap();
+        let p = Paths { dir: d.clone(), run: d.join("run"), pkg_list: d.join("packages.list"), ..Paths::from_env() };
+        (d, p)
+    }
+
+    fn set_age(f: &Path, secs_ago: u64) {
+        let t = std::time::SystemTime::now() - Duration::from_secs(secs_ago);
+        fs::OpenOptions::new().write(true).open(f).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn app_icon_cache_before_any_lookup() {
+        // bughunt #11: a cached icon is served on files alone: apk_path (pm list -f, pm path,
+        // the /data/app walk) is not run, so run/pkgapks is never written
+        let (d, p) = icon_dir("cache");
+        fs::write(&p.pkg_list, "com.a 10100 0 /data/user/0/com.a default:targetSdkVersion=34 3003\n").unwrap();
+        set_age(&p.pkg_list, 600);
+        let png = b"\x89PNG\r\n\x1a\nrest".to_vec();
+        let f = p.run.join("icons/com.a.png");
+        fs::write(&f, &png).unwrap();
+        let rq = Request { query: "a=appicon&p=com.a".into(), ..hreq("GET", "/cgi-bin/api", &[]) };
+        let c = Ctx { p: &p, req: &rq, ini: Ini::load(&d.join("settings.ini")), tok: String::new(), id: String::new() };
+        let r = appicon(&c).ok().expect("served");
+        assert_eq!((r.status, r.body), ("200 OK", png.clone()));
+        assert!(!p.run.join("pkgapks").exists(), "apk_path ran before the cache");
+        // packages.list changed after the icon was cached (an update): looked up again
+        let none = p.run.join("icons/com.a.png.none");
+        set_age(&f, 1200);
+        assert!(!app_icon_fresh(&p, "com.a", &f, &none));
+        // the APK as last listed (pkgapks, read only) newer than the icon: looked up again
+        set_age(&f, 0);
+        assert!(app_icon_fresh(&p, "com.a", &f, &none));
+        let apk = d.join("base.apk");
+        fs::write(&apk, "x").unwrap();
+        fs::write(p.run.join("pkgapks"), format!("com.a {}\n", apk.display())).unwrap();
+        set_age(&f, 300);
+        assert!(!app_icon_fresh(&p, "com.a", &f, &none));
+        // packages.list rewritten but the APK older than the icon: only stamped fresh in the
+        // slot, not read again (the bytes stay, no .none)
+        set_age(&apk, 900);
+        set_age(&f, 800);
+        assert!(!app_icon_fresh(&p, "com.a", &f, &none));
+        refresh_app_icon(Some(&apk), &f, &none);
+        assert!(app_icon_fresh(&p, "com.a", &f, &none));
+        assert_eq!(fs::read(&f).unwrap(), png);
+        assert!(!none.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unknown_package_negative_cached() {
+        // bughunt #11: a package with no APK gets a .none ("0") and is not looked up again (no pm
+        // per request) until packages.list changes
+        let (d, p) = icon_dir("neg");
+        fs::write(&p.pkg_list, "com.a 10100 0 x\n").unwrap();
+        set_age(&p.pkg_list, 600);
+        let f = p.run.join("icons/no.such.png");
+        let none = p.run.join("icons/no.such.png.none");
+        assert!(!app_icon_fresh(&p, "no.such", &f, &none));
+        refresh_app_icon(None, &f, &none);
+        assert_eq!(fs::read_to_string(&none).unwrap().trim(), "0");
+        assert!(!f.exists());
+        assert!(app_icon_fresh(&p, "no.such", &f, &none));
+        let rq = Request { query: "a=appicon&p=no.such".into(), ..hreq("GET", "/cgi-bin/api", &[]) };
+        let c = Ctx { p: &p, req: &rq, ini: Ini::load(&d.join("settings.ini")), tok: String::new(), id: String::new() };
+        assert_eq!(appicon(&c).err().expect("no icon").status, "404 Not Found");
+        assert!(!p.run.join("pkgapks").exists(), "looked up despite the negative cache");
+        // an install since: asked again
+        set_age(&none, 1200);
+        assert!(!app_icon_fresh(&p, "no.such", &f, &none));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn icon_housekeeping_keeps_writes_and_needs_a_list() {
+        // bughunt #12
+        let (d, p) = icon_dir("hk");
+        let ic = p.run.join("icons");
+        for n in ["com.a.png", "com.b.png", "com.b.png.none", "com.a.tmp.concordd", "com.c.png.tmp.concordd"] {
+            fs::write(ic.join(n), "x").unwrap();
+        }
+        set_age(&ic.join("com.c.png.tmp.concordd"), 2 * 3600);
+        // no package list: nothing removed, and the 6-hour stamp not spent
+        icon_housekeeping(&p, &std::collections::HashSet::new());
+        assert_eq!(fs::read_dir(&ic).unwrap().count(), 5);
+        assert!(!p.run.join("icons.stamp").exists());
+        // with a list: the uninstalled app's files go, a write in progress stays, an old leftover goes
+        let known: std::collections::HashSet<String> = ["com.a".to_string()].into_iter().collect();
+        icon_housekeeping(&p, &known);
+        let mut left: Vec<String> =
+            fs::read_dir(&ic).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["com.a.png", "com.a.tmp.concordd"]);
+        // apps() with packages.list unreadable: no housekeeping at all
+        let _ = fs::remove_file(p.run.join("icons.stamp"));
+        let _ = apps(&Paths { pkg_list: d.join("missing.list"), user_dir: d.join("users"), ..p.clone() });
+        assert!(!p.run.join("icons.stamp").exists());
         let _ = fs::remove_dir_all(&d);
     }
 
