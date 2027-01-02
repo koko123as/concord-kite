@@ -924,3 +924,13 @@ b3 删除的 `src/apk.rs`（只保留图标，应用名不恢复）、`?a=appico
 |---|---|---|
 | 连接槽（MAX_CONN）占满：请求不读，单独线程回答（至多 MAX_BUSY 个，超出直接关闭） | 503 `text/plain` 正文 `busy\n` | `src/http.rs` `refuse_busy` / `busy_response`（6500aa8 已有 text/plain 503，本批加 Retry-After 与 linger） |
 | API 请求到达时，被延迟的错密码应答已达上限（`http::held_full`）：Host / Origin 之后、比对 token 之前 | 503 JSON `{"ok":false,"error":"忙，请稍后重试"}` | `src/api.rs` access（bughunt2 #8，新增；旧 CGI 与金样无此应答） |
+
+## fix/r13-profile-txn（r13 api 审查 #1 #3 #4 #6 #10 #11）：金样重录
+
+决定与 NetProxy 引用见 docs/open-questions.md「r13 接口修复」。没有删除或跳过任何用例。
+
+| 用例 | 原锁定的行为 | 去向 |
+|---|---|---|
+| `tests/profile.rs` `set P1 interval 12h`（tests/profile/golden.txt） | rc=0，按 digits() 存 interval=12、interval_user=1 | 迁移：rc=1「间隔必须是 0 到 8760 的整数小时」、树不变（#10）；随之后续 update 用订阅头的 interval（6 → 48），golden 对应行重录 |
+| `tests/profile.rs` `put-script P1 ftp://x.example/s.js` | err「脚本地址只支持 http 或 https」 | 迁移：「脚本地址要以 http:// 或 https:// 开头」（#11，走 check_url） |
+| 无（新增） | — | `tests/api.rs`（daemon）profile-select-rejected、profile-set-mode-rejected、profile-delete-current-rejected（500 + 文件还原，#1）、profile-set-half、profile-set-badurl（400 且不写任何字段，#6/#10）、script-url-and-code、script-url-bad（400，#11）及其 golden |

@@ -749,6 +749,58 @@ esac
             "rules: fix14-2 #2 rejected apply restores the rules file",
             format!("rules: kept {}", read(d.join("profiles/pb/rules"))),
         );
+        // r13 #1 (NetProxy host/config.go:325-326: an apply error rolls back and is the answer):
+        // a switch whose apply is REJECTED puts profiles/current back and answers 500
+        write(t.join("apply.reject"), "");
+        a.post(&mut c, "profile-select-rejected", &q("a=profile_select&id=pa"), "");
+        c.check(
+            read(d.join("profiles/current")).trim() == "pb",
+            "profile_select: r13 #1 rejected apply puts current back",
+            format!("current: {}", read(d.join("profiles/current"))),
+        );
+        // ... a mode change of the current profile: meta back
+        let meta0 = read(d.join("profiles/pb/meta"));
+        a.post(&mut c, "profile-set-mode-rejected", &q("a=profile_set&id=pb&mode=full"), "");
+        c.check(
+            read(d.join("profiles/pb/meta")) == meta0,
+            "profile_set: r13 #1 rejected mode apply puts meta back",
+            format!("meta: {}", read(d.join("profiles/pb/meta"))),
+        );
+        // ... the delete of the current profile: the directory, order and current come back
+        let (cfg0, order0) = (read(d.join("profiles/pb/config.yaml")), read(d.join("profiles/order")));
+        a.post(&mut c, "profile-delete-current-rejected", &q("a=profile_delete&id=pb"), "");
+        c.check(
+            read(d.join("profiles/pb/meta")) == meta0
+                && read(d.join("profiles/pb/config.yaml")) == cfg0
+                && read(d.join("profiles/pb/rules")) == rules0
+                && read(d.join("profiles/order")) == order0
+                && read(d.join("profiles/current")).trim() == "pb",
+            "profile_delete: r13 #1 rejected apply brings the current profile back",
+            format!("pb: {:?}", std::fs::read_dir(d.join("profiles")).map(|r| r.count()).ok()),
+        );
+        let _ = std::fs::remove_file(t.join("apply.reject"));
+        // r13 #6: every field checked before the first write (the name is not written when the
+        // interval is bad); r13 #10: the interval is digits only ("12h" used to be read as 12)
+        a.post(&mut c, "profile-set-half", &q("a=profile_set&id=pb&name=Half&interval=12h"), "");
+        c.check(
+            read(d.join("profiles/pb/meta")) == meta0,
+            "profile_set: r13 #6 a bad field writes nothing",
+            format!("meta: {}", read(d.join("profiles/pb/meta"))),
+        );
+        a.post(&mut c, "profile-set-badurl", &q("a=profile_set&id=pb&name=Half"), "https://x.example/a$b");
+        c.check(
+            read(d.join("profiles/pb/meta")) == meta0 && !d.join("profiles/pb/url").exists(),
+            "profile_set: r13 #6 a refused URL writes nothing",
+            format!("meta: {}", read(d.join("profiles/pb/meta"))),
+        );
+        // r13 #11: a script URL passes check_url, and an URL with code is refused (400)
+        a.post(&mut c, "script-url-and-code", &q("a=script&id=pb&url=https%3A%2F%2Fexample.com%2Fs.js"), "const x = 1");
+        a.post(&mut c, "script-url-bad", &q("a=script&id=pb&url=https%3A%2F%2Fexample.com%2Fa%22b.js"), "");
+        c.check(
+            !d.join("profiles/pb/script_url").exists() && !d.join("profiles/pb/script.js").exists(),
+            "script: r13 #11 refused URL writes nothing",
+            "script: written",
+        );
     }
     a.post(&mut c, "profile-yaml-bad", &q("a=profile_yaml&id=pb"), "hello: world");
     a.req(
