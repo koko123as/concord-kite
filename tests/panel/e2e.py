@@ -181,6 +181,15 @@ def main():
         page.fill("input[name=token]", "wrong-token")
         page.get_by_role("button", name="登录").click()
         check(page.locator(".field-hint", has_text="密码不对").first.is_visible() or page.wait_for_selector("text=密码不对", timeout=5000) is not None, "login: wrong password refused")
+        # r14 A1-4: a stale stored password goes to the login page without showing the dashboard
+        page.evaluate("localStorage.setItem('concord/token', 'stale-token')")
+        page.goto(BASE)
+        shell_seen = False
+        t_end = time.time() + 3
+        while time.time() < t_end:
+            shell_seen = shell_seen or page.locator(".bar-title").count() > 0
+            page.wait_for_timeout(50)
+        check(not shell_seen and page.locator("input[name=token]").count() > 0, "login: a stale stored password opens the login page, no dashboard flash (A1-4)")
         page.fill("input[name=token]", TOKEN)
         page.get_by_role("button", name="登录").click()
         check(page.wait_for_selector(".bar-title >> text=仪表盘", timeout=8000) is not None, "login: right password opens the dashboard")

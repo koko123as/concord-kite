@@ -2,7 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { getToken, setToken, tryToken } from './api';
 import { refreshStatus, startStatusPoll } from './data';
 import { go, switchTab, useRoute, type Tab } from './router';
-import { setState, useStore } from './store';
+import { getState, setState, useStore } from './store';
 import { Icon } from './ui/icons';
 import { Button, DialogBox, Field, OverlayHost, Spinner } from './ui/kit';
 import { Dashboard } from './pages/dashboard';
@@ -142,7 +142,10 @@ export function App() {
   const auth = useStore((s) => s.auth);
   useEffect(() => {
     if (!getToken()) setState({ auth: 'login' });
-    else refreshStatus().then((s) => !s && setState({ auth: getToken() ? 'ok' : 'login' }));
+    // A1-4: a failed first read opens the panel only while the answer was no answer (the module
+    // unreachable, auth still 'checking'); a 401 (a stale stored password) has set 'login' already
+    // and stays there, instead of showing the dashboard until the next 401 a second later
+    else refreshStatus().then((s) => !s && getState().auth === 'checking' && setState({ auth: 'ok' }));
     startStatusPoll();
   }, []);
   return (
