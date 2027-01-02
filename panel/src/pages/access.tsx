@@ -130,6 +130,7 @@ export function Access() {
 
   // the row: any entry for the package -> remove them all; none -> the package for every user
   const toggle = (p: string) => {
+    if (saving) return;
     const n = new Set(cur);
     if (curPkgs.has(p)) [...n].forEach((e) => pkgOf(e) === p && n.delete(e));
     else n.add(p);
@@ -138,6 +139,7 @@ export function Access() {
   };
   // one user's chip (apps in a work profile / clone): `user:package`; every user picked = the bare package
   const toggleUser = (a: AppEntry, u: number) => {
+    if (saving) return;
     const all = [0, ...(a.us || [])];
     const n = new Set(cur);
     let on = n.has(a.p) ? all : usersOf(a.p);
@@ -149,10 +151,13 @@ export function Access() {
     setDirty(true);
   };
   const changeMode = (m: 'bypass' | 'proxy') => {
+    if (saving) return;
     setMode(m);
     setDirty(true);
   };
+  // r14 A4-1: no edits while a save runs (it ends by resetting the page to what was saved)
   const more = async () => {
+    if (saving) return;
     const v = await optionsSheet({
       title: '更多',
       options: [
@@ -162,7 +167,7 @@ export function Access() {
         { value: 'sort', label: sort === 'selected' ? '按名称排序' : '已选的排在前面', icon: 'sort' },
       ],
     });
-    if (!v) return;
+    if (!v || saving) return;
     if (v === 'sort') return setSort(sort === 'selected' ? 'name' : 'selected');
     const n = new Set(cur);
     const drop = (p: string) => [...n].forEach((e) => pkgOf(e) === p && n.delete(e));
@@ -198,6 +203,7 @@ export function Access() {
     setSel({ bypass: new Set(split(st.editable.BYPASS_PACKAGES || '')), proxy: new Set(split(st.editable.PROXY_PACKAGES || '')) });
   };
   const discard = () => {
+    if (saving) return;
     setDirty(false);
     resetTo(savedSettings() || s);
   };
@@ -207,6 +213,7 @@ export function Access() {
         <Segmented
           value={mode}
           onChange={changeMode}
+          disabled={saving}
           options={[
             { value: 'bypass', label: '黑名单模式' },
             { value: 'proxy', label: '白名单模式' },
@@ -243,6 +250,7 @@ export function Access() {
                     (a.u < 0 ? `${a.p} · 未安装` : `${a.p}${a.s ? ' · 系统' : ''}`) +
                     (multi ? (all ? ' · 所有用户' : per.length ? ` · ${per.map(userName).join('、')}` : '') : '')
                   }
+                  disabled={saving}
                   onClick={() => toggle(a.p)}
                   trailing={
                     <span class={`checkbox ${all || per.length ? 'on' : ''}`} data-partial={!all && per.length ? '1' : undefined}>
@@ -258,6 +266,7 @@ export function Access() {
                         type="button"
                         class={`chip ${all || per.includes(u) ? 'chip-primary' : ''}`}
                         data-user={u}
+                        disabled={saving}
                         onClick={() => toggleUser(a, u)}
                       >
                         {userName(u)}
@@ -272,7 +281,7 @@ export function Access() {
       )}
       {dirty && (
         <div class="save-bar">
-          <Button kind="tonal" onClick={discard}>
+          <Button kind="tonal" onClick={discard} disabled={saving}>
             放弃
           </Button>
           <Button onClick={save} disabled={saving}>
