@@ -123,6 +123,10 @@ def main():
             if r.status == 504 and re.search(r"a=(diag|core)\b", u):
                 expected["504"].append(re.search(r"a=(\w+)", u).group(1))
                 return
+            # r13: an apply that is undone answers 500 ok:false (NetProxy httpapi/response.go:44-48);
+            # the apply.fail profile update and the faked undone options save provoke it on purpose
+            if r.status == 500 and r.request.method == "POST" and re.search(r"a=(profile_update|options)\b", u):
+                return
             bad_responses.append(f"{r.status} {r.request.method} {u}")
 
         page.on("console", on_console)
