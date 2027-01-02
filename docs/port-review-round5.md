@@ -5154,3 +5154,45 @@ R5 合 integrate 时用这两个新头替换 r12a 里的 152b480 / 101e3d7；ope
 | f75e8d3 B2 / 74754f9 A1–A3 | 通过（确认） | 无；MIGRATION 已由 a08f2a9 补 |
 
 R5 合 integrate 前须有 M1 的修复提交及其绿 run；wip/apply-transaction 现头 a08f2a9。
+
+## §272 审查：应用图标恢复、HTTP 方法与静态页 HEAD、面板图标加载、B3、A4（origin/fix/http-api-icons 6500aa8..2e1dadc = 1a9d8d0 + 31a1a61 + 4cdca95 + 70c5f75 + 3a77a1a + 71fc5dc + 7f1dfb7 + d826300 + f1d9466 + e252486 + 684e3b7 + 2e1dadc；本审修 baaf7e4 + 9030e18）（非作者审，r12 R4c）
+
+依据：`git diff 6500aa8 2e1dadc` 逐行，NetProxy dfa0788 `src/netproxyd/internal/httpapi/` 逐行，run 53294238990 build 作业日志（第 1179、1299 行），run 53297839649（2e1dadc）与 53298130721（9030e18）各作业日志；未本地编译。
+
+### 1. HTTP 顺序：HEAD / 405 / 413 / 401（与 NetProxy 一致，确认）
+- NetProxy `server.go` ServeHTTP：Host（:285-301）→ Origin（allowBrowser）→ 查询串 400（:305-315）→ **GET/HEAD 且非 /api/ 走面板、免 secret**（:316-318）→ secret 错 **401**（:320-324）→ **HEAD → unmatched 405 + 路由 Allow**（:326-329，unmatched :119-135）→ stopping 503 → mux（方法不匹配同样落到 unmatched 405）→ handler 读正文，超限 **413**（request.go:21-40）。面板静态文件经 `http.ServeContent`（panel.go:56），HEAD 得 GET 的状态与全部头、无正文。
+- concordd：
+  - 静态路径 `api.rs` `static_gate`（:239-251）：GET/HEAD 放行，其他方法 405 + `Allow: GET, HEAD`；带正文 413、chunked 411、坏长度 400，均在 `http.rs` `read_request`（:282-298）的 gate 阶段、读正文前。HEAD 由 `write_response`（:303-330）按 `head || r.head_only` 只写头，Content-Length 与 GET 相同（单测 `head_on_static_files_is_get_without_the_body` 比对 HEAD 与 GET 头逐字相同、正文为空）。
+  - API `access`（:253-298）：Host 403 → Origin 403 → held_full 503（bughunt2 #8，既有登记）→ token 错 401（延迟 1 s，`answer_held` 写出时 `head_only` 经 `mark` 保留，HEAD 的 401 也无正文）→ **GET/POST 以外任何方法 405 + `Allow: GET, POST`**（e252486，A4）。正文只在 gate 通过后读，超 MAX_BODY 413——所以 401 → 405 → 413 的先后与 NetProxy 相同（401 先于 405：无 token 的 PUT 回 401，单测 `head_on_the_api_refused_before_any_action` 断言）。
+- 与 NetProxy 的剩余差别（均非本轮引入或已登记，非阻断，推断可接受）：静态路径的 POST 等方法 concordd 直接 405（NetProxy 会先 401 再 404）；静态 GET 带正文 concordd 413（NetProxy 忽略正文 200），已登记 MIGRATION「fix/http-api-icons（r12 审查）」节；MAX_CONN 满时 `refuse_busy` 不读请求行，对 HEAD 也写正文（既有，影响极小）。
+
+### 2. iconload 协议与并发（与 concordd 一致，确认）
+- concordd `appicon`（api.rs:1016-1051）/ `groupicon`（:1174-）/ `icon_busy`（:954-958）：200 image/*（`Cache-Control: private, max-age=86400`）；槽满或同键在办 → 404 + `Retry-After: 2`、不写缓存；无图标 404 无 Retry-After（`.none` 缓存）；坏包名 / 地址 400；两处都不产生 5xx。`iconload.ts` 逐条对应：`retryAfter>0` 的 404 重试（≤4 次、单次 ≤10 s、不记住）；404 / 400 / 非图片 2xx 会话内记住 ''；0（无应答、超时）/ 401 / 5xx 返回 null 不记住。
+- 并发：`MAX = { appicon: 2, groupicon: 4 }` = `APP_ICONS = Slots::new(2)`、`GROUP_ICONS = Slots::new(4)`；同键 `inflight` 去重对应 Slots 的同键拒绝。槽在每次请求前取、请求后还，等待 Retry-After 时不占槽（确认）。
+- 非阻断（推断）：A6 未改——面板对 appicon 仍用默认 GET 20 s，首次查包最坏 2×15 s `pm` + 解析；超时只降级为占位、下次再问，不崩溃，留 r13。groupicon 的 `knownIcon` 判断对 data: 图标多绕一次，无害。
+
+### 3. B3（上限正确、无越界，确认）
+- `Zip::read`（apk.rs:276-300）：stored 要求 `csize == usize_ && usize_ <= max`，deflate 要求 `csize <= max && usize_ <= max`，其余方法拒绝；判断在分配 `vec![0; csize]` 之前，分配上限即 max；`read_exact_at` 越过文件尾返回 Err → None，不越界；`inflate(&c, max)` 输出同样 ≤ max。`ARSC_MAX = 16 MiB`，两个槽峰值约 2×(16+16) MiB + 表解析。单测 `entry_sizes_bounded_before_reading` 覆盖 stored 超限 / 两种大小 / 声明超大 / deflate 压缩数据超限 / 未知方法。
+- 非阻断：`oversized_resource_table_means_no_icon` 的样本 csize=4 ≠ usize=ARSC_MAX+1，实际是被「两种大小」规则拒绝，未单独证明 ARSC_MAX 这条界（建议 r13 改成 csize == usize == ARSC_MAX+1 的声明）。api.rs:949 注释仍写 64 MiB——已由 9030e18 改为 16 MiB。
+
+### 4. e2e 25→60 s 不是合理修复；真正根因是测试自身（确认）
+- run 53294238990 build 日志：第 1179 / 1299 行该项 FAIL，但诊断里 answers 已含 `('com.android.settings', 404)`、asked 三项、failed 为空、img 已是 `data:image/svg` 占位。设置行是客户端过滤（`显示系统应用` 只 `setShowSys`，不重拉列表），请求一出即由面板 20 s 中止计时约束，failed 为空说明 404 在 20 s 内到达；25 s 等待仍失败，与「pm 慢」不符。
+- 根因：检查写成 `wait_for(lambda: (pkg, 404) in appicon_answers and page.evaluate(...))`，左边为假即短路，循环里没有任何 Playwright 调用；`wait_for`（e2e.py:39-48）用 `time.sleep`，而 Playwright sync API 只在调用进行中派发 `response` 事件，所以 404 一直没进 `appicon_answers`，直到等待结束后的 `settings_img = page.evaluate(...)` 才入列——与日志完全吻合。71fc5dc、7f1dfb7、684e3b7 三个版本同一写法，三轮同因（53287975657 / 53292302460 / 53294238990）；改 IntersectionObserver（7f1dfb7）与 60 s（2e1dadc）都没碰到它。**功能本身正确**：请求已发、回 404、显示占位、每应用一次。
+- 修复 **baaf7e4**（仅测试）：lambda 先 `page.evaluate` 再看 `appicon_answers`，等待回 25 s（面板 appicon 20 s 中止 + 余量），注释写明原因与三个 run。未放宽任何断言。
+- 2e1dadc 的 run 53297839649（wip/ci/r12-icons-2）：7 作业 success，**build failure**——panel_e2e 207/1，同一项同一诊断（404 已到、已是占位），用时 220.8 s 比上轮 184.6 s 多约 36 s，正是多等满的 35 s：证实 60 s 无效，也证实上面的根因（确认）。
+- 修复后 run **53298130721**（wip/ci/r12-icons-3 @9030e18）：**全 8 作业 success**（panel、concordd、core、core-ebpf、core-ebpf-ext、core-ebpf-privileged-tc、musl-smoke、build）。build：panel-e2e 208/0，三项 appicon 检查 ok（answers chat 200 / video 200 / settings 404，每应用一次）；daemon 96/0（5 项 appicon）；api(daemon) 149/0（5 个 appicon 金样 ok）；cgi 冻结对比 73/14（14 项 = 登记漂移，只对比不计；比 68/14 多的 5 项是恢复的 appicon 金样，冻结 CGI 本有 appicon）；concordd 作业单测含 B3 / HEAD / A4 全过（确认）。
+
+### 5. 测试未削弱、MIGRATION、文档
+- 6500aa8..HEAD：无 `#[ignore]`，无被删 `#[test]`；唯一删除的断言是 daemon.rs 反向「appicon: gone」和 e2e 反向「no icons from the APKs」，均因恢复功能改为正向并登记（MIGRATION 两节，含 5 个 appicon 金样恢复、静态 HEAD/405/413、API 405 Allow: GET, POST、e2e 三项正向）。http.rs / api.rs 的改动是签名变化与断言随有意行为改写（HEAD 405→放行），已登记。零 Go（确认）。
+- 文档缺口已补 **9030e18**：CHANGELOG 补 A4（API 其他方法 405）与 B3（resources.arsc >16 MiB 显示占位）；open-questions 补 B3 决定 + NetProxy apps.go:93-137 / :109 + 理由；api.rs APP_ICONS 注释。
+
+### 结论
+| 范围 | 结论 | 必改 |
+|---|---|---|
+| 1a9d8d0 / 31a1a61 / 4cdca95 / 70c5f75（原有） | 通过（确认） | 无 |
+| 3a77a1a 静态 HEAD、e252486 A4 | 通过（确认）：顺序 = NetProxy server.go:316-329 / :119-135、panel.go:56 | 无 |
+| 71fc5dc / 7f1dfb7 面板图标、iconload.ts | 通过（确认）：协议与槽数 = concordd | 无（A6 留 r13） |
+| d826300 / f1d9466 B3 | 通过（确认） | 无（文档已补 9030e18） |
+| 684e3b7 / 2e1dadc e2e | **2e1dadc 不通过**：60 s 未触及根因（run 53297839649 build 失败） | 已修 baaf7e4，run 53298130721 全绿 |
+
+**总结论：fix/http-api-icons @9030e18 通过（确认）**，可由 R5 并入；现头 9030e182decd61e32b4d27a115861d1cbbd7f3bb，绿 run 53298130721。非阻断留 r13：A6 appicon 面板等待、ARSC_MAX 单测样本、静态路径非 GET/HEAD 先 405（NetProxy 先 401）。
