@@ -515,3 +515,23 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   NetProxy 用同样的文案要求重启设备。此前 `Txn::finish` 看到「之前在跑、现在没跑」就 `RuntimeFix::Start`，正好在强制终止后把核心拉了起来。
 - 单测：`api.rs` `forced_kill_is_never_started_again`；`util.rs` `cleanup_marker_blocks_its_own_boot_only`；
   `supervisor.rs` `forced_text_is_recognised`；集成 `tests/service.rs`（同 boot 标记拒绝启动且不起核心、旧 boot 标记照常启动）。
+
+## R1-3（r12）：应用事务各阶段的超时上限：已定
+
+- 决定：
+  - 停核心：STOP_TIMEOUT 10 s 后 SIGKILL（`supervisor::terminate`，既有），脚本内按 `APPLY_STOP_SECS` = 11 s 计；被强制终止的按 R1 处理（不再拉起）。
+  - 启动：就绪等待 `APPLY_READY_SECS` = 30 s（既有，`lifecycle.go`:23）。
+  - 应用：`Limit::Apply` = `APPLY_WORST_SECS` = 150 s（既有 API-3，脚本按 `CONCORDD_DEADLINE_MS` 自裁每一步）。
+  - 回滚（应用失败后的核心运行恢复）：新增 `Limit::Recover` = `APPLY_RECOVER_SECS` = 2×30 + 2×10 + 10 = 90 s，恢复里的 `service start`
+    和「按原设置重新应用」都在这个预算里跑（原来分别是 START 120 s 和又一整次 APPLY）。超时即终止脚本及其子进程，应答
+    `runtime:"failed"`、`runtime_error` =「启动超时（90 秒），已终止，未再次启动核心」/「重新应用原设置超时（90 秒），已终止，未再次启动核心」，
+    不重试、不再启动；重新应用里核心被强制终止（phase cleanup_failed）时按 R1 报「自动恢复运行已暂停」。
+  - 面板等待：`panel/src/api.ts` `timeoutFor` 的 settings / options 为 2×APPLY + RECOVER + 30 s，其余 POST 为 APPLY + 30 s（原来 210 s / 150 s，
+    比守护进程的上限短，会先于应答放弃）。
+- NetProxy 引用（dfa0788 `src/netproxyd/internal/host/`）：`lifecycle.go`:23-24 `serviceReadyTimeout` 30 s / `serviceStopTimeout` 10 s；
+  `config_transaction.go`:337-340 `rollbackConfigApply` 用 `context.WithTimeout(..., 2*serviceReadyTimeout+2*serviceStopTimeout+10*time.Second)`，
+  「旧实例已受影响后，调用方取消也不能跳过有界恢复」；`lifecycle_process.go`:134-157 `terminateService`。
+- 理由：恢复阶段原来没有自己的上限（一次 120 s 的 start 或一整次 150 s 的 apply），状态锁可被占到请求自身预算的两倍以上；
+  NetProxy 给回滚一个固定的有界预算，超时就是失败，不会再追加一次启动。
+- 单测：`util.rs` `recover_limit_is_netproxys_rollback_budget`、`panel_waits_for_the_apply_and_recover_limits`；`api.rs`
+  `recovery_timeout_is_said_with_its_limit`。

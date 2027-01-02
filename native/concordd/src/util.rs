@@ -475,6 +475,9 @@ pub enum Limit {
     Apply,
     /// service start / restart (waits for the core's listener)
     Start,
+    /// R1-3 (r12): the runtime recovery after an apply that did not keep the new settings (a start
+    /// or a re-apply on the restored files): [`APPLY_RECOVER_SECS`]
+    Recover,
     /// service stop (supervisor stop, kill -9 fallback, data plane down)
     Stop,
     /// quick reads (service status, pm)
@@ -492,6 +495,7 @@ impl Limit {
             Limit::UpdateAll => ("UPDATE_ALL", 300),
             Limit::Apply => ("APPLY", APPLY_WORST_SECS),
             Limit::Start => ("START", 120),
+            Limit::Recover => ("RECOVER", APPLY_RECOVER_SECS),
             Limit::Stop => ("STOP", 45),
             Limit::Quick => ("QUICK", 15),
             Limit::Icon => ("ICON", 20),
@@ -522,6 +526,14 @@ pub const APPLY_PUT_SECS: u64 = 60;
 pub const APPLY_STOP_SECS: u64 = 11;
 pub const APPLY_READY_SECS: u64 = 30;
 pub const APPLY_WORST_SECS: u64 = APPLY_GEN_SECS + 2 * APPLY_PUT_SECS + APPLY_STOP_SECS + 4;
+
+/// R1-3 (r12): the whole runtime recovery after a failed apply (the rollback stage) has one budget:
+/// two ready waits, two stop timeouts and 10 s, NetProxy dfa0788 host/config_transaction.go:339
+/// rollbackConfigApply `2*serviceReadyTimeout+2*serviceStopTimeout+10*time.Second` (lifecycle.go
+/// :23-24: 30 s / 10 s) = 90 s. Was a second open-ended `service start` (START 120 s) or a whole
+/// second apply (APPLY). A recovery that runs out of it is killed and reported; nothing starts
+/// the core after it (R1-1).
+pub const APPLY_RECOVER_SECS: u64 = 2 * APPLY_READY_SECS + 2 * (APPLY_STOP_SECS - 1) + 10;
 
 /// API-3: the end of the time limit a script runs under (unix ms), set by the daemon on every
 /// script it starts; a step inside the script takes at most what is left of it
@@ -772,6 +784,24 @@ mod tests {
         assert_eq!(step_cap(s(60), Some(s(200)), s(20)), s(60));
         assert_eq!(step_cap(s(60), Some(s(50)), s(20)), s(30));
         assert_eq!(step_cap(s(60), Some(s(10)), s(20)), s(1));
+    }
+
+    // R1-3 (r12): the recovery budget is NetProxy's rollback budget (config_transaction.go:339,
+    // 2×30 s + 2×10 s + 10 s), and its stop timeout is the supervisor's
+    #[test]
+    fn recover_limit_is_netproxys_rollback_budget() {
+        assert_eq!(APPLY_RECOVER_SECS, 90);
+        assert_eq!(Limit::Recover.secs(), 90);
+        assert_eq!(APPLY_READY_SECS, 30);
+        assert_eq!(APPLY_STOP_SECS - 1, crate::supervisor::STOP_TIMEOUT.as_secs());
+    }
+
+    // R1-3 (r12): the panel waits at least the daemon's limits (panel/src/api.ts timeoutFor)
+    #[test]
+    fn panel_waits_for_the_apply_and_recover_limits() {
+        let ts = include_str!("../../../panel/src/api.ts");
+        assert!(ts.contains(&format!("export const APPLY_LIMIT_SECS = {APPLY_WORST_SECS};")));
+        assert!(ts.contains(&format!("export const RECOVER_LIMIT_SECS = {APPLY_RECOVER_SECS};")));
     }
 
     // API-3: the apply limit is the sum of its worst steps (two PUTs + generation + a stop), and

@@ -167,12 +167,18 @@ impl Ctx<'_> {
     }
     /// `service apply` and how far it got (N-3: run/apply.phase, service.rs APPLY_PHASE_FILE)
     fn apply_run(&self) -> Applied {
+        self.apply_run_in(Limit::Apply)
+    }
+    /// [`Self::apply_run`] under `limit` (R1-3: the re-apply of a recovery runs in Limit::Recover;
+    /// the script reads its own deadline, util::DEADLINE_ENV, and does not begin a restart it cannot
+    /// finish in it)
+    fn apply_run_in(&self, limit: Limit) -> Applied {
         let pf = self.p.run.join(crate::service::APPLY_PHASE_FILE);
         let _ = fs::remove_file(&pf);
-        let o = run_service(self.p, &["apply"], true, Limit::Apply);
+        let o = run_service(self.p, &["apply"], true, limit);
         let phase = cat(&pf).trim().to_string();
         let last = if o.timed_out {
-            format!("ERROR 生成并应用配置超时（{} 秒），已终止", Limit::Apply.secs())
+            format!("ERROR 生成并应用配置超时（{} 秒），已终止", limit.secs())
         } else {
             let l = tail_lines(o.stdout.trim_end(), 1);
             if l.trim().is_empty() {
@@ -396,9 +402,11 @@ impl Txn {
                 return Ok(Some(forced_undo(&base)));
             }
             RuntimeFix::Start => {
-                let o = run_service(c.p, &["start"], true, Limit::Start);
+                // R1-3 (r12): the start has the recovery's budget (NetProxy
+                // config_transaction.go:339); cut off, it is reported and not tried again
+                let o = run_service(c.p, &["start"], true, Limit::Recover);
                 if o.timed_out {
-                    Err(format!("启动超时（{} 秒）", Limit::Start.secs()))
+                    Err(recover_timeout("启动"))
                 } else if o.code != 0 {
                     let e = cat(&c.p.run.join("last_error")).trim().to_string();
                     Err(if e.is_empty() { why(&o, &c.tok, 2) } else { redact(&e, &c.tok) })
@@ -407,12 +415,14 @@ impl Txn {
                 }
             }
             RuntimeFix::Reapply => {
-                let r = c.apply_run();
+                let r = c.apply_run_in(Limit::Recover);
                 if r.kept() && !r.timed_out {
                     Ok(())
                 } else if r.phase == "cleanup_failed" {
                     // R1 (r12): the re-apply had to kill the core: it stays down
                     Err(crate::supervisor::CLEANUP_PAUSED.to_string())
+                } else if r.timed_out {
+                    Err(recover_timeout("重新应用原设置"))
                 } else {
                     Err(format!("{} {}", r.state, r.message).trim().to_string())
                 }
@@ -452,6 +462,12 @@ fn undo_extra(undo: Option<Undo>, a: &Applied) -> String {
 fn unknown_undo(base: &str) -> Undo {
     let e = "核心控制器无应答，未重新应用原设置，核心当前状态未知".to_string();
     Undo { message: format!("{base}；{e}，请检查或重启核心"), runtime: "unknown", runtime_error: e }
+}
+
+/// R1-3 (r12): a runtime recovery step cut off at [`Limit::Recover`]: said with its limit, and that
+/// nothing starts the core after it (the script and what it started were killed)
+fn recover_timeout(what: &str) -> String {
+    format!("{what}超时（{} 秒），已终止，未再次启动核心", Limit::Recover.secs())
 }
 
 /// R1 (r12): the answer of an apply whose core had to be killed: the files are back, the core is
@@ -1603,6 +1619,14 @@ mod tests {
         assert_eq!(u.runtime, "failed");
         assert!(u.message.contains("自动恢复运行已暂停") && u.message.contains("请重启设备后重试"));
         assert!(u.json().starts_with("\"restored\":true,\"runtime\":\"failed\",\"runtime_error\":"));
+    }
+
+    #[test]
+    fn recovery_timeout_is_said_with_its_limit() {
+        // R1-3 (r12): NetProxy's rollback budget (config_transaction.go:339), said in the answer
+        assert_eq!(Limit::Recover.secs(), 90);
+        assert_eq!(recover_timeout("启动"), "启动超时（90 秒），已终止，未再次启动核心");
+        assert!(recover_timeout("重新应用原设置").contains("未再次启动核心"));
     }
 
     #[test]

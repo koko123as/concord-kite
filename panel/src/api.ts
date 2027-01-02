@@ -52,6 +52,12 @@ function qs(q: Query): string {
  * script behind it (native/concordd/src/util.rs Limit) plus its 20 s wait for the state lock and
  * a margin. Reads answer at once.
  */
+/** util.rs Limit::Apply (APPLY_WORST_SECS: generation + two PUTs + a stop) */
+export const APPLY_LIMIT_SECS = 150;
+/** util.rs Limit::Recover (APPLY_RECOVER_SECS, NetProxy config_transaction.go:339 rollback budget
+ *  2×30 s + 2×10 s + 10 s): the runtime recovery after a settings / options apply that failed */
+export const RECOVER_LIMIT_SECS = 90;
+
 export function timeoutFor(a: string, q: Query = {}, post = false): number {
   const s = (sec: number) => (sec + 30) * 1000;
   switch (a) {
@@ -72,12 +78,14 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
     case 'core':
       return q.op === 'stop' ? s(45) : s(120 + 15);
     case 'settings':
-      return post ? s(120 + 90) : 20000;
+    case 'options':
+      // R1-3 (r12): the candidate check (APPLY), the apply, and the recovery when it failed
+      return post ? s(2 * APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS) : 20000;
     case 'groupicon':
       return s(20);
     default:
-      // profile_set / select / delete / yaml / rules / script / options / apply / revisions
-      return post ? s(60 + 90) : 20000;
+      // profile_set / select / delete / yaml / rules / script / apply / revisions
+      return post ? s(APPLY_LIMIT_SECS) : 20000;
   }
 }
 
