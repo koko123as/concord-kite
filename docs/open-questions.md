@@ -528,6 +528,9 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
     不重试、不再启动；重新应用里核心被强制终止（phase cleanup_failed）时按 R1 报「自动恢复运行已暂停」。
   - 面板等待：`panel/src/api.ts` `timeoutFor` 的 settings / options 为 2×APPLY + RECOVER + 30 s，其余 POST 为 APPLY + 30 s（原来 210 s / 150 s，
     比守护进程的上限短，会先于应答放弃）。
+  - B2：mode / profile_add / profile_update（单个、全部）/ kitecn_update 的面板等待由 `BACKEND_WORST_SECS`（锁等待 20 s + 下载
+    180 s 或 update-all 300 s + APPLY 150 s）+ 30 s 推出：200 / 380 / 380 / 500 / 380 s（原来 165 / 300 / 300 / 420 / 210 s，都短于后台最坏耗时）；
+    `api.rs` `panel_waits_at_least_the_daemons_worst_case` 断言面板常量与 Rust 上限一致、公式在用、等待 ≥ 后台最坏耗时。
 - NetProxy 引用（dfa0788 `src/netproxyd/internal/host/`）：`lifecycle.go`:23-24 `serviceReadyTimeout` 30 s / `serviceStopTimeout` 10 s；
   `config_transaction.go`:337-340 `rollbackConfigApply` 用 `context.WithTimeout(..., 2*serviceReadyTimeout+2*serviceStopTimeout+10*time.Second)`，
   「旧实例已受影响后，调用方取消也不能跳过有界恢复」；`lifecycle_process.go`:134-157 `terminateService`。

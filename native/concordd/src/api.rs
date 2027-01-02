@@ -1621,6 +1621,67 @@ mod tests {
         assert!(u.json().starts_with("\"restored\":true,\"runtime\":\"failed\",\"runtime_error\":"));
     }
 
+    // B2 (r12): the panel waits at least the daemon's worst case for each action whose handler
+    // takes the state lock, downloads and then runs `service apply` (panel/src/api.ts timeoutFor,
+    // BACKEND_WORST_SECS); the panel used to give up first (mode 165 s < 170 s, profile_add 300 s <
+    // 350 s, profile_update 300 / 420 s < 350 / 470 s, kitecn_update 210 s < 350 s)
+    #[test]
+    fn panel_waits_at_least_the_daemons_worst_case() {
+        let ts = include_str!("../../../panel/src/api.ts");
+        let num = |name: &str| -> u64 {
+            let pre = format!("export const {name} = ");
+            let l = ts.lines().find_map(|l| l.strip_prefix(pre.as_str())).unwrap_or_else(|| panic!("{name} missing"));
+            l.trim_end_matches(';').trim().parse().unwrap_or_else(|_| panic!("{name}: {l}"))
+        };
+        let (lock, apply, dl, all, margin) = (
+            num("LOCK_WAIT_SECS"),
+            num("APPLY_LIMIT_SECS"),
+            num("DOWNLOAD_LIMIT_SECS"),
+            num("UPDATE_ALL_LIMIT_SECS"),
+            num("WAIT_MARGIN_SECS"),
+        );
+        // the panel's copies are the daemon's limits
+        assert_eq!(lock, LOCK_WAIT.as_secs());
+        assert_eq!(apply, Limit::Apply.secs());
+        assert_eq!(dl, Limit::Download.secs());
+        assert_eq!(all, Limit::UpdateAll.secs());
+        assert!(margin > 0);
+        // each action's wait is built from them, and is at least the daemon's worst case
+        let daemon = |steps: &[Limit]| LOCK_WAIT.as_secs() + steps.iter().map(|l| l.secs()).sum::<u64>();
+        for (action, formula, panel, worst) in [
+            ("mode", "LOCK_WAIT_SECS + APPLY_LIMIT_SECS", lock + apply, daemon(&[Limit::Apply])),
+            (
+                "profile_add",
+                "LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS",
+                lock + dl + apply,
+                daemon(&[Limit::Download, Limit::Apply]),
+            ),
+            (
+                "profile_update",
+                "LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS",
+                lock + dl + apply,
+                daemon(&[Limit::Download, Limit::Apply]),
+            ),
+            (
+                "profile_update_all",
+                "LOCK_WAIT_SECS + UPDATE_ALL_LIMIT_SECS + APPLY_LIMIT_SECS",
+                lock + all + apply,
+                daemon(&[Limit::UpdateAll, Limit::Apply]),
+            ),
+            (
+                "kitecn_update",
+                "LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS",
+                lock + dl + apply,
+                daemon(&[Limit::Download, Limit::Apply]),
+            ),
+        ] {
+            assert!(ts.contains(&format!("  {action}: {formula},")), "{action}: BACKEND_WORST_SECS formula");
+            assert!(ts.contains(&format!("s(BACKEND_WORST_SECS.{action})")), "{action}: timeoutFor uses it");
+            assert!(panel + margin >= worst, "{action}: panel {} s < daemon {worst} s", panel + margin);
+        }
+        assert!(ts.contains("const s = (sec: number) => (sec + WAIT_MARGIN_SECS) * 1000;"));
+    }
+
     #[test]
     fn recovery_timeout_is_said_with_its_limit() {
         // R1-3 (r12): NetProxy's rollback budget (config_transaction.go:339), said in the answer

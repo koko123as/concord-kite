@@ -57,24 +57,44 @@ export const APPLY_LIMIT_SECS = 150;
 /** util.rs Limit::Recover (APPLY_RECOVER_SECS, NetProxy config_transaction.go:339 rollback budget
  *  2×30 s + 2×10 s + 10 s): the runtime recovery after a settings / options apply that failed */
 export const RECOVER_LIMIT_SECS = 90;
+/** api.rs LOCK_WAIT: how long a request waits for the state lock before its 409 */
+export const LOCK_WAIT_SECS = 20;
+/** util.rs Limit::Download (one subscription / kite-cn download) */
+export const DOWNLOAD_LIMIT_SECS = 180;
+/** util.rs Limit::UpdateAll (`profile update-all`) */
+export const UPDATE_ALL_LIMIT_SECS = 300;
+/** what the panel waits on top of the daemon's worst case */
+export const WAIT_MARGIN_SECS = 30;
+
+/** B2 (r12): the daemon's worst case per action, from its own limits (api.rs mode / profile_add /
+ *  profile_update / kitecn_update: the state lock, then the download, then `service apply` —
+ *  kitecn.rs update_now runs its reload under Limit::Apply too). api.rs
+ *  panel_waits_at_least_the_daemons_worst_case checks these against the Rust constants. */
+export const BACKEND_WORST_SECS = {
+  mode: LOCK_WAIT_SECS + APPLY_LIMIT_SECS,
+  profile_add: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS,
+  profile_update: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS,
+  profile_update_all: LOCK_WAIT_SECS + UPDATE_ALL_LIMIT_SECS + APPLY_LIMIT_SECS,
+  kitecn_update: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS,
+} as const;
 
 export function timeoutFor(a: string, q: Query = {}, post = false): number {
-  const s = (sec: number) => (sec + 30) * 1000;
+  const s = (sec: number) => (sec + WAIT_MARGIN_SECS) * 1000;
   switch (a) {
     case 'diag':
       return s(60);
     case 'ebpf_diag':
       return s(15);
     case 'mode':
-      return s(120 + 15);
+      return s(BACKEND_WORST_SECS.mode);
     case 'update':
       return q.op === 'module' ? s(180) : s(30);
     case 'profile_add':
-      return s(180 + 90);
+      return s(BACKEND_WORST_SECS.profile_add);
     case 'profile_update':
-      return q.id ? s(180 + 90) : s(300 + 90);
+      return q.id ? s(BACKEND_WORST_SECS.profile_update) : s(BACKEND_WORST_SECS.profile_update_all);
     case 'kitecn_update':
-      return s(180);
+      return s(BACKEND_WORST_SECS.kitecn_update);
     case 'core':
       return q.op === 'stop' ? s(45) : s(120 + 15);
     case 'settings':
