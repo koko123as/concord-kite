@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'preact/hooks';
 import { applyFailed, applyResultText, getJson, getText, intervalOk, post, runLimitFor, URL_RE, type OkResult, type Profile, type Revision } from '../api';
-import { refreshProfiles, refreshProxies, refreshStatus, useProfiles } from '../data';
+import { profilesErr, refreshProfiles, refreshProxies, refreshStatus, useProfiles } from '../data';
 import { ago, bytes, dateTime, daysLeft } from '../fmt';
 import { back, go } from '../router';
-import { run, runOr, toast, usePending } from '../store';
+import { getState, run, runOr, toast, usePending } from '../store';
 import { Icon } from '../ui/icons';
 import {
   Button,
@@ -274,17 +274,29 @@ function ProfileItem(props: { p: Profile }) {
   const switching = usePending().includes('正在切换配置');
   const ui = p.userinfo;
   const select = async () => {
-    if (p.current) return;
+    if (p.current || getState().pending.includes('正在切换配置')) return;
     const r = await run('正在切换配置', () => post('profile_select', { id: p.id }), runLimitFor('profile_select'));
     if (r?.ok) applyToast(r, '已切换');
     after();
   };
   const exp = ui?.expire ? daysLeft(ui.expire) : null;
+  // A2-10 (r14): the card is no <button> (it held the 更多 button, and a disabled button passes no
+  // click to what is inside it): while a switch runs only picking another profile is off, the
+  // menus stay usable (NetProxy 无对照: its list rows keep their menus; the audit's fix)
+  const busy = switching && !p.current;
   return (
-    <button
-      class={`profile-item pressable ${p.current ? 'selected' : ''}`}
+    <div
+      role="button"
+      tabIndex={busy ? -1 : 0}
+      aria-disabled={busy || undefined}
+      class={`profile-item pressable ${p.current ? 'selected' : ''} ${busy ? 'disabled' : ''}`}
       onClick={select}
-      disabled={switching}
+      onKeyDown={(e) => {
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          select();
+        }
+      }}
       onContextMenu={(e) => {
         e.preventDefault();
         profileMenu(p);
@@ -302,7 +314,7 @@ function ProfileItem(props: { p: Profile }) {
         {p.current && <SelectionBadge size={24} />}
         <IconButton icon="more" label="更多" onClick={() => profileMenu(p)} />
       </span>
-    </button>
+    </div>
   );
 }
 
@@ -316,6 +328,9 @@ export function Profiles() {
     after();
   };
   const hasUrl = profiles.some((p) => p.type === 'url');
+  // A2-9 (r14): a first read that failed says so with 重试 instead of spinning forever (NetProxy
+  // RoutingRulesViewModel.kt:214-227: a failed read is shown as the file's error)
+  const loadErr = loaded ? '' : profilesErr();
   return (
     <Page
       title="配置"
@@ -325,7 +340,13 @@ export function Profiles() {
         { icon: 'plus', label: '添加配置', onClick: add },
       ]}
     >
-      {!loaded ? (
+      {loadErr ? (
+        <Empty icon="info" title="读取配置列表失败" desc={loadErr}>
+          <Button kind="tonal" icon="sync" onClick={() => refreshProfiles()}>
+            重试
+          </Button>
+        </Empty>
+      ) : !loaded ? (
         <div class="loading-full">
           <Spinner size={32} />
         </div>
@@ -349,34 +370,59 @@ export function Profiles() {
 // ---------------------------------------------------------------- custom rules (FlClash: 扩展 -> 规则)
 const RULE_TYPES = ['DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'DOMAIN-REGEX', 'GEOSITE', 'IP-CIDR', 'IP-CIDR6', 'IP-SUFFIX', 'GEOIP', 'SRC-IP-CIDR', 'DST-PORT', 'SRC-PORT', 'PROCESS-NAME', 'RULE-SET', 'MATCH'];
 
+/** A2-6 (r14): a rule's target: MATCH,TARGET or TYPE,PAYLOAD,TARGET[,params] */
+function ruleTarget(f: string[]): string {
+  return (f[0] === 'MATCH' ? f[1] : f[2]) ?? '';
+}
+
 function RulesPage(props: { id: string }) {
   const { profiles } = useProfiles();
   const p = profiles.find((x) => x.id === props.id);
   const [lines, setLines] = useState<string[] | null>(null);
   const [groups, setGroups] = useState<string[]>([]);
   const [raw, setRaw] = useState<string | null>(null);
+  // A2-3 (r14): a failed read is not an empty list: nothing can be added, edited or saved until
+  // the rules were read (NetProxy RoutingRulesViewModel.kt:214-227 readFile → requiresReload,
+  // editable = hasDocuments && !requiresReload), the page offers 重试
+  const [loadErr, setLoadErr] = useState('');
   const savingRules = usePending().includes('正在保存规则');
-  useEffect(() => {
+  const load = () => {
+    setLoadErr('');
     getText('rules', { id: props.id })
       .then((t) => setLines(t.split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => l.trim())))
-      .catch((e) => (setLines([]), toast(e.message, 'error')));
+      .catch((e) => (setLines(null), setLoadErr(e instanceof Error ? e.message : String(e))));
+  };
+  useEffect(() => {
+    setLines(null);
+    load();
     getJson<string[]>('groups', { id: props.id })
       .then(setGroups)
       .catch((e) => toast(`读取策略组名失败（规则目标只能手填）：${e instanceof Error ? e.message : String(e)}`, 'error'));
   }, [props.id]);
   const save = async (next: string[]) => {
+    // A2-7 (r14): one save at a time: a second one would be built on the list before the first
+    // one's change (NetProxy RoutingRulesViewModel.kt:78 editable = … && !isSaving)
+    if (getState().pending.includes('正在保存规则')) return false;
     const r = await run('正在保存规则', () => post('rules', { id: props.id }, next.join('\n')), runLimitFor('rules'));
-    if (r?.ok) {
-      setLines(next);
-      applyToast(r);
-      refreshProfiles();
-      return true;
-    }
-    return false;
+    if (!r) return false;
+    applyToast(r);
+    refreshProfiles();
+    // A2-2 (r14): an apply that did not keep the rules put the file back (200 with restored and
+    // the failed apply): the list stays as it was and the text editor stays open to fix the draft
+    // (NetProxy RoutingRulesViewModel.kt:334-343: a failed apply keeps the old document and the
+    // draft)
+    if (!r.ok || r.restored || applyFailed(r.apply)) return false;
+    setLines(next);
+    return true;
   };
   const edit = async (idx: number | null) => {
-    const cur = idx === null ? '' : lines![idx];
+    if (lines === null || getState().pending.includes('正在保存规则')) return;
+    const cur = idx === null ? '' : lines[idx];
     const f = cur.split(',');
+    // A2-6 (r14): TYPE,PAYLOAD,TARGET[,no-resolve…] (MATCH,TARGET): the target is the third field,
+    // what follows it is kept (profile.rs put_rules takes [,no-resolve])
+    const oldTarget = idx === null ? '' : ruleTarget(f);
+    const extra = idx === null || f[0] === 'MATCH' ? [] : f.slice(3);
     let type = idx === null ? 'DOMAIN-SUFFIX' : f[0];
     if (idx === null) {
       const t = await optionsSheet({ title: '规则类型', options: RULE_TYPES.map((x) => ({ value: x, label: x })), value: type });
@@ -393,17 +439,18 @@ function RulesPage(props: { id: string }) {
     // banner says, instead of an empty list to pick from
     const noComma = (s: string) => (s.includes(',') || !s.trim() ? '不能为空，也不能含逗号' : '');
     const picked = groups.length
-      ? await optionsSheet({ title: '目标', options: groups.map((g) => ({ value: g, label: g })), value: f[f.length - 1] })
-      : await inputDialog({ title: '目标', label: '策略组名（或 DIRECT / REJECT）', value: idx === null ? '' : f[f.length - 1], validate: noComma });
+      ? await optionsSheet({ title: '目标', options: groups.map((g) => ({ value: g, label: g })), value: oldTarget })
+      : await inputDialog({ title: '目标', label: '策略组名（或 DIRECT / REJECT）', value: oldTarget, validate: noComma });
     const target = picked?.trim();
     if (!target) return;
-    const line = type === 'MATCH' ? `MATCH,${target}` : `${type},${payload},${target}`;
-    const next = [...lines!];
+    const line = type === 'MATCH' ? `MATCH,${target}` : [type, payload, target, ...(type === f[0] ? extra : [])].join(',');
+    const next = [...lines];
     if (idx === null) next.unshift(line);
     else next[idx] = line;
     save(next);
   };
   const rowMenu = async (idx: number) => {
+    if (lines === null || savingRules) return;
     const v = await optionsSheet({
       title: lines![idx],
       options: [
@@ -426,14 +473,20 @@ function RulesPage(props: { id: string }) {
       actions={
         raw === null
           ? [
-              { icon: 'code', label: '编辑文本', onClick: () => setRaw((lines || []).join('\n')) },
-              { icon: 'plus', label: '添加规则', onClick: () => edit(null), disabled: lines === null },
+              { icon: 'code', label: '编辑文本', onClick: () => lines !== null && setRaw(lines.join('\n')), disabled: lines === null || savingRules },
+              { icon: 'plus', label: '添加规则', onClick: () => edit(null), disabled: lines === null || savingRules },
             ]
           : []
       }
     >
       {p && <p class="counter">{p.name} · 排在配置自带规则前面，目标不在这个配置里的规则会被跳过</p>}
-      {lines === null ? (
+      {lines === null && loadErr ? (
+        <Empty icon="info" title="读取自定义规则失败" desc={loadErr}>
+          <Button kind="tonal" icon="sync" onClick={load}>
+            重试
+          </Button>
+        </Empty>
+      ) : lines === null ? (
         <div class="loading-full">
           <Spinner size={32} />
         </div>
@@ -456,7 +509,7 @@ function RulesPage(props: { id: string }) {
         </>
       ) : !lines.length ? (
         <Empty icon="rule" title="没有自定义规则">
-          <Button icon="plus" onClick={() => edit(null)}>
+          <Button icon="plus" onClick={() => edit(null)} disabled={savingRules}>
             添加规则
           </Button>
         </Empty>
@@ -469,7 +522,8 @@ function RulesPage(props: { id: string }) {
                 key={i + l}
                 class="no-lead"
                 title={f.length > 2 ? f[1] : f[0]}
-                subtitle={`${f[0]} → ${f[f.length - 1]}`}
+                subtitle={`${f[0]} → ${ruleTarget(f)}${f[0] !== 'MATCH' && f.length > 3 ? ` · ${f.slice(3).join(',')}` : ''}`}
+                disabled={savingRules}
                 onClick={() => rowMenu(i)}
                 chevron
               />
@@ -485,20 +539,31 @@ function RulesPage(props: { id: string }) {
 function ScriptPage(props: { id: string }) {
   const [code, setCode] = useState<string | null>(null);
   const [url, setUrl] = useState('');
+  // A2-3 (r14): a failed read is not an empty script: saving it would remove the script address
+  // and code (profile.rs put_script), so the page offers 重试 and 保存 stays off until it was read
+  // (NetProxy RoutingRulesViewModel.kt:214-227: a failed read leaves the file requiresReload, not
+  // editable)
+  const [loadErr, setLoadErr] = useState('');
   const savingScript = usePending().includes('正在保存脚本');
-  useEffect(() => {
+  const load = () => {
+    setLoadErr('');
     getJson<{ code: string; url: string }>('script', { id: props.id })
       .then((r) => {
         setCode(r.code || '');
         setUrl(r.url || '');
       })
-      .catch((e) => (setCode(''), toast(e.message, 'error')));
+      .catch((e) => (setCode(null), setLoadErr(e instanceof Error ? e.message : String(e))));
+  };
+  useEffect(() => {
+    setCode(null);
+    load();
   }, [props.id]);
   const u = url.trim();
   // r13 #11: the address passes the daemon's check (profile.rs check_url), and with an address the
   // code is not sent: concordd refuses both at once (the code shown is the downloaded script)
   const urlBad = !!u && !URL_RE.test(u);
   const save = async () => {
+    if (code === null) return;
     const r = await run('正在保存脚本', () => post('script', { id: props.id, url: u }, u ? '' : code || ''), runLimitFor('script', { url: u }));
     if (r?.ok) {
       applyToast(r);
@@ -507,7 +572,13 @@ function ScriptPage(props: { id: string }) {
   };
   return (
     <Page title="脚本" sub actions={[{ icon: 'check', label: '保存', onClick: save, disabled: code === null || savingScript || urlBad }]}>
-      {code === null ? (
+      {code === null && loadErr ? (
+        <Empty icon="info" title="读取脚本失败" desc={loadErr}>
+          <Button kind="tonal" icon="sync" onClick={load}>
+            重试
+          </Button>
+        </Empty>
+      ) : code === null ? (
         <div class="loading-full">
           <Spinner size={32} />
         </div>
@@ -575,6 +646,12 @@ function YamlPage(props: { id: string }) {
 // ---------------------------------------------------------------- revisions
 function RevisionsPage() {
   const [list, setList] = useState<Revision[] | null>(null);
+  const { profiles } = useProfiles();
+  const curName = profiles.find((x) => x.current)?.name || '';
+  // A2-8 (r14): a rollback puts another profile's revision into the core without changing the
+  // current profile: said before and after it (NetProxy 无对照: it keeps no revisions)
+  const other = (r?: Revision) => !!r && !!r.profile && !!curName && r.profile !== curName;
+  const running = list?.find((r) => r.current);
   const load = () =>
     getJson<Revision[]>('revisions')
       .then(setList)
@@ -585,15 +662,22 @@ function RevisionsPage() {
   const how: Record<string, string> = { apply: '应用', start: '启动', rollback: '回滚', reload: '热重载' };
   const rollback = async (r: Revision) => {
     if (r.current) return;
-    if (!(await confirmDialog({ title: '回滚', message: `回滚到 ${dateTime(r.ts)} 的配置？下次应用或重启核心时会重新生成。`, confirmText: '回滚' }))) return;
+    if (!(await confirmDialog({ title: '回滚', message: `回滚到 ${dateTime(r.ts)} 的配置？下次应用或重启核心时会重新生成。${other(r) ? `这条修订来自配置「${r.profile}」，配置列表里的当前配置仍是「${curName}」。` : ''}`, confirmText: '回滚' }))) return;
     const res = await run('正在回滚', () => post('revisions', { ts: r.ts }), runLimitFor('revisions'));
     if (res?.ok) toast(res.message || '已回滚', 'success');
     load();
+    refreshStatus();
+    refreshProfiles();
     refreshProxies();
   };
   return (
     <Page title="修订记录" sub>
       <p class="counter">核心接受过的配置，点一条回滚</p>
+      {other(running) && (
+        <p class="counter">
+          核心正在运行回滚的修订（来自配置「{running!.profile}」），当前配置「{curName}」下次应用或重启核心时才会重新生成
+        </p>
+      )}
       {list === null ? (
         <div class="loading-full">
           <Spinner size={32} />

@@ -127,6 +127,10 @@ def main():
             # the apply.fail profile update and the faked undone options save provoke it on purpose
             if r.status == 500 and r.request.method == "POST" and re.search(r"a=(profile_update|options)\b", u):
                 return
+            # A2-3 / A2-9 (r14): the failed reads of the rules, the script and the profile list
+            # are faked on purpose (503)
+            if r.status == 503 and r.request.method == "GET" and re.search(r"a=(rules|script|profiles)\b", u):
+                return
             bad_responses.append(f"{r.status} {r.request.method} {u}")
 
         page.on("console", on_console)
@@ -398,6 +402,45 @@ def main():
         idle()
         page.unroute(groups_route)
         shot("09-rules")
+        # A2-6 (r14): TYPE,PAYLOAD,TARGET,no-resolve: the target is the third field, the
+        # parameter is kept and shown
+        page.locator(".bar-btn[aria-label='编辑文本']").click()
+        page.locator("textarea").fill("IP-CIDR,1.2.3.0/24,DIRECT,no-resolve\nMATCH,PROXY")
+        page.locator(".save-bar .btn", has_text="保存").click()
+        check(wait_for(lambda: page.locator(".row", has_text="IP-CIDR → DIRECT · no-resolve").count() > 0), "profiles: no-resolve rule shows its target (A2-6)")
+        idle()
+        # A2-2 (r14): a save whose apply was undone (200 with restored) keeps the list and the
+        # text editor with the draft
+        rules_post = re.compile(r"/cgi-bin/api\?a=rules&")
+        undone = json.dumps({"ok": True, "message": "应用失败，已恢复原设置（本次修改未保存）", "restored": True, "runtime": "unchanged", "apply": {"state": "REJECTED", "message": "bad rule"}})
+        page.route(rules_post, lambda route: route.fulfill(status=200, content_type="application/json", body=undone) if route.request.method == "POST" else route.continue_())
+        page.locator(".bar-btn[aria-label='编辑文本']").click()
+        page.locator("textarea").fill("DOMAIN,undone.example,DIRECT")
+        page.locator(".save-bar .btn", has_text="保存").click()
+        check(banner("应用失败"), "profiles: undone rules save is an error (A2-2)")
+        idle()
+        check(page.locator("textarea").count() == 1 and "undone.example" in page.locator("textarea").input_value(), "profiles: undone rules save keeps the draft open (A2-2)")
+        page.locator(".save-bar .btn", has_text="取消").click()
+        check(page.locator(".row", has_text="undone.example").count() == 0 and page.locator(".row", has_text="1.2.3.0/24").count() > 0, "profiles: undone rules save keeps the list (A2-2)")
+        page.unroute(rules_post)
+        back()
+        # A2-3 (r14): a failed read of the rules / the script is no empty list: retry, nothing to save
+        fail_get = re.compile(r"/cgi-bin/api\?a=(rules|script)&")
+        page.route(fail_get, lambda route: route.fulfill(status=503, content_type="application/json", body='{"ok":false,"error":"busy"}') if route.request.method == "GET" else route.continue_())
+        page.locator(".profile-item", has_text="E2E-2").locator("[aria-label='更多']").click()
+        page.locator(".sheet .row", has_text="自定义规则").click()
+        check(wait_for(lambda: page.locator(".empty", has_text="读取自定义规则失败").count() > 0), "profiles: failed rules read says so with 重试 (A2-3)")
+        check(page.locator(".bar-btn[aria-label='添加规则']").is_disabled() and page.locator(".bar-btn[aria-label='编辑文本']").is_disabled(), "profiles: failed rules read: add / text edit off (A2-3)")
+        page.unroute(fail_get)
+        page.locator(".empty .btn", has_text="重试").click()
+        check(wait_for(lambda: page.locator(".row", has_text="1.2.3.0/24").count() > 0), "profiles: rules read again after 重试 (A2-3)")
+        back()
+        page.route(fail_get, lambda route: route.fulfill(status=503, content_type="application/json", body='{"ok":false,"error":"busy"}') if route.request.method == "GET" else route.continue_())
+        page.locator(".profile-item", has_text="E2E-2").locator("[aria-label='更多']").click()
+        page.locator(".sheet .row", has_text="脚本").click()
+        check(wait_for(lambda: page.locator(".empty", has_text="读取脚本失败").count() > 0), "profiles: failed script read says so with 重试 (A2-3)")
+        check(page.locator(".bar-btn[aria-label='保存']").is_disabled(), "profiles: failed script read: save off (A2-3)")
+        page.unroute(fail_get)
         back()
         # script
         page.locator(".profile-item", has_text="E2E-2").locator("[aria-label='更多']").click()
