@@ -254,6 +254,16 @@ export function Proxies() {
         <Empty icon="layers" title="没有策略组" desc="当前配置里没有可选择的策略组" />
       ) : (
         <div class="proxies-wrap">
+          {/* r14 A5R-8: a later read that failed is said; the groups below are the last ones read
+              (NetProxy PolicyScreen.kt:208-216: StatusCard 无法读取节点 + 重试 above the list) */}
+          {error && (
+            <div class="op-error" role="alert" style={{ margin: '0 0 8px' }}>
+              <span>无法读取节点，下面是上次读到的内容：{error}</span>
+              <button class="op-retry" onClick={() => refreshProxies()}>
+                重试
+              </button>
+            </div>
+          )}
           {search && (
             <div style={{ marginBottom: '4px' }}>
               <SearchField value={q} onInput={setQ} placeholder="搜索节点" />
