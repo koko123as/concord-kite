@@ -696,7 +696,7 @@ fn daemon() {
     let cz = read(repo.join("customize.sh")).replace("/data/adb/concord", &d.display().to_string());
     write(t.join("customize.sh"), cz);
     let inst = format!(
-        "#!/bin/sh\necho \"install $*\" >> {ts}/install.calls\n\"{}\" web restart >/dev/null 2>&1\nrm -rf \"$1/files\"\n",
+        "#!/bin/sh\necho \"install $*\" >> {ts}/install.calls\n\"{}\" web restart >/dev/null 2>&1\nrm -rf \"$2/files\"\n",
         d.join("bin/concordd").display()
     );
     let mzip = apk::zip_with(
