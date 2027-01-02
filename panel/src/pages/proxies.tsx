@@ -12,7 +12,7 @@ import {
   selectProxy,
   updateProxyProvider,
 } from '../clash';
-import { orderedGroups, patchProxy, refreshProxies, refreshStatus, useMode, useProxies, useRunning } from '../data';
+import { coreKey, orderedGroups, patchProxy, refreshProxies, refreshStatus, useCoreKey, useMode, useProxies, useRunning } from '../data';
 import { ago, bytes } from '../fmt';
 import { go } from '../router';
 import { run, toast } from '../store';
@@ -32,6 +32,16 @@ function loadOpen(): string[] {
 // delays tested in this session (name -> ms, 0 = timed out); falls back to the core's history
 const delays = new Map<string, number>();
 const testing = new Set<string>();
+// r14 A5R-2: the session above belongs to one core instance and profile (coreKey). Another one
+// forgets what was tested and what is being tested, and an answer from the old one is dropped
+// (NetProxy PolicyViewModel.kt:233-235: another core identity cancels the tests and clears tested)
+let sessionKey = '';
+function session(key: string) {
+  if (key === sessionKey) return;
+  delays.clear();
+  testing.clear();
+  sessionKey = key;
+}
 
 export function Delay(props: { name: string; proxy?: Proxy; onTest?: () => void; busy?: boolean }) {
   const d = delays.has(props.name) ? delays.get(props.name) : lastDelay(props.proxy);
@@ -70,30 +80,37 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
   const selectable = g.type === 'Selector';
   const testGroup = async () => {
     if (testing.has(g.name)) return;
+    const key = coreKey();
+    const same = () => coreKey() === key;
     testing.add(g.name);
     rerender();
     try {
       const r = await groupDelay(g.name, (g.all || []).length, g.testUrl || undefined);
-      for (const n of g.all || []) delays.set(n, r && typeof r[n] === 'number' ? r[n] : 0);
+      if (same()) for (const n of g.all || []) delays.set(n, r && typeof r[n] === 'number' ? r[n] : 0);
     } catch (e) {
       // no member answered in time: the core says 504 "get delay: all proxies timeout"
       // (controller routes.rs group_delay, mihomo groupbase.go:259). That is the result, as for
       // one node below; anything else is an error.
-      if (e instanceof CoreError && (e.status === 504 || e.status === 408)) for (const n of g.all || []) delays.set(n, 0);
+      if (!same()) {
+        /* another core: not this one's result (A5R-2) */
+      } else if (e instanceof CoreError && (e.status === 504 || e.status === 408)) for (const n of g.all || []) delays.set(n, 0);
       else toast(e instanceof Error ? e.message : String(e), 'error');
     } finally {
-      testing.delete(g.name);
+      if (same()) testing.delete(g.name);
       rerender();
       refreshProxies();
     }
   };
   const testOne = async (n: string) => {
+    const key = coreKey();
+    const same = () => coreKey() === key;
     testing.add(`p:${n}`);
     rerender();
     try {
       const r = await proxyDelay(n, g.testUrl || undefined);
-      delays.set(n, r?.delay || 0);
+      if (same()) delays.set(n, r?.delay || 0);
     } catch (e) {
+      if (!same()) return; // another core: not this one's result (A5R-2)
       // the core answers 504/408 (or "Timeout") for a node that did not answer in time: that is
       // the result. Anything else (core gone, unknown node) is an error, said as one.
       const st = e instanceof CoreError ? e.status : 0;
@@ -101,7 +118,7 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
       delays.set(n, 0);
       if (st !== 504 && st !== 408 && !/timeout/i.test(m)) toast(`${n} 测试失败：${m}`, 'error');
     } finally {
-      testing.delete(`p:${n}`);
+      if (same()) testing.delete(`p:${n}`);
       rerender();
     }
   };
@@ -179,6 +196,7 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
 
 export function Proxies() {
   const running = useRunning();
+  session(useCoreKey());
   const { proxies, loaded, error } = useProxies();
   const [open, setOpen] = useState<string[]>(loadOpen);
   const mode = useMode().mode || 'rule';
