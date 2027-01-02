@@ -13,8 +13,6 @@ import { Requests, RulesView } from './requests';
 import { Resources } from './resources';
 // (own line, away from the '../api' import above so edits of that line on other branches merge)
 import { applyFailed, runLimitFor } from '../api';
-// (own line, r14 f4: the settings rows' busy check)
-import { getState } from '../store';
 
 // ---------------------------------------------------------------- tools list (FlClash's ToolsView)
 export function Tools() {
