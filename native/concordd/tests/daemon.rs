@@ -716,6 +716,8 @@ fn daemon() {
         t.join("fbin/ksud"),
         format!(
             "#!/bin/sh\n[ \"$1 $2\" = \"module install\" ] || exit 2\necho \"ksud $1 $2\" >> {ts}/install.calls\n/bin/sleep 2\n\
+             L=$(cat {ts}/data/run/api.lock/pid 2>/dev/null)\n\
+             echo \"lock ${{L:-none}} env ${{CONCORD_LOCKED:-none}} cmd $(tr '\\0' ' ' < /proc/$L/cmdline 2>/dev/null)\" >> {ts}/install.calls\n\
              M={ts}/modpath; rm -rf \"$M\"; mkdir -p \"$M\"\n\
              python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \"$3\" \"$M\" || exit 1\n\
              ui_print() {{ echo \"$1\"; }}\nabort() {{ echo \"$1\"; exit 1; }}\nset_perm() {{ chmod \"$4\" \"$1\"; }}\n\
@@ -735,12 +737,6 @@ fn daemon() {
         code == "409",
         "module upgrade: a second one while it runs is refused (409)",
         format!("second upgrade: {code}"),
-    );
-    let (code, _) = m.api("POST", "a=apply");
-    c.check(
-        code == "200",
-        "module upgrade: holds no state lock (apply runs meanwhile)",
-        format!("apply during upgrade: {code}"),
     );
     let t0 = Instant::now();
     let mut last = String::new();
@@ -762,6 +758,16 @@ fn daemon() {
         ic.contains("ksud module install") && ic.contains(&format!("install {} true", t.join("modpath").display())),
         "module upgrade: the installer ran customize.sh, which ran the new concordd install",
         format!("install calls: {ic}"),
+    );
+    // 问题 3: the installer runs under the state lock, held by the job itself (not the backend,
+    // which the install restarts) and handed down with CONCORD_LOCKED, so nothing starts between
+    // customize.sh's stop and start and its own stop / start do not wait for it (N-1)
+    let lk = ic.lines().find(|l| l.starts_with("lock ")).unwrap_or("");
+    let w: Vec<&str> = lk.split_whitespace().collect();
+    c.check(
+        w.len() > 4 && w[1] != "none" && w[1] == w[3] && w[1] != dpid && lk.contains("update module-job"),
+        "module upgrade: the installer runs under the state lock held by the job (CONCORD_LOCKED)",
+        format!("lock during install: {lk:?}"),
     );
     c.has(
         &slog,

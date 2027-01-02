@@ -2,15 +2,17 @@
 //!   check   -> {"module":{installed, latest, available} | {error, detail}}
 //!   module  -> download the newer module zip, check its sha256, install it with the root
 //!              manager's installer. On a running system that install takes effect at once:
-//!              customize.sh stops the installed version itself (`service stop`, with the state
-//!              lock it takes itself), `concordd install` copies the programs and the panel and
+//!              customize.sh stops the installed version itself (`service stop`, under the state
+//!              lock the upgrade holds from the check of the zip to the installer's end and hands
+//!              down with CONCORD_LOCKED, 问题 3), `concordd install` copies the programs and the panel and
 //!              restarts the panel backend, the core is started again when it ran before; only
 //!              the module list's version changes with the next reboot (the manager's
 //!              modules_update). The panel runs it as a background job (`update module-job`,
 //!              a process of its own so the backend's restart does not end it) and reads its
 //!              progress from run/upgrade.json (N-1; as NetProxy customize.sh schedule_hot_update
 //!              / apply_hot_update: the switch runs detached from the caller, no state lock held
-//!              by the caller, its result written to a file the panel reads afterwards).
+//!              by the caller, its result written to a file the panel reads afterwards). The job
+//!              itself holds the state lock from the verified zip to the installer's end (问题 3).
 //! The check follows NetProxy src/netproxyd/internal/httpapi/updates.go::latestRelease: only the
 //! release metadata (update.json: version, versionCode) is read, at most 16 KiB, version 1-64
 //! characters and versionCode >= 1, within 12 seconds. The core has no update of its own (NetProxy
@@ -260,9 +262,10 @@ fn zip_has(path: &Path, name: &str) -> bool {
     false
 }
 
-/// The installer's time limit: customize.sh's `service stop` may wait up to 120 s for the state
-/// lock (service.rs) and the restore's `service start` for the core to come up, so the 120 s of
-/// before was too short for a busy system (CONCORDD_LIMIT_INSTALL, seconds; default 300).
+/// The installer's time limit: customize.sh's `service stop` (up to CONCORDD_LIMIT_STOP) and the
+/// restore's `service start` waiting for the core to come up, so the 120 s of before was too short
+/// for a busy system (CONCORDD_LIMIT_INSTALL, seconds; default 300). The state lock is taken
+/// before it, with a wait of its own (util::cli_lock, up to 120 s).
 pub fn install_limit() -> Duration {
     Duration::from_secs(std::env::var("CONCORDD_LIMIT_INSTALL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300))
 }
@@ -319,13 +322,32 @@ fn module_steps(lay: &Layout, step: &mut dyn FnMut(&str)) -> Result<String, Stri
         return Err("找不到 ksud / apd / magisk".into());
     };
     c.arg(&zip);
-    // N-1: nobody here holds the state lock (the panel's job is a process of its own, the
-    // terminal's `update module` takes none): customize.sh's `service stop` / `service start` take
-    // it themselves, like any other command; no CONCORD_LOCKED is handed down
-    c.env_remove("CONCORD_LOCKED");
+    // 问题 3: from here to the installer's end the state lock is held, so no other command (the
+    // panel, the updater, the terminal) starts between customize.sh's `service stop` and its
+    // restore's `service start` / `concordd install`. It is held by this process (the panel's
+    // job, a process of its own; or the terminal's `update module`) and handed down with
+    // CONCORD_LOCKED, so customize.sh's `service stop` / `service start` run under it instead of
+    // waiting for it. The N-1 self-lock does not come back: it was the panel backend holding the
+    // lock while the installer's `service stop` waited for it (CONCORD_LOCKED not handed down) and
+    // `concordd install`'s `web restart` stopping that holder; now the holder is not the backend
+    // (the job survives its restart, setsid) and names itself to its children. Under a holder
+    // already (CONCORD_LOCKED of a live holder, the terminal under the panel) nothing is taken
+    // and the inherited CONCORD_LOCKED stays. (NetProxy customize.sh dfa0788 apply_hot_update
+    // :264-279: the switch runs with netproxyd itself stopped (stop_proxy_if_running :99-111,
+    // :274) and holds daemon.pid.flock (:241-242) and service.lock.flock (:181-183) until the new
+    // files are in place (commit_hot_update :238-256), so nothing starts in between; concord's
+    // backend keeps running through the install, so its state lock, api.lock, is held instead.)
+    step("lock");
+    let Ok(held) = util::cli_lock(lay, true) else {
+        return Err("正在执行其他操作，已放弃安装，请稍后再试".into());
+    };
+    if held.is_some() {
+        c.env("CONCORD_LOCKED", std::process::id().to_string());
+    }
     step("install");
     let lim = install_limit();
     let r = util::run_limited(c, None, lim);
+    drop(held);
     if r.code != 0 {
         let all = format!("{}{}", r.stdout, r.stderr);
         let last = util::redact(all.trim_end().lines().last().unwrap_or(""), &util::token(lay));
