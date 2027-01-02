@@ -215,10 +215,16 @@ pub struct Fake6Resource {
 }
 
 impl Fake6Resource {
-    /// Builds concord6, its address and routes (and with `egress` its local egress filter), then
-    /// follows network changes.
-    pub fn start(addr: Ipv6Addr, egress: Option<Fake6Egress>, deps: &ListenerDeps) -> Result<Self, String> {
-        let mut state = Fake6State { fake6: Fake6::new(addr), egress: None };
+    /// Builds concord6, its address, route and rule (the rule skips `core_mark`, the core's own
+    /// sockets, `local.fake6-core-mark`; and with `egress` its local egress filter), then follows
+    /// network changes.
+    pub fn start(
+        addr: Ipv6Addr,
+        core_mark: u32,
+        egress: Option<Fake6Egress>,
+        deps: &ListenerDeps,
+    ) -> Result<Self, String> {
+        let mut state = Fake6State { fake6: Fake6::new(addr, core_mark), egress: None };
         let built = state.fake6.start(&mut SysFake6Kernel).and_then(|()| match egress {
             None => Ok(()),
             Some(egress) => {

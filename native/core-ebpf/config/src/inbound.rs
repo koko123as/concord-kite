@@ -69,6 +69,8 @@ pub struct InboundSpec {
     pub fakeip_v6: Option<Prefix>,
     /// kite `local.fake6`
     pub fake6: Option<Ipv6Addr>,
+    /// kite `local.fake6-core-mark` (0 = absent): the core's socket mark the fake6 rule skips
+    pub fake6_core_mark: u32,
     /// rule-set names, deduplicated in order (`localBypassRules.explicitRuleSets`)
     pub local_bypass_rule_set: Vec<String>,
     pub shared_bypass_rule_set: Vec<String>,
@@ -139,6 +141,17 @@ pub fn check_fake6_overlap(fake6: &Ipv6Addr, prefixes: &[Prefix]) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// kite `local.fake6-core-mark` (docs/ebpf-config.md §5, fix/fake6-core-route): only with a
+/// running `local.fake6`, never 0; absent = 0 (no fwmark selector).
+pub fn validate_fake6_core_mark(fake6: bool, mark: Option<u32>) -> Result<u32> {
+    match (fake6, mark) {
+        (_, None) => Ok(0),
+        (false, Some(_)) => Err(Error::new("local.fake6-core-mark requires local.fake6")),
+        (true, Some(0)) => Err(Error::new("local.fake6-core-mark must not be 0")),
+        (true, Some(m)) => Ok(m),
+    }
 }
 
 /// kite `local.fake6` validation (docs/ebpf-config.md §5, §4 step 14); the scope check is step 2.
@@ -251,6 +264,7 @@ pub fn new_inbound(options: &EbpfListenerOptions, env: &InboundEnv<'_>) -> Resul
     let local_ipv6 = local_enabled && enabled_by_default(options.local.ipv6);
     let fake6 =
         if local_enabled { validate_fake6(options.local.fake6.as_deref(), local_ipv6, fakeip_v6)? } else { None };
+    let fake6_core_mark = validate_fake6_core_mark(fake6.is_some(), options.local.fake6_core_mark.map(|m| m.0))?;
     // 15
     let mut warnings = warn_bypass_port_conflicts("local", local_dns_mode, &local_bypass_port);
     warnings.extend(warn_bypass_port_conflicts("shared", shared_dns_mode, &shared_bypass_port));
@@ -292,6 +306,7 @@ pub fn new_inbound(options: &EbpfListenerOptions, env: &InboundEnv<'_>) -> Resul
         fakeip_v4,
         fakeip_v6,
         fake6,
+        fake6_core_mark,
         local_bypass_rule_set,
         shared_bypass_rule_set,
         udp_timeout,
@@ -418,6 +433,22 @@ mod tests {
     fn fake6_rules() {
         let s = spec(serde_json::json!({"local": {"fake6": "fd00:c0c0::1"}}), &[]).unwrap();
         assert_eq!(s.fake6, Some("fd00:c0c0::1".parse().unwrap()));
+        assert_eq!(s.fake6_core_mark, 0);
+        // fix/fake6-core-route: the core's mark, hex string or number
+        let s =
+            spec(serde_json::json!({"local": {"fake6": "fd00:c0c0::1", "fake6-core-mark": "0x2020000"}}), &[]).unwrap();
+        assert_eq!(s.fake6_core_mark, 0x2020000);
+        let s =
+            spec(serde_json::json!({"local": {"fake6": "fd00:c0c0::1", "fake6-core-mark": 33685504}}), &[]).unwrap();
+        assert_eq!(s.fake6_core_mark, 0x2020000);
+        assert_eq!(
+            spec(serde_json::json!({"local": {"fake6-core-mark": 33685504}}), &[]).unwrap_err().0,
+            "local.fake6-core-mark requires local.fake6"
+        );
+        assert_eq!(
+            spec(serde_json::json!({"local": {"fake6": "fd00:c0c0::1", "fake6-core-mark": 0}}), &[]).unwrap_err().0,
+            "local.fake6-core-mark must not be 0"
+        );
         assert_eq!(
             spec(serde_json::json!({"local": {"fake6": "fd00:c0c0::1", "ipv6": false}}), &[]).unwrap_err().0,
             "local.fake6 requires local.ipv6"

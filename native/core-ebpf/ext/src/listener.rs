@@ -293,12 +293,12 @@ impl Inner {
             use crate::fake6::{fake6_plan, Fake6Egress, Fake6Plan, Fake6Resource};
             let started = match fake6_plan(self.spec.fake6, self.spec.data_planes.local) {
                 Fake6Plan::Off => None,
-                Fake6Plan::Apply(addr) => Some(Fake6Resource::start(addr, None, &self.deps)),
+                Fake6Plan::Apply(addr) => Some(Fake6Resource::start(addr, self.spec.fake6_core_mark, None, &self.deps)),
                 // Q8: the local egress program of this start's TC backend also on concord6
                 Fake6Plan::ApplyWithEgress(addr) => Some(match owned.start.started_backend.clone() {
                     Some(backend) => {
                         let egress = Fake6Egress { backend, priority: self.spec.tc_priority };
-                        Fake6Resource::start(addr, Some(egress), &self.deps)
+                        Fake6Resource::start(addr, self.spec.fake6_core_mark, Some(egress), &self.deps)
                     }
                     None => Err("local.fake6: the TC data plane has no backend for concord6".to_string()),
                 }),

@@ -494,3 +494,48 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   FAKE6_PREFER=ipv4 下本就走 IPv4」；改 settings.def 要同步 `tests/entries/golden.txt` 的 settings.def 哈希（含 tests/entries.sh
   set_ini 派生行），单独一个小提交、跑含 build 的 run。面板「虚拟 IPv6」说明如有同样措辞一并改（待查）。
 - 不改代码，无新单测。
+
+## F1d（r11 真机跟进）：核心自己连 IPv6 节点走进 concord6 假路由：已定（核心出站不走 concord6，专用表 + 规则）
+
+- 现象（确认，按代码；调查 /workspace/work/ck33-fake6-eperm.md）：fake6 原先在每个无真实 IPv6 的网络表里加
+  `default dev concord6 src <fake6> metric 4096`。核心出站套接字只打 routing-mark（ROUTING_MARK|0x20000 = 0x2020000，
+  低 16 位 netId = 0），走 netd 默认网络规则（Android 13 RULE_PRIORITY_DEFAULT_NETWORK 31000）进默认网络的表，
+  命中 concord6 默认路由；concord6 上的 local egress 程序对核心自身套接字放行，包进 dummy 被丢。结果是开了假 IPv6 后
+  IPv6 节点超时 / 报 EPERM（EPERM 来源推断在主机侧出站过滤），不开时是内核立即 ENETUNREACH。F1c 只讨论了应用放行的 IPv6。
+- 决定：核心自身的出站一律不走 concord6。假默认路由改放专用表 `FAKE6_TABLE`（0xc0c6），加 IPv6 规则
+  `not fwmark <核心 mark>/<核心 mark> lookup FAKE6_TABLE`，优先级 = 最后一条（优先级数值最大的）非 fake6 `unreachable`
+  规则 − 1（netd 兜底 32000 → 31999），没有则 32768（main 32766、default 32767 之后）；核心 mark 由 concordd 投影为
+  listener `local.fake6-core-mark`（= profile 的 routing-mark）。关闭时先删规则（链路已不在也删），再删路由与链路；
+  切网 / 重启时旧版本留在各网络表里的 concord6 默认路由一并删掉，优先级或 mark 不对的旧规则换成新的。
+- NetProxy 引用（确认）：NetProxy dfa0788 没有 fake6（`src/` 下无 fake6；ext/src/fake6.rs:6 记录），eBPF 模式下核心出站
+  完全按内核路由走（host/config_validation.go:94-110 只在 TUN 时要求 auto_detect_interface / default_interface），v6-less
+  网络上核心连 IPv6 就是 ENETUNREACH 快速失败。
+- netd 规则优先级（确认：android.googlesource.com platform/system/netd android13-release server/RouteController.h）：
+  VPN_OVERRIDE_SYSTEM 10000、VPN_OVERRIDE_OIF 11000、VPN_OUTPUT_TO_LOCAL 12000、SECURE_VPN 13000、PROHIBIT_NON_VPN 14000、
+  UID_EXPLICIT_NETWORK 15000、EXPLICIT_NETWORK 16000、OUTPUT_INTERFACE 17000、LEGACY_SYSTEM 18000、LEGACY_NETWORK 19000、
+  LOCAL_NETWORK 20000、TETHERING 21000、UID_IMPLICIT_NETWORK 22000、IMPLICIT_NETWORK 23000、
+  BYPASSABLE_VPN_NO_LOCAL_EXCLUSION 24000、UID_LOCAL_ROUTES 25000、LOCAL_ROUTES 26000、BYPASSABLE_VPN_LOCAL_EXCLUSION 27000、
+  VPN_FALLTHROUGH 28000、UID_DEFAULT_NETWORK 29000、UID_DEFAULT_UNREACHABLE 30000、DEFAULT_NETWORK 31000、UNREACHABLE 32000。
+  31999 排在全部 VPN / explicit / local / tethering / 默认网络规则之后，所以：有真实 IPv6 的网络（任一规则查到的表有 IPv6
+  路由）照旧走真实路由；没有时应用落到专用表（同以前）；显式绑定某网络的应用套接字查不到路由时同样落到专用表（以前是该网络
+  表里的假路由，行为相同）；UID_DEFAULT_UNREACHABLE（30000，unreachable 类型）先命中的 uid 不变。
+- 理由：
+  1. fake6 是 kite 唯一扩展（Q6），作用对象是「应用看到可用的 IPv6」，不是核心；让核心回到与 NetProxy 一致是扩展不改上游语义的
+     最小做法。BPF 不动（符合 Q6），只改内核路由层。
+  2. 规则不能同时写 `iif lo`：FIB_RULE_INVERT 取反的是整条规则的全部条件（内核 fib_rules.c fib_rule_match 末尾
+     `(rule->flags & FIB_RULE_INVERT) ? !ret : ret`，推断按 v5.15 源码），`not iif lo fwmark` 会变成「非本机或未标记」。
+     所以转发流量（网络共享）无 IPv6 时也落到专用表；以前网络共享规则查上游网络表，那里同样有假路由，行为基本不变（推断）。
+  3. mask 用核心 mark 本身（含 0x20000 protect 位），只有同时带 ROUTING_MARK 位与 protect 位的套接字被排除；只带 protect
+     位的 VPN / 系统套接字照旧能用假 IPv6。第三方 VPN 不支持 IPv6 时 Android 在其表里加 `unreachable ::/0`（Vpn.java，推断），
+     在 13000 就命中，不会到 31999（以前旧实现可能把假路由加进 VPN 的表，现已不会）。
+  4. 备选 `not uidrange 0-0`（不用改配置）会把所有 root 进程和转发流量（flowi uid 0）都排除，不采用；在 ext SocketHook 里拒绝
+     AF_INET6 出站拿不到目的地址、会误伤双栈 UDP 与局域网 ULA，不采用。
+- 单测：`core_ebpf_tc::fake6_runtime_tests` F2b（优先级：netd 布局 31999、只有 uid unreachable 时 29999、纯 Linux 32768、
+  fake6 自己的规则不参与、规则匹配）、F4（路由只进专用表、切网不动、旧表路由与错位规则被替换、无 mark 时不带条件、纯 Linux
+  32768、错误汇总）、F5 / F5b（路由与规则请求、dump 解码）、F6（先删规则、链路已删也删规则、失败保留状态）、F8（特权 netns：
+  未标记查询走 concord6、核心 mark 查询 unreachable、加 netd 式 32000 unreachable 后规则移到 31999、真实 IPv6 优先、关闭删规则）；
+  config `inbound.rs fake6_rules`（`fake6-core-mark` 十六进制 / 数字、缺 fake6、为 0）；concordd `gen.rs`
+  `gen_device_socket_assign_settings_never_reach_cgroup`（默认 33685504）与 tests/gen 金样 `ebpf-settings`（67239936）。
+- 附带：`settings.def` IPV6_FAKE 注释改为新行为（核心 IPv6 不走假路由、IPv6 节点需要真实 IPv6、放行的应用 IPv6 超时），同步
+  `files/settings.ini`、tests/settings/*.out 与 tests/entries 金样哈希；面板「虚拟 IPv6」说明加「IPv6 节点需要真实 IPv6 网络」。
+  FAKE6_PREFER 只决定假地址，与核心能否连 IPv6 节点无关（调查结论 4，推断）。

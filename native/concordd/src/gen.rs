@@ -889,6 +889,15 @@ fn eb_spec(lay: &Layout, ini: &Ini) -> EbSpec {
     }
 }
 
+/// `local.fake6-core-mark`: the mark every core socket carries, the profile's `routing-mark`
+/// (`ROUTING_MARK | 0x20000`, see `routing_mark`). Decision (fix/fake6-core-route): the core's own
+/// outbound IPv6 never takes concord6; NetProxy dfa0788 has no fake6 and its core egress follows
+/// the kernel routes (host/config_validation.go:94-110), so without real IPv6 the core gets
+/// ENETUNREACH there as here. Reason: fake6 is for apps (Q6), not for the core.
+fn fake6_core_mark(routing_mark: u32) -> u32 {
+    routing_mark | 0x20000
+}
+
 /// a mark as settings.def writes it: 0x.. hex, else decimal (32 bits)
 fn hex_or_dec(s: &str) -> Option<u32> {
     let s = s.trim();
@@ -1200,6 +1209,9 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
                 return Err("假 IPv6（IPV6_FAKE=1）需要 EBPF_LOCAL_IPV6=1".into());
             }
             local.insert("fake6", Value::str(f6.clone()));
+            // fix/fake6-core-route: the core's socket mark (the profile's routing-mark,
+            // ROUTING_MARK | 0x20000), so concord6's rule skips the core's own IPv6
+            local.insert("fake6-core-mark", Value::Num(f64::from(fake6_core_mark(s.routing_mark))));
         }
         let mut inc: Vec<u32> = Vec::new();
         let mut exc: Vec<u32> = Vec::new();
@@ -1420,6 +1432,8 @@ mod tests {
         assert!(!v.contains(r#""data-plane":"cgroup""#) && !v.contains("cgroup-path"), "{v}");
         assert!(!v.contains("bypass-mark"), "{v}");
         assert!(v.contains(r#""fake6":"fd00:c0c0::1""#), "{v}");
+        // fix/fake6-core-route: the core's mark rides along (default ROUTING_MARK 0x2000000)
+        assert!(v.contains(r#""fake6-core-mark":33685504"#), "{v}");
         let _ = fs::remove_dir_all(&d);
     }
 
