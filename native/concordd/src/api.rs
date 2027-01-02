@@ -1728,6 +1728,12 @@ fn appicon(c: &Ctx) -> R {
     let _ = fs::create_dir_all(&ic);
     let f = ic.join(format!("{pkg}.png"));
     let none = ic.join(format!("{pkg}.png.none"));
+    // r14 A4-3: a cached icon that is no bitmap (an SVG cached by r12, served before r13 http-review
+    // #6) is dropped, so it is read again from the APK below instead of answering "no icon" until
+    // packages.list changes. NetProxy's icon cache holds PNGs only (Main.java:160, httpapi/apps.go:133).
+    if nonempty(&f) && bitmap_type(&head(&f, 16)).is_none() {
+        let _ = fs::remove_file(&f);
+    }
     // the cache first, on files alone (no `pm`, no /data/app walk): bughunt #11, apk_path used to
     // run before it for every request, outside the slots. NetProxy serves a cached icon by its key
     // and never looks a package up per request (httpapi/apps.go:100-114).
@@ -1754,6 +1760,16 @@ fn appicon(c: &Ctx) -> R {
     r.headers.retain(|h| !(h.0 == "Cache-Control" && h.1 == "no-store"));
     r.headers.push(("Cache-Control", "private, max-age=86400".into()));
     Ok(r)
+}
+
+/// The first `n` bytes of `f` (fewer when it is shorter; none when it cannot be read).
+fn head(f: &Path, n: usize) -> Vec<u8> {
+    use std::io::Read;
+    let mut b = Vec::new();
+    if let Ok(file) = fs::File::open(f) {
+        let _ = file.take(n as u64).read_to_end(&mut b);
+    }
+    b
 }
 
 /// The cached answer for `pkg` holds: written after packages.list last changed (an install,
