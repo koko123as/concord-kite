@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { post } from '../api';
+import { post, runLimitFor } from '../api';
 import {
   CoreError,
   getProxyProviders,
@@ -195,7 +195,7 @@ export function Proxies() {
     }
   };
   const start = async () => {
-    await run('正在启动', () => post('core', { op: 'start' }));
+    await run('正在启动', () => post('core', { op: 'start' }), runLimitFor('core', { op: 'start' }));
     await refreshStatus();
   };
   return (

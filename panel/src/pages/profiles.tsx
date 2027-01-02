@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { applyFailed, applyResultText, getJson, getText, post, type OkResult, type Profile, type Revision } from '../api';
+import { applyFailed, applyResultText, getJson, getText, post, runLimitFor, type OkResult, type Profile, type Revision } from '../api';
 import { refreshProfiles, refreshProxies, refreshStatus, useProfiles } from '../data';
 import { ago, bytes, dateTime, daysLeft } from '../fmt';
 import { back, go } from '../router';
@@ -61,7 +61,7 @@ function AddSheet(props: { close: () => void }) {
     i.click();
   };
   const save = async () => {
-    const r = await run('正在添加配置', () => post('profile_add', { kind, name: name.trim(), mode }, kind === 'url' ? url.trim() : yaml));
+    const r = await run('正在添加配置', () => post('profile_add', { kind, name: name.trim(), mode }, kind === 'url' ? url.trim() : yaml), runLimitFor('profile_add'));
     if (r?.ok) {
       props.close();
       applyToast(r, '已添加');
@@ -163,7 +163,7 @@ function EditSheet(props: { p: Profile; close: () => void }) {
     }
     setSaving(true);
     setSaveErr('');
-    const r = await runOr('正在保存配置 ' + p.id, () => post('profile_set', q, body));
+    const r = await runOr('正在保存配置 ' + p.id, () => post('profile_set', q, body), runLimitFor('profile_set', q));
     setSaving(false);
     if (r.ok && r.value?.ok) {
       props.close();
@@ -247,7 +247,7 @@ async function profileMenu(p: Profile) {
   if (!v) return;
   if (v === 'edit') openSheet((c) => <EditSheet p={p} close={c} />);
   else if (v === 'sync') {
-    const r = await run('正在更新配置', () => post('profile_update', { id: p.id }));
+    const r = await run('正在更新配置', () => post('profile_update', { id: p.id }), runLimitFor('profile_update', { id: p.id }));
     if (r?.ok) applyToast(r, '已更新');
     after();
   } else if (v === 'rules' || v === 'script' || v === 'yaml') go('profiles', v, p.id);
@@ -261,7 +261,7 @@ async function profileMenu(p: Profile) {
     }
   } else if (v === 'delete') {
     if (!(await confirmDialog({ title: '提示', message: `确定删除配置「${p.name}」？`, confirmText: '删除', destructive: true }))) return;
-    const r = await run('正在删除', () => post('profile_delete', { id: p.id }));
+    const r = await run('正在删除', () => post('profile_delete', { id: p.id }), runLimitFor('profile_delete'));
     if (r?.ok) applyToast(r, '已删除');
     after();
   }
@@ -273,7 +273,7 @@ function ProfileItem(props: { p: Profile }) {
   const ui = p.userinfo;
   const select = async () => {
     if (p.current) return;
-    const r = await run('正在切换配置', () => post('profile_select', { id: p.id }));
+    const r = await run('正在切换配置', () => post('profile_select', { id: p.id }), runLimitFor('profile_select'));
     if (r?.ok) applyToast(r, '已切换');
     after();
   };
@@ -309,7 +309,7 @@ export function Profiles() {
   const updatingAll = usePending().includes('正在更新全部配置');
   const add = () => openSheet((c) => <AddSheet close={c} />);
   const updateAll = async () => {
-    const r = await run('正在更新全部配置', () => post('profile_update'));
+    const r = await run('正在更新全部配置', () => post('profile_update'), runLimitFor('profile_update'));
     if (r?.ok) applyToast(r, '已全部更新');
     after();
   };
@@ -363,7 +363,7 @@ function RulesPage(props: { id: string }) {
       .catch((e) => toast(`读取策略组名失败（规则目标只能手填）：${e instanceof Error ? e.message : String(e)}`, 'error'));
   }, [props.id]);
   const save = async (next: string[]) => {
-    const r = await run('正在保存规则', () => post('rules', { id: props.id }, next.join('\n')));
+    const r = await run('正在保存规则', () => post('rules', { id: props.id }, next.join('\n')), runLimitFor('rules'));
     if (r?.ok) {
       setLines(next);
       applyToast(r);
@@ -493,7 +493,7 @@ function ScriptPage(props: { id: string }) {
       .catch((e) => (setCode(''), toast(e.message, 'error')));
   }, [props.id]);
   const save = async () => {
-    const r = await run('正在保存脚本', () => post('script', { id: props.id, url: url.trim() }, code || ''));
+    const r = await run('正在保存脚本', () => post('script', { id: props.id, url: url.trim() }, code || ''), runLimitFor('script', { url: url.trim() }));
     if (r?.ok) {
       applyToast(r);
       refreshProfiles();
@@ -526,7 +526,7 @@ function YamlPage(props: { id: string }) {
       .catch((e) => (setText(''), toast(e.message, 'error')));
   }, [props.id]);
   const save = async () => {
-    const r = await run('正在保存配置文件', () => post('profile_yaml', { id: props.id }, text || ''));
+    const r = await run('正在保存配置文件', () => post('profile_yaml', { id: props.id }, text || ''), runLimitFor('profile_yaml'));
     if (r?.ok) {
       applyToast(r);
       after();
@@ -565,7 +565,7 @@ function RevisionsPage() {
   const rollback = async (r: Revision) => {
     if (r.current) return;
     if (!(await confirmDialog({ title: '回滚', message: `回滚到 ${dateTime(r.ts)} 的配置？下次应用或重启核心时会重新生成。`, confirmText: '回滚' }))) return;
-    const res = await run('正在回滚', () => post('revisions', { ts: r.ts }));
+    const res = await run('正在回滚', () => post('revisions', { ts: r.ts }), runLimitFor('revisions'));
     if (res?.ok) toast(res.message || '已回滚', 'success');
     load();
     refreshProxies();

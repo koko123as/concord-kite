@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { getJson, type AppEntry } from '../api';
 import { back } from '../router';
-import { saveSettings, useSettings } from '../settings';
+import { savedSettings, saveSettings, useSettings } from '../settings';
 import { toast, usePending } from '../store';
 import { dropIcon, knownIcon, loadIcon, whenVisible } from '../ui/iconload';
 import { Icon } from '../ui/icons';
@@ -178,14 +178,22 @@ export function Access() {
       setDirty(false);
       return;
     }
-    if (await saveSettings(patch)) setDirty(false);
+    // r13 ⑤: saved: the page shows what the daemon holds now (read back by saveSettings), not its
+    // own copy. Not saved (refused, or the apply was undone and settings.ini put back): the edits
+    // stay, marked unsaved, and 放弃 goes back to the saved values
+    if (await saveSettings(patch)) {
+      resetTo(savedSettings());
+      setDirty(false);
+    }
+  };
+  const resetTo = (st: typeof s) => {
+    if (!st) return;
+    setMode(st.editable.APP_MODE === 'proxy' ? 'proxy' : 'bypass');
+    setSel({ bypass: new Set(split(st.editable.BYPASS_PACKAGES || '')), proxy: new Set(split(st.editable.PROXY_PACKAGES || '')) });
   };
   const discard = () => {
     setDirty(false);
-    if (s) {
-      setMode(s.editable.APP_MODE === 'proxy' ? 'proxy' : 'bypass');
-      setSel({ bypass: new Set(split(s.editable.BYPASS_PACKAGES || '')), proxy: new Set(split(s.editable.PROXY_PACKAGES || '')) });
-    }
+    resetTo(savedSettings() || s);
   };
   return (
     <Page title="访问控制" sub actions={[{ icon: 'more', label: '更多', onClick: more }]}>
