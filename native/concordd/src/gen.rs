@@ -819,8 +819,8 @@ fn with_providers(text: &str, rp: Value) -> R<String> {
 /// resolved by apps.rs::pkg_uids (entries not installed: a WARN line), only when the local path is
 /// on (NetProxy: only shared → no uid lookup).
 fn eb_spec(lay: &Layout, ini: &Ini) -> EbSpec {
-    let def = |k: &str| crate::settings::def_default(crate::settings::DEF, k).unwrap_or_default();
-    let sv = |k: &str| setting(ini, k, &def(k));
+    // gen_value: `setting` with settings.def's default, an empty interface list kept empty (r14 A4-2)
+    let sv = |k: &str| crate::settings::gen_value(ini, k);
     let fl = |k: &str| sv(k) == "1";
     let ws =
         |k: &str| -> Vec<String> { sv(k).split([' ', ',']).filter(|s| !s.is_empty()).map(str::to_string).collect() };
@@ -963,7 +963,10 @@ fn eb_check_settings(ini: &Ini) -> R<()> {
             def.validate(key, &value(k))?;
         }
     }
-    crate::settings::validate_ebpf_for_gen(&|k: &str| Some(setting(ini, k, "")))?;
+    // a missing key is None (its default), so an empty interface list stays empty (r14 A4-2)
+    crate::settings::validate_ebpf_for_gen(&|k: &str| {
+        ini.raw(k).map(str::to_string).or_else(|| std::env::var(k).ok())
+    })?;
     // d7: the core's include-android-user bound (sing-box config.go:181-185) before the listener
     // is built, so an out-of-range user is not dropped by eb_spec's parse
     if let Some(key) = def.key("EBPF_LOCAL_INCLUDE_ANDROID_USER") {
@@ -1462,6 +1465,10 @@ mod tests {
         // fix/cgroup-mark-fallback: ROUTING_MARK is no bypass-mark (NetProxy writes none)
         assert!(!v.contains("bypass-mark"), "{v}");
         assert!(s.fake6.is_none());
+        // r14 A4-2: a missing interface key is settings.def's wlan2, an empty one an empty list
+        assert_eq!(s.shared.interface, vec!["wlan2".to_string()]);
+        let e = eb_spec(&lay, &Ini::parse("EBPF_SHARED_INTERFACE=\"\"\n"));
+        assert!(e.shared.interface.is_empty(), "{e:?}");
         let f = eb_spec(&lay, &Ini::parse("IPV6_FAKE=1\nFAKE6_PREFER=ipv6\n"));
         assert_eq!(f.fake6.as_deref(), Some("2001:db8:c0c0::1"));
         let m = eb_spec(&lay, &Ini::parse("EBPF_LOCAL_BYPASS_MARK=\"0x100/0x100 16/0xff\"\n"));
@@ -1575,6 +1582,16 @@ mod tests {
             ok("EBPF_SHARED_ENABLED=1\nEBPF_SHARED_INTERFACE=\" \"\n").unwrap_err(),
             "启用共享网络时至少需要一个下游接口"
         );
+        // r14 A4-2: an empty interface list is empty, not wlan2 (NetProxy ebpf.go:47-49); a missing
+        // key is the default wlan2, and eb_spec reads it the same way
+        for empty in ["EBPF_SHARED_INTERFACE=\n", "EBPF_SHARED_INTERFACE=\"\"\n"] {
+            assert_eq!(
+                ok(&format!("EBPF_SHARED_ENABLED=1\n{empty}")).unwrap_err(),
+                "启用共享网络时至少需要一个下游接口",
+                "{empty:?}"
+            );
+        }
+        assert_eq!(ok("EBPF_SHARED_ENABLED=1\n"), Ok(()));
         // ebpf.go:18-20: EBPF_UDP_TIMEOUT is not editable, only a hand edit sets it
         assert_eq!(ok("EBPF_UDP_TIMEOUT=2\n").unwrap_err(), "UDP 会话超时不能小于 5 秒");
         assert_eq!(ok("EBPF_UDP_TIMEOUT=0\n"), Ok(()));

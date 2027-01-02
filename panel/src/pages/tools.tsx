@@ -202,6 +202,9 @@ const ports = optional((v) => (v.trim().split(/\s+/).every((x) => /^\d{1,5}$/.te
 const portRanges = optional((v) => (v.trim().split(/\s+/).every((x) => /^\d{1,5}:\d{1,5}$/.test(x)) ? '' : '空格分隔的端口范围，例如 1000:2000'));
 const macs = optional((v) => (v.trim().split(/\s+/).every((x) => /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(x)) ? '' : '空格分隔的 MAC 地址'));
 const exactIfaces = optional((v) => (/^[A-Za-z0-9._ -]+$/.test(v) ? '' : '空格分隔的网卡精确名（不支持通配），例如 wlan2'));
+// r14 A4-2: with the shared path on, at least one interface (NetProxy inbound/ebpf.go:47-49; an
+// empty list is empty, not wlan2, concordd settings.rs empty_is_value)
+const sharedIfaces = (v: string) => (v.trim() ? exactIfaces(v) : '启用共享网络时至少需要一个下游接口；不想接管请关闭「接管共享流量」');
 
 function NetworkPage() {
   const { get } = useSettings();
@@ -224,7 +227,7 @@ function NetworkPage() {
       </Section>
       <Section title="共享（热点 / USB）" icon="hotspot" footer="共享给其他设备的网络。关闭时保留全部偏好，运行时只写 enabled: false。">
         <Bool k="EBPF_SHARED_ENABLED" title="接管共享流量" />
-        <TextSetting k="EBPF_SHARED_INTERFACE" title="共享网卡" hint="空格分隔的精确网卡名，不要填上网网卡 wlan0" validate={exactIfaces} mono />
+        <TextSetting k="EBPF_SHARED_INTERFACE" title="共享网卡" hint="空格分隔的精确网卡名，不要填上网网卡 wlan0" validate={sharedOn ? sharedIfaces : exactIfaces} mono />
         <Bool k="EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE" title="允许默认上联网卡" sub="共享网卡同时是默认出口时也接管" disabled={!sharedOn} />
         <EnumSetting k="EBPF_SHARED_DATA_PLANE" title="数据面" options={SHARED_PLANE_OPTS} fallback="socket_assign" disabled={!sharedOn} />
         <EnumSetting k="EBPF_SHARED_DNS_MODE" title="DNS 模式" options={DNS_OPTS} fallback="hijack" disabled={!sharedOn} />

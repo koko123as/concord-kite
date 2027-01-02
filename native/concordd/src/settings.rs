@@ -442,9 +442,27 @@ pub fn core_ipv6(opt: &str, ini: &Ini) -> (bool, bool) {
 }
 
 /// One key as gen.rs `eb_spec` reads it: `setting` with settings.def's default (so an empty value
-/// or a missing key falls back like `${KEY:-default}`).
+/// or a missing key falls back like `${KEY:-default}`), except a key whose empty value is its own
+/// value ([`empty_is_value`]): there only a missing key takes the default.
 pub fn gen_value(ini: &Ini, k: &str) -> String {
+    if empty_is_value(k) {
+        if let Some(v) = ini.raw(k) {
+            return v.to_string();
+        }
+    }
     setting(ini, k, &def_default(DEF, k).unwrap_or_default())
+}
+
+/// r14 A4-2: an empty EBPF_SHARED_INTERFACE is an empty list, not settings.def's wlan2. Decision:
+/// NetProxy keeps `shared.interface` as written (a JSON list: `[]` stays empty; only a missing
+/// field has the template's `wlan2`, src/defaults/inbound/android.json:28) and refuses an enabled
+/// shared path without one (inbound/ebpf.go:47-49, ebpf.shared_interface_required). The ifnames
+/// list is the only list key whose settings.def default is not empty and that gen reads with
+/// `setting` (DNS_UPSTREAMS: gen.rs reads it with an empty default already; EBPF_NETWORK: empty is
+/// both either way), so the rule is kept to it. Reason: an empty value used to save, show
+/// 「（空）」 and still take wlan2.
+pub fn empty_is_value(k: &str) -> bool {
+    Def::get().key(k).is_some_and(|d| d.kind == Kind::IfNames)
 }
 
 pub fn fake6_configured(ini: &Ini) -> String {
@@ -662,7 +680,14 @@ pub fn validate_ebpf_for_gen(raw: &dyn Fn(&str) -> Option<String>) -> Result<(),
 pub const CGROUP_PATH_INVALID: &str = "本机 cgroup 路径必须为绝对路径且使用 cgroup 数据平面";
 
 fn validate_ebpf_with(raw: &dyn Fn(&str) -> Option<String>, cgroup_path: bool) -> Result<(), String> {
-    let get = |k: &str| raw(k).filter(|v| !v.is_empty()).or_else(|| def_default(DEF, k)).unwrap_or_default();
+    let get = |k: &str| {
+        let v = raw(k);
+        // r14 A4-2: an empty interface list is empty (empty_is_value)
+        if empty_is_value(k) && v.is_some() {
+            return v.unwrap_or_default();
+        }
+        v.filter(|v| !v.is_empty()).or_else(|| def_default(DEF, k)).unwrap_or_default()
+    };
     let on = |k: &str| get(k) == "1";
     let def = Def::get();
     let field = |k: &str| def.key(k).map_or(Ok(()), |key| def.validate(key, &get(k)));
@@ -688,8 +713,8 @@ fn validate_ebpf_with(raw: &dyn Fn(&str) -> Option<String>, cgroup_path: bool) -
     }
     // ebpf.go:42-69 shared: data plane (:43-46)
     field("EBPF_SHARED_DATA_PLANE")?;
-    // ebpf.go:47-49 (ebpf.shared_interface_required); an empty value is the default (wlan2), so
-    // only a value of blanks leaves the list empty
+    // ebpf.go:47-49 (ebpf.shared_interface_required); r14 A4-2: an empty value is an empty list,
+    // as blanks are (only a missing key is the default wlan2)
     if shared && get("EBPF_SHARED_INTERFACE").split_whitespace().next().is_none() {
         return Err("启用共享网络时至少需要一个下游接口".into());
     }
@@ -2095,11 +2120,19 @@ mod tests {
                 "{blank:?}"
             );
         }
-        // empty is settings.def's default (wlan2), as gen.rs reads it; so is an empty switch (1 / 0)
+        // r14 A4-2: an empty interface list is empty (NetProxy ebpf.go:47-49, `"interface":""` is
+        // refused, config_test.go:435); an empty switch is still settings.def's default (1 / 0)
         for empty in ["\"\"", ""] {
-            assert_eq!(check(&[("EBPF_SHARED_ENABLED", "1"), ("EBPF_SHARED_INTERFACE", empty)]), Ok(()));
+            assert_eq!(
+                check(&[("EBPF_SHARED_ENABLED", "1"), ("EBPF_SHARED_INTERFACE", empty)]).unwrap_err(),
+                "启用共享网络时至少需要一个下游接口",
+                "{empty:?}"
+            );
+            assert_eq!(check(&[("EBPF_SHARED_ENABLED", "0"), ("EBPF_SHARED_INTERFACE", empty)]), Ok(()));
             assert_eq!(check(&[("EBPF_LOCAL_ENABLED", empty)]), Ok(()));
         }
+        // a missing interface key is the default wlan2
+        assert_eq!(check(&[("EBPF_LOCAL_ENABLED", "0"), ("EBPF_SHARED_ENABLED", "1")]), Ok(()));
         // shared off: the interface list is not looked at (NetProxy checks it only when shared is on)
         assert_eq!(check(&[("EBPF_SHARED_ENABLED", "0"), ("EBPF_SHARED_INTERFACE", "\" \"")]), Ok(()));
         // ebpf.go:14 comes first
