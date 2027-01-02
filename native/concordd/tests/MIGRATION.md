@@ -642,14 +642,15 @@ concord 没有 eBPF inbound 类型，本移植用 `InboundKind::TProxy`、名字
 
 ## API_SERVER=cgi 对比步的已知漂移（用户 2026-12-31 定案方案 A）
 
-cgi-r8-fix29 冻结参照的 14 项为已知漂移，不计。`tests/api/cgi-r8-fix29` 冻结在 r8-fix29（`tests/api.rs:5`、`:346`；
+cgi-r8-fix29 冻结参照的 16 项为已知漂移，不计。`tests/api/cgi-r8-fix29` 冻结在 r8-fix29（`tests/api.rs:5`、`:346`；
 release.yml 该步注释），golden 已随 daemon 前进（本文件 `迁移（非删除）` 一段与 `settings-write`/`settings-crlf` 行登记过
 settings* 会多出失败），所以该步按设计只 grep `bench|passed`、不断步；不改测试、不加 pipefail。验收时 cgi 步以失败集合与下列
-14 项相同为准（基线 0d53a9e 与 run 52974864030 均为 passed 68 / failed 14），daemon 步须全绿。
+16 项相同为准（基线 0d53a9e 与 run 52974864030 均为 passed 68 / failed 14；diag-fake6-accuracy 起 `?a=options` 多两个字段 `IPV6_EFFECTIVE` / `IPV6_BY_EBPF`，冻结 CGI 没有，加 `options`、`options-after` 两项，run 53269877621 为 passed 66 / failed 16），daemon 步须全绿。
 
 `auth-localhost`、`auth-origin-ok`、`status`、`settings`、`update-check`、`settings-ebpf-no-path`、
 `settings-ebpf-shared-no-iface`、`settings-ifaces`、`settings-after`、`status-running`、`settings-retired-key`、
-`settings: retired BLOCK_IPV6 not written`、`settings: a retired key runs no helper rules`、`update-module`
+`settings: retired BLOCK_IPV6 not written`、`settings: a retired key runs no helper rules`、`update-module`、
+`options`、`options-after`
 
 ## core-ebpf：重复的 redirect route 移植与 cgroup UDP（wip/feat/r19-cgroup-backend，第二十三轮编码 2）
 
