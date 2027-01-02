@@ -346,6 +346,38 @@ def main():
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PUT" and c.get("p") == "/providers/proxies/sub1")), "providers: update")
         shot("05-providers")
         back()
+        # r14 A5-1: a group of 21 members is tested 10 at a time (controller routes.rs
+        # GROUP_DELAY_CONCURRENCY), up to 3 x 5 s; the panel waits for it (it gave up at 30 s)
+        big = [f"BIG-{i:02d}" for i in range(1, 22)]
+
+        def add_big(route):
+            r = route.fetch()
+            j = r.json()
+            for n in big:
+                j["proxies"][n] = {"name": n, "type": "Shadowsocks", "udp": True, "history": []}
+            j["proxies"]["BIG"] = {"name": "BIG", "type": "Selector", "now": big[0], "all": big, "history": [], "udp": True}
+            route.fulfill(response=r, json=j)
+
+        def slow_big(route):
+            time.sleep(31.5)
+            try:
+                route.fulfill(status=200, headers={"Access-Control-Allow-Origin": "*"}, content_type="application/json", body=json.dumps({n: 70 + i for i, n in enumerate(big)}))
+            except Exception:
+                pass
+
+        rp_all, rp_big = re.compile(r"127\.0\.0\.1:\d+/proxies$"), re.compile(r"/group/BIG/delay\?")
+        page.route(rp_all, add_big)
+        page.route(rp_big, slow_big)
+        tab("仪表盘")
+        tab("代理")
+        page.locator(".group-head", has_text="BIG").first.click()
+        page.wait_for_selector(".proxy-card >> text=BIG-21")
+        page.locator(".group-head", has_text="BIG").first.locator("[aria-label='延迟测试']").click()
+        check(wait_for(lambda: page.locator(".proxy-card", has_text="BIG-21").locator(".delay", has_text="90 ms").count() > 0, 50), "r14 A5-1: a big group's delay test is waited for")
+        check(page.locator(".banner", has_text="没有回应").count() == 0, "r14 A5-1: no time-limit error for a big group")
+        page.locator(".group-head", has_text="BIG").first.click()
+        page.unroute(rp_big)
+        page.unroute(rp_all)
         # (the exit address following the selected node, its failure and retry went with a=exitip)
         tab("仪表盘")
         check(not ctl(lambda c: c.get("p", "").startswith("/ebpf")), "dashboard: the core's GET /ebpf is never asked (kited-era state gone)")

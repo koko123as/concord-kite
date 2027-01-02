@@ -21,15 +21,27 @@ export class CoreError extends Error {
   }
 }
 
-/** how long a controller request may take: a group's delay test runs its nodes in parallel, each
- * up to TEST_TIMEOUT; everything else answers at once */
-function limitFor(path: string): number {
-  return /\/delay\?|\/healthcheck$/.test(path) ? TEST_TIMEOUT + 25000 : /^\/providers\/.*$/.test(path) ? 60000 : 15000;
+/** how many members the core tests at a time in a group's delay test (concord crates/controller
+ * routes.rs GROUP_DELAY_CONCURRENCY); it answers once all are done */
+export const GROUP_DELAY_CONCURRENCY = 10;
+const DELAY_SLACK = 25000;
+
+/** r14 A5-1: how long a group's delay test may take: its members in rounds of
+ * GROUP_DELAY_CONCURRENCY, each round up to TEST_TIMEOUT, plus slack */
+export function groupDelayLimit(members: number): number {
+  return Math.max(1, Math.ceil(members / GROUP_DELAY_CONCURRENCY)) * TEST_TIMEOUT + DELAY_SLACK;
 }
 
-export async function req<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
+/** how long a controller request may take: one node's delay test up to TEST_TIMEOUT (a group's
+ * is given by the caller, groupDelayLimit), a provider's health check tests its nodes; everything
+ * else answers at once */
+function limitFor(path: string): number {
+  return /\/delay\?|\/healthcheck$/.test(path) ? TEST_TIMEOUT + DELAY_SLACK : /^\/providers\/.*$/.test(path) ? 60000 : 15000;
+}
+
+export async function req<T = unknown>(method: string, path: string, body?: unknown, limit?: number): Promise<T> {
   let r: Response;
-  const ms = limitFor(path);
+  const ms = limit || limitFor(path);
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), ms);
   try {
@@ -139,8 +151,9 @@ export const getProxies = () => req<{ proxies: Record<string, Proxy> }>('GET', '
 export const selectProxy = (group: string, name: string) => req('PUT', `/proxies/${enc(group)}`, { name });
 export const proxyDelay = (name: string, url = TEST_URL) =>
   req<{ delay: number }>('GET', `/proxies/${enc(name)}/delay?url=${enc(url)}&timeout=${TEST_TIMEOUT}`);
-export const groupDelay = (group: string, url = TEST_URL) =>
-  req<Record<string, number>>('GET', `/group/${enc(group)}/delay?url=${enc(url)}&timeout=${TEST_TIMEOUT}`);
+/** a group's delay test; `members` (its member count) sets how long the panel waits (A5-1) */
+export const groupDelay = (group: string, members: number, url = TEST_URL) =>
+  req<Record<string, number>>('GET', `/group/${enc(group)}/delay?url=${enc(url)}&timeout=${TEST_TIMEOUT}`, undefined, groupDelayLimit(members));
 export const getConfigs = () => req<{ mode: string; 'log-level'?: string }>('GET', '/configs');
 export const closeConnection = (id: string) => req('DELETE', `/connections/${enc(id)}`);
 export const closeAllConnections = () => req('DELETE', '/connections');
