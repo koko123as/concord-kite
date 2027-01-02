@@ -899,7 +899,7 @@ NetProxy 参照 dfa07887feae3994c6a1470ec9ed10461689054b（路径相对 `src/net
 11. **Map 键查重 O(N²)**：已定——键数超过 32 时建 HashMap 索引（重复键保留第一个位置，与线性查找一致；remove/retain 后重建），相等比较忽略索引。NetProxy 无对应（Go map），按「小图线性、大图索引」处理。单测 `json::tests::big_maps_are_indexed`（20 万键）。
 
 ### fix/r13-panel-contract（api-review-819ee8f 第 2、5、7、8、9、12 条）
-- ② 决定：面板 store.ts run()/runOr() 的守卫不再固定 360 秒：调用方传 api.ts `runLimitFor(action)` = 该动作请求自己的上限 `timeoutFor`（BACKEND_WORST_SECS + WAIT_MARGIN_SECS 30 s）+ 同一忙碌标记内的读回（READ_LIMIT_SECS 20 s，settings/options 读回已保存值）+ RUN_MARGIN_SECS 10 s；未传时默认 `RUN_LIMIT_SECS` 540 s（≥ 最长的 update-all 470+30 s + 读回 + 余量）。api.rs `panel_waits_at_least_the_daemons_worst_case` 同时校验 store.ts 的 RUN_LIMIT_SECS 覆盖每个 BACKEND_WORST_SECS、runLimitFor 的算式与 360 s 常量已去掉。
+- ② 决定：面板 store.ts run()/runOr() 的守卫不再固定 360 秒：调用方传 api.ts `runLimitFor(action)` = 该动作请求自己的上限 `timeoutFor`（BACKEND_WORST_SECS + WAIT_MARGIN_SECS 30 s）+ 同一忙碌标记内的读回（READ_LIMIT_SECS 20 s，settings/options 读回已保存值）+ RUN_MARGIN_SECS 10 s；未传时默认 `RUN_LIMIT_SECS` 620 s（≥ 最长的 update-all 560+30 s + 读回 20 s + 余量 10 s；原 540 s，合入 fix/r13-profile-txn 给 update-all 加了 RECOVER 90 s 后调大）。api.rs `panel_waits_at_least_the_daemons_worst_case` 同时校验 store.ts 的 RUN_LIMIT_SECS 覆盖每个 BACKEND_WORST_SECS、runLimitFor 的算式与 360 s 常量已去掉。
   引用：NetProxy 管理端请求超时 = 服务端路由上限 + 15 s（manager …/core/api/NetProxyApiClient.kt:29-35：写 135 s 对 httpapi/resources.go:21 resourceWriteTimeout 120 s，订阅 615 s 对 :22 的 10 min）。理由：客户端等待必须晚于服务端自己的上限，否则面板先报「未完成」而后台仍在改；守卫只兜底，先由 api.ts 的 abort 说明是哪个请求超时。
 - ⑤ 决定：a=settings / a=options 的应用未保留而被撤销（文件已还原，`restored` / `runtime` 照旧）时不再回 200 ok:true，改回 500 `ok:false`，`error`/`message` 为撤销说明，`detail` 为 apply 的「STATE 消息」，并附 `restored`、`runtime`、`runtime_error`、`apply`（a=settings 另有 `changed:""`）。只改 settings/options 两处（api.rs `undone_answer`），profile 系列与 post_then_apply 不动。面板 api.ts `postApply` 把带 `restored` 的错误应答交回为结果，settings.ts 的 saveSettings / saveOptions 在 `!ok`、`restored` 或 applyFailed 时回 false、红色提示（文件 / 核心运行分开显示照旧，N-5）；access.tsx 保存成功后按读回的已保存值重置列表，未保存时保留编辑并保持「未保存」状态，「放弃」回到已保存值。
   引用：NetProxy host/config.go:325-326（`配置应用失败` → rollbackConfigApply）、config_transaction.go:337-359（回滚成功也返回原因 error）、contract/result.go:35-59（无自带码 → api.internal_error）、httpapi/response.go:15-18,44-48（→ 500）。理由：撤销后的写入没有生效，按成功回报会让面板清掉「未保存」；状态码取 NetProxy 对应用失败的 500。判断（推断）：「保存后重置」只在保存成功时做，失败时保留用户编辑以便重试。
@@ -910,3 +910,25 @@ NetProxy 参照 dfa07887feae3994c6a1470ec9ed10461689054b（路径相对 `src/net
   引用：NetProxy worker/update.go:46-87（订阅已持久化、运行时未同步时记 runtime_sync_pending）、:119-132（runtime_synced / runtime_sync_pending 字段）、httpapi/response.go:38（runtime_sync_failed → 502）。理由与偏离：字段语义按 NetProxy；状态码有意保留 200——列表下载与写盘本身成功，面板的 post() 对非 2xx 不读应答字段，且 brief 要求以字段区分提示样式（推断可接受，若要完全对齐 502 需另改面板错误路径）。
 - ⑫ 决定：a=appicon 单独超时 `APPICON_LIMIT_SECS` = 2×Limit::Quick（15 s）+ 15 s = 45 s（不再走 20 s 默认）：apk_path 最多两次 `pm`（`list packages -f`、`path`），再读 APK。引用：NetProxy 图标请求 15 s（manager …/BrowserModuleTransport.kt:35），但其图标由 PackageManager 预生成并缓存（httpapi/apps.go:93-137），请求内不跑 pm；本项目请求内要跑 pm，故按后端步骤取上限。理由：前端 20 s 早于后端最坏 30 s+，图标被当作失败显示占位。
 
+### fix/r13-profile-txn：配置增删改切换的事务、订阅下载出锁、update-all、profile_set 校验（api 审查 #1 #3 #4 #6 #10 #11）
+
+- #1 决定：profile_add（成为当前配置时）、profile_update（单个 / 全部里的当前配置）、profile_delete（删当前配置）、profile_select、profile_set 改 mode（当前配置）都进 apply 事务：写之前快照要改的文件（profiles/current、profiles/order、profile 的 meta / url，或整个 profile 目录：新建的目录记为「创建」，回滚时删掉），复用 `Txn::finish` 的磁盘先还原、再按 runtime_fix 恢复核心。apply 没留下改动（REJECTED / ERROR / 超时前核心未接受）时返回 **500、ok:false**，error 为还原说明，detail 为 apply 原文，另带 restored / runtime / runtime_error / apply；写到一半失败同样先还原再回原错误。
+  参考：NetProxy host/config.go:254-257（先 beginConfigApply 再写）、:325-326（apply 出错 → rollbackConfigApply，返回的是错误）、config_transaction.go:337-359 / :361-400（先磁盘后 runtime）、httpapi/response.go:15-18 与 :44-48（未分类错误 500、ok:false）。
+  理由：NetProxy 应用失败即还原且请求算失败；此前这几处仍 200 ok:true，面板提示「已切换 / 已删除」而实际未生效甚至文件已改。选非 2xx 而非「200 + 失败字段」：面板 run()/runOr() 把非 2xx 当错误，旧面板缓存也不会误报成功。
+  未改：yaml / rules / script 编辑（post_then_apply）撤销时仍是 200 + restored（属 #5 范围，留给负责 #5 的分支统一）。
+- #3 决定：API 的 profile_add（URL）与 profile_update（单个 / 全部）先在状态锁外下载（`profile::fetch_new` / `fetch_update` / `fetch_all`），下载完再拿锁写盘（commit_new / commit_update，后者仍校验下载期间地址未改、配置未删）并应用。
+  参考：updater.rs run_profile（BUG-8，锁外下载、COMMIT_WAIT 内拿锁写）；NetProxy subscription/update.go:184（fetchSubscription 在提交锁之外）与 :258-262（下载完才 AcquireRoot 提交）。
+  理由：下载最长 180 s / 300 s，期间占着状态锁会让其它面板操作全部 409。代价：update-all 先把各订阅下载结果放在内存（每个 ≤ 20 MiB）再一次性写盘。
+- #4 决定：update-all 每个订阅独立：下载或写入失败只记这一条（写到一半会还原该目录），其余照常写盘；当前配置写盘成功就应用（在事务里，失败只还原当前配置）。答复带 `results`（每个订阅 id / name / ok / error）与 apply；全部成功 200，有任一失败 500 ok:false，error「订阅更新：成功 N 个，失败 M 个」（后接当前配置已应用 / 已还原），detail 列出失败项。当前配置没有写新内容时不再 apply（以前无论如何都 apply）。
+  参考：NetProxy host/subscriptions.go:248-260（逐个 UpdateGroup，各自持久化，失败收集）、:261-279（汇总为错误，Data 带 updated / failed）。
+  理由：以前任一失败就 400 且不 apply，已写盘的当前配置不生效。
+- #6 决定：profile_set 先用 `profile::check_set`（name / mode / interval）与 `check_url` 校验所有字段，再在事务（meta、url 快照）里逐项写；任何写失败或 mode 应用失败都还原。check_url 统一规则：小写 http:// 或 https:// 开头，不含空白、控制字符、`"`、反引号、`$`、`\`；面板 `URL_RE`（panel/src/api.ts）与之一致，添加 / 编辑 / 脚本三处 URL 输入都用它（以前面板允许大写 scheme 和 `"$\``）。
+  参考：NetProxy subscription/edit.go:75-221（Edit 先校验全部字段与 ValidateSettings）、:234（只在最后一次性保存 metadata）、:307-312（validateEditText 拒绝制表符 / 换行）。
+  理由：以前 name 先写、interval 再失败时名字已改但请求 400。
+- #10 决定：更新间隔必须整串是 ASCII 数字、0～8760（存储去前导零），否则 400「间隔必须是 0 到 8760 的整数小时」；超过上限仍是「间隔最多 8760 小时」。CLI `profile set ID interval` 同一规则。订阅响应头 profile-update-interval 的解析不变。
+  参考：NetProxy httpapi/catalog.go:44（update_interval_seconds 是 *int64，JSON 严格解码，非整数即请求无效）、httpapi/response.go:28-29（api.invalid_request → 400）、subscription/edit.go:59-73（范围外拒绝）。
+  理由：以前 digits() 从任意字符串挑数字，「12h」「-1」被当成 12、1。
+- #11 决定：put-script 的远程地址走 check_url（以前只看 scheme）；地址与非空白代码同时给时 400「远程脚本地址和脚本代码只能给一个」（以前静默丢弃代码）。面板脚本页填了地址时不再发送代码（代码框显示的是已下载的远程脚本，并提示不会保存）。
+  参考：NetProxy httpapi/configs.go:79-80（content 与 reset 只能指定一个，否则 invalid 400）。
+  理由：两者互斥时明确报错，避免用户以为代码已保存。
+- 单测：src/api.rs profile_dir_snapshot_restored、undone_profile_change_is_an_error、panel_waits_at_least_the_daemons_worst_case（profile_add / update / update_all 加上 Recover）；src/profile.rs interval_whole_digits_only、names_urls_rules；tests/api.rs 新用例 profile-select-rejected、profile-set-mode-rejected、profile-delete-current-rejected、profile-set-half、profile-set-badurl、script-url-and-code、script-url-bad；tests/profile/golden.txt 按新行为重录（见 MIGRATION.md）。

@@ -123,20 +123,56 @@ fn first_line(stdin: &[u8]) -> String {
     s.split('\n').next().unwrap_or("").replace('\r', "")
 }
 
-fn check_url(u: &str) -> R<()> {
+/// A subscription / override-script address: http:// or https:// (lower case, as written), no
+/// quote, backtick, dollar, backslash, whitespace or control character. r13 #6 / #11: the one
+/// rule for set-url, add-url and put-script (put-script used to check the scheme only), and the
+/// panel's URL fields use the same one (panel/src/api.ts URL_RE).
+pub fn check_url(u: &str) -> R<()> {
     if !(u.starts_with("http://") || u.starts_with("https://")) {
         return Err("地址要以 http:// 或 https:// 开头".into());
     }
-    if u.contains(['"', '`', '$', '\\', ' ']) {
+    if u.contains(['"', '`', '$', '\\']) || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("地址里有不允许的字符".into());
     }
     Ok(())
 }
 
-fn check_mode(m: &str) -> R<()> {
+pub fn check_mode(m: &str) -> R<()> {
     match m {
         "full" | "nodes" => Ok(()),
         _ => Err("模式只能是 full 或 nodes".into()),
+    }
+}
+
+/// r13 #10: an update interval in hours as the user typed it: the whole value digits (no "12h",
+/// no sign, no spaces; it used to be the digits picked out of anything), 0 ..= 8760, stored
+/// without leading zeros. NetProxy subscription/edit.go:59-73 ValidateSettings refuses an
+/// interval out of range instead of reading part of it.
+pub fn parse_interval(v: &str) -> R<String> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("间隔必须是 0 到 8760 的整数小时".into());
+    }
+    let t = v.trim_start_matches('0');
+    if t.len() > 4 || t.parse::<u32>().unwrap_or(0) > 8760 {
+        return Err("间隔最多 8760 小时".into());
+    }
+    Ok(if t.is_empty() { "0".into() } else { t.into() })
+}
+
+/// r13 #6: the value `set ID KEY VALUE` would store, checked before anything is written (the API
+/// checks every field of a profile_set with this before the first write)
+pub fn check_set(key: &str, val: &str) -> R<String> {
+    match key {
+        "name" => {
+            let n = clean_name(val);
+            if n.is_empty() {
+                return Err("名称不能为空".into());
+            }
+            Ok(n)
+        }
+        "mode" => check_mode(val).map(|()| val.to_string()),
+        "interval" => parse_interval(val),
+        _ => Err("unknown key".into()),
     }
 }
 
@@ -803,9 +839,25 @@ fn fetch_script(lay: &Layout, id: &str, deadline: Instant) -> R<()> {
 }
 
 fn add_url(lay: &Layout, name: &str, mode: &str, stdin: &[u8]) -> R<Done> {
+    let (url, f) = fetch_new(lay, mode, stdin, job_deadline())?;
+    commit_new(lay, name, mode, &url, f)
+}
+
+/// r13 #3: the download half of add-url (the mode and the address checked, the subscription
+/// downloaded; nothing written), run by the API before it takes the state lock, like the auto
+/// update's fetch_update (BUG-8). Ok: the address and what it brought.
+pub fn fetch_new(lay: &Layout, mode: &str, stdin: &[u8], deadline: Instant) -> R<(String, Fetched)> {
     check_mode(mode)?;
     let url = first_line(stdin);
     check_url(&url)?;
+    let g = download(lay, &url, Kind::Profile, deadline)?;
+    Ok((url.clone(), Fetched { url, g, script: None }))
+}
+
+/// r13 #3: the write half of add-url (the caller holds the state lock): the new profile's
+/// directory, its address and meta, the downloaded subscription, its place in the order (and
+/// current when there was none). Nothing stays behind when a write fails.
+pub fn commit_new(lay: &Layout, name: &str, mode: &str, url: &str, f: Fetched) -> R<Done> {
     let id = new_id();
     let d = dir(lay, &id);
     mkdir_private(&d)?;
@@ -815,7 +867,7 @@ fn add_url(lay: &Layout, name: &str, mode: &str, stdin: &[u8]) -> R<Done> {
         meta_set(&m, "name", &clean_name(name));
         meta_set(&m, "type", "url");
         meta_set(&m, "mode", mode);
-        update_one(lay, &id, job_deadline())
+        commit_update(lay, &id, f)
     })();
     let warn = match r {
         Ok(w) => w,
@@ -859,27 +911,46 @@ fn job_deadline() -> Instant {
     Instant::now() + Limit::Download.dur()
 }
 
-/// every URL profile, one after the other; the whole run within CONCORDD_LIMIT_UPDATE_ALL
-/// (300 s): what has not started by then is reported, not downloaded
-fn update_all(lay: &Layout) -> R<Done> {
+/// One subscription of an update-all: its id, its name (when the run began) and its download
+pub struct AllItem {
+    pub id: String,
+    pub name: String,
+    pub fetched: R<Fetched>,
+}
+
+/// r13 #3 / #4: the download half of update-all: every URL profile, one after the other, the whole
+/// run within CONCORDD_LIMIT_UPDATE_ALL (300 s): what has not started by then is an error of its
+/// own, not downloaded. Nothing is written (the API runs this before it takes the state lock).
+pub fn fetch_all(lay: &Layout) -> Vec<AllItem> {
     let end = Instant::now() + Limit::UpdateAll.dur();
-    let mut errs: Vec<String> = Vec::new();
-    let mut warn = String::new();
+    let mut v = Vec::new();
     for id in ids(lay) {
         if !(valid_id(&id) && nonempty(&dir(lay, &id).join("url"))) {
             continue;
         }
-        if Instant::now() >= end {
-            errs.push(format!("{}: 超过 {} 秒，没有更新", meta_get(lay, &id, "name"), Limit::UpdateAll.secs()));
-            continue;
-        }
-        match update_one(lay, &id, job_deadline().min(end)) {
+        let name = meta_get(lay, &id, "name");
+        let fetched = if Instant::now() >= end {
+            Err(format!("超过 {} 秒，没有更新", Limit::UpdateAll.secs()))
+        } else {
+            fetch_update(lay, &id, job_deadline().min(end))
+        };
+        v.push(AllItem { id, name, fetched });
+    }
+    v
+}
+
+/// every URL profile (fetch_all, then each one written); each failure is "name: why"
+fn update_all(lay: &Layout) -> R<Done> {
+    let mut errs: Vec<String> = Vec::new();
+    let mut warn = String::new();
+    for it in fetch_all(lay) {
+        match it.fetched.and_then(|f| commit_update(lay, &it.id, f)) {
             Ok(w) => {
                 if !w.is_empty() {
-                    warn.push_str(&format!("{}: {w}\n", meta_get(lay, &id, "name")));
+                    warn.push_str(&format!("{}: {w}\n", it.name));
                 }
             }
-            Err(e) => errs.push(format!("{}: {e}", meta_get(lay, &id, "name"))),
+            Err(e) => errs.push(format!("{}: {e}", it.name)),
         }
     }
     if errs.is_empty() {
@@ -909,29 +980,11 @@ fn delete(lay: &Layout, id: &str) -> R<Done> {
 
 fn set(lay: &Layout, id: &str, key: &str, val: &str) -> R<Done> {
     need_id(lay, id)?;
+    let v = check_set(key, val)?;
     let m = meta(lay, id);
-    match key {
-        "name" => {
-            let n = clean_name(val);
-            if n.is_empty() {
-                return Err("名称不能为空".into());
-            }
-            meta_set(&m, "name", &n);
-        }
-        "mode" => {
-            check_mode(val)?;
-            meta_set(&m, "mode", val);
-        }
-        "interval" => {
-            let v = digits(val);
-            let v = if v.is_empty() { "0".to_string() } else { v };
-            if v.len() > 4 || v.parse::<u32>().unwrap_or(u32::MAX) > 8760 {
-                return Err("间隔最多 8760 小时".into());
-            }
-            meta_set(&m, "interval", &v);
-            meta_set(&m, "interval_user", "1");
-        }
-        _ => return Err("unknown key".into()),
+    meta_set(&m, key, &v);
+    if key == "interval" {
+        meta_set(&m, "interval_user", "1");
     }
     done("")
 }
@@ -940,9 +993,15 @@ fn put_script(lay: &Layout, id: &str, url: &str, stdin: &[u8]) -> R<Done> {
     need_id(lay, id)?;
     let d = dir(lay, id);
     let u: String = url.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+    let code = strip_cr(stdin);
     if !u.is_empty() {
-        if !(u.starts_with("https://") || u.starts_with("http://")) {
-            return Err("脚本地址只支持 http 或 https".into());
+        // r13 #11: the address passes the same check as a subscription's (check_url; it used to
+        // be the scheme only), and an address with code is refused instead of dropping the code
+        // silently. NetProxy httpapi/configs.go:79-80 refuses a request that names both of two
+        // exclusive inputs ("只指定 content 或 reset").
+        check_url(&u).map_err(|e| format!("脚本{e}"))?;
+        if !code.iter().all(u8::is_ascii_whitespace) {
+            return Err("远程脚本地址和脚本代码只能给一个".into());
         }
         let old = read_text(&d.join("script_url")).unwrap_or_default();
         let old = old.lines().next().unwrap_or("").to_string();
@@ -957,7 +1016,6 @@ fn put_script(lay: &Layout, id: &str, url: &str, stdin: &[u8]) -> R<Done> {
         }
     } else {
         let _ = fs::remove_file(d.join("script_url"));
-        let code = strip_cr(stdin);
         if code.is_empty() {
             let _ = fs::remove_file(d.join("script.js"));
         } else {
@@ -1129,6 +1187,29 @@ mod tests {
         assert_eq!(pct_decode("%zz%41"), "%zzA");
     }
 
+    // r13 #10: the interval is the whole value's digits or an error (it used to be the digits
+    // picked out of anything: "12h" was 12, "-1" was 1); NetProxy subscription/edit.go:59-73
+    // ValidateSettings refuses an interval out of range
+    #[test]
+    fn interval_whole_digits_only() {
+        assert_eq!(parse_interval("12").unwrap(), "12");
+        assert_eq!(parse_interval("0").unwrap(), "0");
+        assert_eq!(parse_interval("000").unwrap(), "0");
+        assert_eq!(parse_interval("0024").unwrap(), "24");
+        assert_eq!(parse_interval("8760").unwrap(), "8760");
+        assert_eq!(parse_interval("8761").unwrap_err(), "间隔最多 8760 小时");
+        assert_eq!(parse_interval("99999").unwrap_err(), "间隔最多 8760 小时");
+        for bad in ["", "12h", "-1", "+1", " 12", "1 2", "１２", "1.5"] {
+            assert_eq!(parse_interval(bad).unwrap_err(), "间隔必须是 0 到 8760 的整数小时", "{bad:?}");
+        }
+        // r13 #6: every profile_set field checked before anything is written
+        assert_eq!(check_set("name", " a\\b ").unwrap(), " ab ");
+        assert!(check_set("name", "\r\n").is_err());
+        assert!(check_set("mode", "nodes").is_ok() && check_set("mode", "x").is_err());
+        assert_eq!(check_set("interval", "007").unwrap(), "7");
+        assert!(check_set("color", "red").is_err());
+    }
+
     #[test]
     fn groups_like_the_old_awk() {
         let y = "proxies:\n  - {name: n1}\nproxy-groups:\n  - name: PROXY\n    type: select\n  - {name: \"A B\", type: url-test}\n  - {name: 'C', type: select}\n  - name: D # note\nrules:\n  - name: X\n";
@@ -1142,6 +1223,19 @@ mod tests {
         assert!(check_url("https://x.example/a?b=1").is_ok());
         assert!(check_url("https://x.example/a b").is_err());
         assert!(check_url("ftp://x").is_err());
+        // r13 #6 / #11: the one address rule (panel/src/api.ts URL_RE mirrors it)
+        for bad in [
+            "https://x/a\tb",
+            "https://x/a\u{7f}",
+            "https://x/a\u{a0}b",
+            "https://x/$a",
+            "https://x/`",
+            "https://x/\\",
+            "HTTPS://x",
+        ] {
+            assert!(check_url(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_url("http://127.0.0.1:8080/s.js?a=1&b=%20").is_ok());
         assert_eq!(new_id().len(), 9);
         assert!(valid_id(&new_id()));
     }

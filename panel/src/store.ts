@@ -107,8 +107,9 @@ function track(label: string, on: boolean) {
  *  request any action makes (api.ts timeoutFor: BACKEND_WORST_SECS + WAIT_MARGIN_SECS), one read
  *  after it (READ_LIMIT_SECS) and RUN_MARGIN_SECS. A literal (api.ts imports this module, so no
  *  value is imported back from it); api.rs panel_waits_at_least_the_daemons_worst_case checks it
- *  against every BACKEND_WORST_SECS. Was 6 min, shorter than settings / update-all / script_url. */
-export const RUN_LIMIT_SECS = 540;
+ *  against every BACKEND_WORST_SECS. Was 6 min, shorter than settings / update-all / script_url; 620 s since the
+ *  profile transactions (r13 #1) add RECOVER to update-all: 560 + 30 + 20 + 10. */
+export const RUN_LIMIT_SECS = 620;
 /** Longest a module action may keep its button busy, whatever happens to its request. */
 export const RUN_LIMIT_MS = RUN_LIMIT_SECS * 1000;
 

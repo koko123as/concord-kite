@@ -146,23 +146,27 @@ impl Ctx<'_> {
     /// lines, redacted) as a 400 answer
     fn profiles(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<String, Response> {
         match crate::profile::run(self.p, args, stdin.unwrap_or(b"")) {
-            Ok(d) => {
-                if !d.warn.is_empty() {
-                    crate::util::log(self.p, "profile", &redact(&d.warn, &self.tok));
-                }
-                let mut s = String::from_utf8_lossy(&d.out).into_owned();
-                while s.ends_with('\n') {
-                    s.pop();
-                }
-                Ok(s)
-            }
-            Err(e) => {
-                let e = redact(&e, &self.tok);
-                let e = tail_lines(&e, 3);
-                let m: String = e.split('\n').map(|l| format!("{l} ")).collect();
-                Err(bad(&m))
-            }
+            Ok(d) => Ok(self.profile_done(d)),
+            Err(e) => Err(self.profile_err(&e)),
         }
+    }
+    /// what a profile command printed (its warning logged), without the trailing newlines
+    fn profile_done(&self, d: crate::profile::Done) -> String {
+        if !d.warn.is_empty() {
+            crate::util::log(self.p, "profile", &redact(&d.warn, &self.tok));
+        }
+        let mut s = String::from_utf8_lossy(&d.out).into_owned();
+        while s.ends_with('\n') {
+            s.pop();
+        }
+        s
+    }
+    /// a profile command's error (last 3 lines, redacted) as a 400 answer
+    fn profile_err(&self, e: &str) -> Response {
+        let e = redact(e, &self.tok);
+        let e = tail_lines(&e, 3);
+        let m: String = e.split('\n').map(|l| format!("{l} ")).collect();
+        bad(&m)
     }
     /// service apply -> "apply":{"state":..,"message":..}
     fn apply_json(&self) -> String {
@@ -292,7 +296,52 @@ fn snapshot(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// failure reported as its own: 磁盘恢复失败 / 旧 runtime 恢复失败).
 struct Txn {
     snaps: Vec<(std::path::PathBuf, Option<Vec<u8>>)>,
+    /// r13 #1: whole profile directories (a profile's files are flat: meta, url, config.yaml ...):
+    /// each regular file as it was, or None for a directory the transaction creates (removed
+    /// again on the way back)
+    dirs: Vec<(PathBuf, Option<DirSnap>)>,
     was_running: bool,
+}
+
+/// the regular files directly in a directory, by name, with their content
+type DirSnap = Vec<(std::ffi::OsString, Vec<u8>)>;
+
+/// r13 #1: a profile directory before a profile_update / profile_delete / profile_add changes it
+/// (N-4: an error other than NotFound stops the transaction before anything is written, NetProxy
+/// config_transaction.go:169-176). None when it does not exist.
+fn snapshot_dir(d: &Path) -> std::io::Result<Option<DirSnap>> {
+    let rd = match fs::read_dir(d) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut v = Vec::new();
+    for e in rd {
+        let e = e?;
+        if e.file_type()?.is_file() {
+            v.push((e.file_name(), fs::read(e.path())?));
+        }
+    }
+    v.sort();
+    Ok(Some(v))
+}
+
+/// r13 #1: a directory back to its snapshot: emptied of what the transaction added and its files
+/// written back (0600 in a 0700 directory, as the profile store keeps them); removed when it did
+/// not exist
+fn restore_dir(d: &Path, before: Option<&DirSnap>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match fs::remove_dir_all(d) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let Some(files) = before else { return Ok(()) };
+    fs::create_dir_all(d)?;
+    fs::set_permissions(d, fs::Permissions::from_mode(0o700))?;
+    for (n, b) in files {
+        crate::util::write_atomic(&d.join(n), b, 0o600)?;
+    }
+    Ok(())
 }
 
 /// How an apply that did not keep the new settings was undone
@@ -329,7 +378,22 @@ impl Txn {
                 Err(e) => return Err((file_name(f), e)),
             }
         }
-        Ok(Txn { snaps, was_running })
+        Ok(Txn { snaps, dirs: Vec::new(), was_running })
+    }
+
+    /// r13 #1: directory `d` joins the transaction as it is now (a 500 when it cannot be read,
+    /// nothing is written then)
+    fn dir(mut self, d: &Path) -> Result<Txn, Response> {
+        let s = snapshot_dir(d).map_err(|e| {
+            fail(&format!("无法读取当前的 {}（{e}），本次修改未应用", file_name(d)), "500 Internal Server Error")
+        })?;
+        self.dirs.push((d.to_path_buf(), s));
+        Ok(self)
+    }
+
+    /// r13 #1: directory `d` was created by the transaction (profile_add): removed on the way back
+    fn created(&mut self, d: &Path) {
+        self.dirs.push((d.to_path_buf(), None));
     }
 
     /// fix14-2 #2 / #6: a write inside the transaction failed (the first of several files, or a
@@ -355,9 +419,14 @@ impl Txn {
     /// every file back to its snapshot; the failures, joined
     fn restore_disk(&self) -> Result<(), String> {
         let errs: Vec<String> = self
-            .snaps
+            .dirs
             .iter()
-            .filter_map(|(p, b)| restore_file(p, b.as_deref()).err().map(|e| format!("{}：{e}", file_name(p))))
+            .filter_map(|(d, b)| restore_dir(d, b.as_ref()).err().map(|e| format!("{}：{e}", file_name(d))))
+            .chain(
+                self.snaps
+                    .iter()
+                    .filter_map(|(p, b)| restore_file(p, b.as_deref()).err().map(|e| format!("{}：{e}", file_name(p)))),
+            )
             .collect();
         if errs.is_empty() {
             Ok(())
@@ -816,54 +885,248 @@ fn profiles_list(p: &Paths) -> String {
     crate::profile::list_json(p)
 }
 
-fn profile_add(c: &Ctx) -> R {
-    c.post_only()?;
-    let _g = lock!(c);
-    let (name, mode, kind) = (c.q("name"), c.q("mode"), c.q("kind"));
-    let id = if kind == "yaml" {
-        c.profiles(&["add-yaml", &name, &mode], Some(&c.req.body))?
-    } else {
-        c.profiles(&["add-url", &name, &mode], Some(&c.first_line_body()))?
-    };
-    crate::updater::wake();
-    let extra = if current_id(c.p) == id { format!(",{}", c.apply_json()) } else { String::new() };
-    Ok(ok(&format!("\"id\":{}{extra}", json_str(&id))))
+/// r13 #1: a write inside a transaction failed (a profile command stopped half way): every file of
+/// the transaction goes back and the command's own error is the answer; a 500 when they could not
+/// be put back
+fn txn_step<T>(c: &Ctx, txn: &Txn, r: Result<T, Response>) -> Result<T, Response> {
+    r.map_err(|e| match txn.restore_disk() {
+        Ok(()) => e,
+        Err(re) => {
+            crate::util::log(c.p, "concordd", &format!("profile write failed and the files were not put back: {re}"));
+            fail(&format!("写入配置失败，且恢复原文件失败：{re}"), "500 Internal Server Error")
+        }
+    })
 }
 
-fn profile_update(c: &Ctx) -> R {
+/// r13 #1: the answer of a profile change whose apply did not keep it: the files are back (and the
+/// runtime as [`Txn::finish`] says), so the change did not happen: a 500 with ok:false, the undo
+/// message as the error, the apply's own line as the detail, and the undo (restored, runtime,
+/// runtime_error) and apply objects as a=settings gives them. NetProxy host/config.go:325-326: an
+/// apply error rolls the transaction back and is the request's error (rollbackConfigApply returns
+/// the cause, httpapi/response.go:15-18,44-48 answers it as a failure, 500)
+fn undone(u: &Undo, a: &Applied) -> Response {
+    let detail = format!("{} {}", a.state, a.message).trim().to_string();
+    json(
+        "500 Internal Server Error",
+        format!(
+            "{{\"ok\":false,\"error\":{},\"detail\":{},{},{}}}",
+            json_str(&u.message),
+            json_str(&detail),
+            u.json(),
+            a.json()
+        ),
+    )
+}
+
+/// r13 #1: `service apply` inside `txn`: Ok(the apply object) when the change stays; Err(500,
+/// [`undone`]) when it was put back; Err(500) when it could not be ([`Txn::finish`])
+fn apply_in(c: &Ctx, txn: &Txn) -> Result<String, Response> {
+    let mut a = c.apply_run();
+    match txn.finish(c, &mut a)? {
+        None => Ok(a.json()),
+        Some(u) => Err(undone(&u, &a)),
+    }
+}
+
+/// the download budget of one subscription (CONCORDD_LIMIT_DOWNLOAD)
+fn download_deadline() -> std::time::Instant {
+    std::time::Instant::now() + Limit::Download.dur()
+}
+
+/// a=profile_add. r13 #3: a URL profile is downloaded before the state lock is taken (BUG-8,
+/// updater.rs run_profile: downloads never hold it), then written under it. r13 #1: when the new
+/// profile becomes the current one (the first profile) it is applied inside a transaction
+/// (profiles/order, profiles/current, the new directory): an apply that does not keep it removes
+/// the profile again and answers 500 (NetProxy host/config.go:325-326).
+fn profile_add(c: &Ctx) -> R {
     c.post_only()?;
-    let _g = lock!(c);
-    if c.id.is_empty() {
-        c.profiles(&["update-all"], None)?;
+    let (name, mode, kind) = (c.q("name"), c.q("mode"), c.q("kind"));
+    let fetched = if kind == "yaml" {
+        None
     } else {
-        c.profiles(&["update", &c.id], None)?;
+        let (url, f) = crate::profile::fetch_new(c.p, &mode, &c.first_line_body(), download_deadline())
+            .map_err(|e| c.profile_err(&e))?;
+        Some((url, f))
+    };
+    let _g = lock!(c);
+    let (order, current) = (c.p.prof.join("order"), c.p.prof.join("current"));
+    let mut txn = Txn::begin(c, &[order.as_path(), current.as_path()])?;
+    let r = match fetched {
+        None => c.profiles(&["add-yaml", &name, &mode], Some(&c.req.body)),
+        Some((url, f)) => crate::profile::commit_new(c.p, &name, &mode, &url, f)
+            .map(|d| c.profile_done(d))
+            .map_err(|e| c.profile_err(&e)),
+    };
+    let id = txn_step(c, &txn, r)?;
+    crate::updater::wake();
+    if !(valid_id(&id) && current_id(c.p) == id) {
+        return Ok(ok(&format!("\"id\":{}", json_str(&id))));
+    }
+    txn.created(&c.p.prof.join(&id));
+    let extra = apply_in(c, &txn)?;
+    Ok(ok(&format!("\"id\":{},{extra}", json_str(&id))))
+}
+
+/// a=profile_update with an id. r13 #3: downloaded without the state lock (profile::fetch_update,
+/// as the auto update does, updater.rs run_profile), written under it (commit_update refuses when
+/// the profile was deleted or given another address meanwhile). r13 #1: the profile's directory is
+/// snapshotted first; a write that stops half way, or an apply of the current profile that does
+/// not keep the update, puts it back (500, [`undone`]).
+fn profile_update_one(c: &Ctx) -> R {
+    let f = crate::profile::fetch_update(c.p, &c.id, download_deadline()).map_err(|e| c.profile_err(&e))?;
+    let _g = lock!(c);
+    if !valid_id(&c.id) {
+        return Err(c.profile_err("配置不存在"));
+    }
+    let txn = Txn::begin(c, &[])?.dir(&c.p.prof.join(&c.id))?;
+    let r = crate::profile::commit_update(c.p, &c.id, f).map_err(|e| c.profile_err(&e));
+    let w = txn_step(c, &txn, r)?;
+    if !w.is_empty() {
+        crate::util::log(c.p, "profile", &redact(&w, &c.tok));
     }
     crate::updater::wake();
-    if c.id.is_empty() || current_id(c.p) == c.id {
-        return Ok(ok(&c.apply_json()));
+    if current_id(c.p) == c.id {
+        return Ok(ok(&apply_in(c, &txn)?));
     }
     Ok(ok(""))
 }
 
+/// r13 #4: one subscription of an update-all as the answer lists it
+fn all_result(id: &str, name: &str, err: Option<&str>) -> String {
+    match err {
+        None => format!("{{\"id\":{},\"name\":{},\"ok\":true}}", json_str(id), json_str(name)),
+        Some(e) => {
+            format!("{{\"id\":{},\"name\":{},\"ok\":false,\"error\":{}}}", json_str(id), json_str(name), json_str(e))
+        }
+    }
+}
+
+/// a=profile_update without an id (update-all). r13 #3: every subscription is downloaded before
+/// the state lock is taken (profile::fetch_all), then written under it. r13 #4: each one stands
+/// on its own, as NetProxy's UpdateAllSubscriptions (host/subscriptions.go:248-260: every group
+/// updated and persisted by itself, the failures collected): a failed download no longer stops
+/// the current profile's new content from being applied. Only the current profile is applied,
+/// inside a transaction over its directory (r13 #1): an apply that does not keep it puts that
+/// profile back. The answer lists every subscription (`results`: id, name, ok, error) with the
+/// apply; any failure makes it a 500 with ok:false and "成功 N 个，失败 M 个" as the error
+/// (NetProxy host/subscriptions.go:261-279: the summary with updated / failed).
+fn profile_update_all(c: &Ctx) -> R {
+    let items = crate::profile::fetch_all(c.p);
+    let _g = lock!(c);
+    let cur = current_id(c.p);
+    let mut results = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut cur_txn: Option<Txn> = None;
+    for it in items {
+        let d = c.p.prof.join(&it.id);
+        let r = it.fetched.and_then(|f| {
+            let txn = Txn::of(&[], c.running()).map_err(|(n, e)| format!("无法读取 {n}：{e}"))?;
+            let txn = txn.dir(&d).map_err(|_| "无法读取当前的配置文件，没有更新".to_string())?;
+            match crate::profile::commit_update(c.p, &it.id, f) {
+                Ok(w) => Ok((txn, w)),
+                Err(e) => Err(match txn.restore_disk() {
+                    Ok(()) => e,
+                    Err(re) => format!("{e}；且恢复原文件失败：{re}"),
+                }),
+            }
+        });
+        match r {
+            Ok((txn, w)) => {
+                if !w.is_empty() {
+                    crate::util::log(c.p, "profile", &redact(&format!("{}: {w}", it.name), &c.tok));
+                }
+                if it.id == cur {
+                    cur_txn = Some(txn);
+                }
+                results.push(all_result(&it.id, &it.name, None));
+            }
+            Err(e) => {
+                let e = redact(&e, &c.tok).replace('\n', " ");
+                failed.push(format!("{}: {e}", it.name));
+                results.push(all_result(&it.id, &it.name, Some(&e)));
+            }
+        }
+    }
+    crate::updater::wake();
+    let n_ok = results.len() - failed.len();
+    let list = format!("\"results\":[{}]", results.join(","));
+    // the current profile was written: applied, put back when the apply does not keep it
+    let (apply, undo) = match &cur_txn {
+        None => (String::new(), None),
+        Some(txn) => {
+            let mut a = c.apply_run();
+            let u = txn.finish(c, &mut a)?;
+            (a.json(), u.map(|u| (u, a)))
+        }
+    };
+    if failed.is_empty() && undo.is_none() {
+        let extra = if apply.is_empty() { list } else { format!("{list},{apply}") };
+        return Ok(ok(&extra));
+    }
+    let mut msg = format!("订阅更新：成功 {n_ok} 个，失败 {} 个", failed.len());
+    let mut detail = failed.join("；");
+    let mut tail = String::new();
+    match &undo {
+        Some((u, a)) => {
+            msg.push_str(&format!("；当前配置{}", u.message));
+            let line = format!("{} {}", a.state, a.message).trim().to_string();
+            detail = if detail.is_empty() { line } else { format!("{detail}；{line}") };
+            tail = format!(",{}", u.json());
+        }
+        None if !apply.is_empty() => msg.push_str("；当前配置已应用"),
+        None => {}
+    }
+    if !apply.is_empty() {
+        tail.push_str(&format!(",{apply}"));
+    }
+    Err(json(
+        "500 Internal Server Error",
+        format!("{{\"ok\":false,\"error\":{},\"detail\":{},{list}{tail}}}", json_str(&msg), json_str(&detail)),
+    ))
+}
+
+fn profile_update(c: &Ctx) -> R {
+    c.post_only()?;
+    if c.id.is_empty() {
+        profile_update_all(c)
+    } else {
+        profile_update_one(c)
+    }
+}
+
+/// a=profile_delete. r13 #1: the delete of the current profile is applied inside a transaction
+/// (its directory, profiles/order, profiles/current): an apply that does not keep it brings the
+/// profile back as it was and answers 500 (NetProxy host/config.go:325-326)
 fn profile_delete(c: &Ctx) -> R {
     c.post_only()?;
     let _g = lock!(c);
     c.need_id()?;
     let was = current_id(c.p);
-    c.profiles(&["delete", &c.id], None)?;
-    crate::updater::wake();
-    if was == c.id {
-        return Ok(ok(&c.apply_json()));
+    if !(valid_id(&c.id) && was == c.id) {
+        c.profiles(&["delete", &c.id], None)?;
+        crate::updater::wake();
+        return Ok(ok(""));
     }
-    Ok(ok(""))
+    let (order, current) = (c.p.prof.join("order"), c.p.prof.join("current"));
+    let txn = Txn::begin(c, &[order.as_path(), current.as_path()])?.dir(&c.p.prof.join(&c.id))?;
+    let r = c.profiles(&["delete", &c.id], None);
+    txn_step(c, &txn, r)?;
+    crate::updater::wake();
+    Ok(ok(&apply_in(c, &txn)?))
 }
 
+/// a=profile_select. r13 #1: profiles/current is snapshotted first; an apply that does not keep
+/// the switch puts it back (and the runtime, [`Txn::finish`]) and answers 500 instead of 200 with
+/// the new profile left selected (NetProxy host/config.go:325-326)
 fn profile_select(c: &Ctx) -> R {
     c.post_only()?;
     let _g = lock!(c);
     c.need_id()?;
-    c.profiles(&["select", &c.id], None)?;
-    Ok(ok(&c.apply_json()))
+    let current = c.p.prof.join("current");
+    let txn = Txn::begin(c, &[current.as_path()])?;
+    let r = c.profiles(&["select", &c.id], None);
+    txn_step(c, &txn, r)?;
+    Ok(ok(&apply_in(c, &txn)?))
 }
 
 fn profile_get(c: &Ctx) -> R {
@@ -875,27 +1138,46 @@ fn profile_get(c: &Ctx) -> R {
     Ok(json("200 OK", format!("{{\"ok\":true,\"url\":{}}}", json_str(&cat(&d.join("url"))))))
 }
 
+/// a=profile_set. r13 #6: every field is checked before the first write (profile::check_set,
+/// check_url), so a bad interval no longer leaves a new name written; the writes run inside a
+/// transaction over the profile's meta and url: one that fails puts both back, and a mode change
+/// of the current profile whose apply does not keep it puts them back too (r13 #1, 500). NetProxy
+/// subscription/edit.go:75-110 (Edit validates every field, ValidateSettings, before it writes the
+/// metadata once) and host/config.go:325-326.
 fn profile_set(c: &Ctx) -> R {
     c.post_only()?;
     let _g = lock!(c);
     c.need_id()?;
+    let d = c.p.prof.join(&c.id);
+    if !(valid_id(&c.id) && d.is_dir()) {
+        return Err(c.profile_err("配置不存在"));
+    }
     let (n, m, iv) = (c.q("name"), c.q("mode"), c.q("interval"));
-    if !n.is_empty() {
-        c.profiles(&["set", &c.id, "name", &n], None)?;
-    }
-    if !m.is_empty() {
-        c.profiles(&["set", &c.id, "mode", &m], None)?;
-    }
-    if !iv.is_empty() {
-        c.profiles(&["set", &c.id, "interval", &iv], None)?;
+    for (k, v) in [("name", &n), ("mode", &m), ("interval", &iv)] {
+        if !v.is_empty() {
+            crate::profile::check_set(k, v).map_err(|e| c.profile_err(&e))?;
+        }
     }
     let fl = c.first_line_body();
     if fl.len() > 1 {
-        c.profiles(&["set-url", &c.id], Some(&fl))?;
+        let u = String::from_utf8_lossy(&fl);
+        crate::profile::check_url(u.trim_end_matches('\n')).map_err(|e| c.profile_err(&e))?;
+    }
+    let (meta, url) = (d.join("meta"), d.join("url"));
+    let txn = Txn::begin(c, &[meta.as_path(), url.as_path()])?;
+    for (k, v) in [("name", &n), ("mode", &m), ("interval", &iv)] {
+        if !v.is_empty() {
+            let r = c.profiles(&["set", &c.id, k, v], None);
+            txn_step(c, &txn, r)?;
+        }
+    }
+    if fl.len() > 1 {
+        let r = c.profiles(&["set-url", &c.id], Some(&fl));
+        txn_step(c, &txn, r)?;
     }
     crate::updater::wake();
     if !m.is_empty() && current_id(c.p) == c.id {
-        return Ok(ok(&c.apply_json()));
+        return Ok(ok(&apply_in(c, &txn)?));
     }
     Ok(ok(""))
 }
@@ -929,14 +1211,9 @@ fn post_then_apply(c: &Ctx, args: &[&str]) -> R {
     let files = profile_files(&c.p.prof.join(&c.id), args.first().copied().unwrap_or(""));
     let refs: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
     let txn = Txn::begin(c, &refs)?;
-    if let Err(r) = c.profiles(args, Some(&c.req.body)) {
-        // a write that stopped half way (put-yaml: config.bak copied, config.yaml not written)
-        if let Err(e) = txn.restore_disk() {
-            crate::util::log(c.p, "concordd", &format!("profile write failed and the files were not put back: {e}"));
-            return Err(fail(&format!("写入配置失败，且恢复原文件失败：{e}"), "500 Internal Server Error"));
-        }
-        return Err(r);
-    }
+    // a write that stopped half way (put-yaml: config.bak copied, config.yaml not written)
+    let r = c.profiles(args, Some(&c.req.body));
+    txn_step(c, &txn, r)?;
     let mut a = c.apply_run();
     let undo = txn.finish(c, &mut a)?;
     Ok(ok(&undo_extra(undo, &a)))
@@ -2463,9 +2740,11 @@ mod tests {
         use Limit::*;
         for (action, worst) in [
             ("mode", daemon(&[Apply])),
-            ("profile_add", daemon(&[Download, Apply])),
-            ("profile_update", daemon(&[Download, Apply])),
-            ("profile_update_all", daemon(&[UpdateAll, Apply])),
+            // r13 #1 / #3: the download (before the lock now), the apply, the transaction's
+            // recovery when the apply did not keep the change
+            ("profile_add", daemon(&[Download, Apply, Recover])),
+            ("profile_update", daemon(&[Download, Apply, Recover])),
+            ("profile_update_all", daemon(&[UpdateAll, Apply, Recover])),
             // kitecn.rs update_now: the download, then its reload under Limit::Apply
             ("kitecn_update", daemon(&[Download, Apply])),
             // profile.rs put-script fetches the url (Limit::Download), then post_then_apply
@@ -2707,6 +2986,76 @@ mod tests {
         assert_eq!(
             undo_extra(Some(u), &r),
             format!("\"message\":\"m2\",\"restored\":true,\"runtime\":\"unchanged\",{}", r.json())
+        );
+    }
+
+    // r13 #1: a profile directory in the transaction (profile_update / profile_delete /
+    // profile_add): put back as it was, what the change added removed, a created directory
+    // removed again. NetProxy config_transaction.go:84-150 (snapshots before any write),
+    // :461-476 restoreConfigSnapshot (each file back, a new one removed).
+    #[test]
+    fn profile_dir_snapshot_restored() {
+        let t = std::env::temp_dir().join(format!("concordd-r13-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let d = t.join("pa");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("meta"), b"name=A\nmode=full\n").unwrap();
+        fs::write(d.join("config.yaml"), b"proxies: []\n").unwrap();
+        fs::write(t.join("current"), b"pa\n").unwrap();
+        let cur = t.join("current");
+        let mut txn = Txn::of(&[cur.as_path()], false).unwrap().dir(&d).ok().unwrap();
+        // the delete of the current profile, and a profile the change created
+        fs::remove_dir_all(&d).unwrap();
+        fs::write(&cur, b"pb\n").unwrap();
+        let nd = t.join("pnew");
+        fs::create_dir_all(&nd).unwrap();
+        fs::write(nd.join("meta"), b"name=N\n").unwrap();
+        txn.created(&nd);
+        txn.restore_disk().unwrap();
+        assert_eq!(fs::read(d.join("meta")).unwrap(), b"name=A\nmode=full\n");
+        assert_eq!(fs::read(d.join("config.yaml")).unwrap(), b"proxies: []\n");
+        assert_eq!(fs::read(&cur).unwrap(), b"pa\n");
+        assert!(!nd.exists());
+        // an update that wrote config.yaml and added script.js: both undone
+        let txn = Txn::of(&[], false).unwrap().dir(&d).ok().unwrap();
+        fs::write(d.join("config.yaml"), b"proxies: [x]\n").unwrap();
+        fs::write(d.join("script.js"), b"x").unwrap();
+        txn.restore_disk().unwrap();
+        assert_eq!(fs::read(d.join("config.yaml")).unwrap(), b"proxies: []\n");
+        assert!(!d.join("script.js").exists());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
+        // a directory that was not there is no snapshot (and stays away)
+        assert!(snapshot_dir(&t.join("none")).unwrap().is_none());
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    // r13 #1: a profile change whose apply was undone is a failure (500, ok:false) with the undo
+    // and the apply; NetProxy host/config.go:325-326 + httpapi/response.go:44-48
+    #[test]
+    fn undone_profile_change_is_an_error() {
+        let u = Undo {
+            message: "应用失败，已恢复原设置（本次修改未保存）".into(),
+            runtime: "unchanged",
+            runtime_error: String::new(),
+        };
+        let a = applied("REJECTED", false, "untouched");
+        let mut a = a;
+        a.message = "listeners".into();
+        let r = undone(&u, &a);
+        assert_eq!(r.status, "500 Internal Server Error");
+        let b = String::from_utf8(r.body.clone()).unwrap();
+        assert!(b.starts_with("{\"ok\":false,\"error\":\"应用失败，已恢复原设置（本次修改未保存）\",\"detail\":\"REJECTED listeners\","), "{b}");
+        assert!(
+            b.contains("\"restored\":true,\"runtime\":\"unchanged\"")
+                && b.contains("\"apply\":{\"state\":\"REJECTED\""),
+            "{b}"
+        );
+        // r13 #4: one subscription of an update-all in the answer
+        assert_eq!(all_result("pa", "A", None), "{\"id\":\"pa\",\"name\":\"A\",\"ok\":true}");
+        assert_eq!(
+            all_result("pb", "B \"x\"", Some("下载失败")),
+            "{\"id\":\"pb\",\"name\":\"B \\\"x\\\"\",\"ok\":false,\"error\":\"下载失败\"}"
         );
     }
 
