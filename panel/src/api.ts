@@ -170,10 +170,11 @@ export interface UpgradeJob {
 /**
  * How long the panel follows an upgrade job at most (API-7): the backend's worst case, the
  * downloads' shared limit (CONCORDD_LIMIT_DOWNLOAD 180 s), the wait for the state lock the
- * install runs under (120 s, step `lock`) and the installer's (CONCORDD_LIMIT_INSTALL 300 s), and
- * a margin. The job ends by those limits itself.
+ * install runs under (120 s, step `lock`), the installer's (CONCORDD_LIMIT_INSTALL 300 s), the
+ * core's restart after a failed or timed-out install (B1, step `restore`, CONCORDD_LIMIT_START
+ * 120 s) and a margin. The job ends by those limits itself.
  */
-export const UPGRADE_WAIT_MS = (180 + 120 + 300 + 60) * 1000;
+export const UPGRADE_WAIT_MS = (180 + 120 + 300 + 120 + 60) * 1000;
 
 /**
  * Upgrade the module (N-1): POST starts the backend's job, then its progress is read until it
