@@ -1,6 +1,7 @@
 //! The daemon's own lifecycle and the `web` command group (replaces scripts/web.sh).
 //!
 //!   concordd web start | stop | restart | status    (same output as web.sh had)
+//!   concordd web url    the panel's address (http://127.0.0.1:WEB_PORT/), for webroot/index.html
 //!
 //! `web start` (or any daemon start: `service start`, the boot entry) starts `concordd serve`
 //! (panel / API, core supervision, auto updates; writes run/concordd.pid) directly, in a new
@@ -48,6 +49,14 @@ pub fn port_of(ini: &Ini) -> u16 {
 
 pub fn port(p: &Paths) -> u16 {
     port_of(&Ini::load(&p.settings_ini()))
+}
+
+/// The panel's address as `web url` prints it (`http://127.0.0.1:PORT/`, PORT = port_of). r14
+/// A1-10: the module manager's page (webroot/index.html) opens the panel at this address instead
+/// of a fixed :9091, as NetProxy's web manager follows the port it is really served on and keeps
+/// the default only as the fallback (src/manager/web/.../web/Main.kt:99-109 localPanelOrigin).
+pub fn url(p: &Paths) -> String {
+    format!("http://127.0.0.1:{}/", port(p))
 }
 
 /// Pid of the running `serve` (the panel / supervisor process).
@@ -274,8 +283,12 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
             println!("{}", status_line(p));
             0
         }
+        Some("url") => {
+            println!("{}", url(p));
+            0
+        }
         _ => {
-            println!("usage: concordd web start|stop|restart|status");
+            println!("usage: concordd web start|stop|restart|status|url");
             1
         }
     }
@@ -292,6 +305,22 @@ mod tests {
         assert_eq!(tz_posix("+0000"), "LCL-00:00");
         assert_eq!(tz_posix(""), "UTC0");
         assert_eq!(tz_posix("CST"), "UTC0");
+    }
+
+    #[test]
+    fn url_follows_web_port() {
+        // r14 A1-10: the manager page's panel address is WEB_PORT's (1-65535), else the default
+        let d = std::env::temp_dir().join(format!("concordd-web-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = Paths { dir: d.clone(), run: d.join("run"), token: d.join("token"), ..Paths::from_env() };
+        for (v, want) in
+            [("9555", "http://127.0.0.1:9555/"), ("70000", "http://127.0.0.1:9091/"), ("", "http://127.0.0.1:9091/")]
+        {
+            std::fs::write(d.join("settings.ini"), format!("WEB_PORT={v}\n")).unwrap();
+            assert_eq!(url(&p), want, "WEB_PORT={v}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

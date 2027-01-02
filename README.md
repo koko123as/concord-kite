@@ -108,11 +108,12 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 
 ```sh
 /data/adb/concord/bin/concordd service start|stop|restart|status|apply|reload|rollback TS|revisions|diag|token|panel
-/data/adb/concord/bin/concordd web start|stop|restart|status
+/data/adb/concord/bin/concordd web start|stop|restart|status|url
 /data/adb/concord/bin/concordd ebpf status|check|diag
 ```
 
 - `apply`：重新生成配置并热重载。
+- `web url`：打印面板地址（`http://127.0.0.1:<WEB_PORT>/`），管理器的 WebUI 页用它打开面板。
 - 以前的 `sh /data/adb/concord/scripts/concord.sh <命令>`、`web.sh` 和 `ebpf.sh` 已删除（`scripts/` 里只剩数据文件），用法和输出相同，只是入口改为 `bin/concordd service <命令>` / `bin/concordd web <命令>` / `bin/concordd ebpf <命令>`。
 - `diag`：写 `/sdcard/concord-diag.txt`（已去掉订阅地址和密码），反馈问题时附上。
 

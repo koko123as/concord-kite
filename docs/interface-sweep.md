@@ -26,7 +26,7 @@ concordd 真二进制 + `tests/common/doubles.rs` MockController，CI build job 
 | 项 | 前端 | 后端 | 状态 | 备注 |
 |---|---|---|---|---|
 | 认证 | `X-Token` 头（api.ts:93），401 → 回登录页（api.ts:104-107） | api.rs:228-233 常量时间比较，401 + 1 s 延迟 | OK | 确认 |
-| Host / Origin | 同源（面板即 concordd 静态站） | api.rs:216-225 仅 127.0.0.1/localhost:WEB_PORT | OK | 确认；`WEB_PORT` 为 ro 键（settings.def），webroot 写死 9091 一致（推断：用户手改 settings.ini 才会偏离） |
+| Host / Origin | 同源（面板即 concordd 静态站） | api.rs:216-225 仅 127.0.0.1/localhost:WEB_PORT | OK | 确认；`WEB_PORT` 为 ro 键（settings.def），webroot 经 `concordd web url` 取同一端口（r14 A1-10；以前写死 9091，手改 WEB_PORT 即偏离） |
 | 非 2xx | 读 `{error, detail, content}`（api.ts:108-121） | `fail` / `fail_d` / 422 `content`（api.rs:34-43, 1036-1081） | OK | 确认 |
 | 超时 | `timeoutFor`（api.ts:55-82）= 后端 Limit + 20 s 锁等待 + 余量；到时 abort 并报「N 秒没有回应」 | util.rs:329-337 Limit；504 `timeout` JSON（api.rs:70-83） | OK | 确认数值：settings POST 240 s ≥ 锁20+检查90+应用90；profile_update(id) 300 s ≥ 20+180+90；update-all 420 s ≥ 20+300+90；kitecn 210 ≥ 200；core start 165 ≥ 20+120+15；diag 90 ≥ 60；ebpf_diag 45 ≥ 15（推断：按最坏路径相加） |
 | 409 锁冲突 | 作为普通错误 toast | api.rs:195-202（等 20 s） | OK | 确认 |
@@ -130,7 +130,7 @@ concordd 真二进制 + `tests/common/doubles.rs` MockController，CI build job 
 
 | 入口 | 控件 | 调用 | 实现 文件:行 | 状态 | 备注 |
 |---|---|---|---|---|---|
-| webroot（KernelSU WebUI） | 「在这里打开面板」 | `ksu.exec('concordd web start; cat token')` → `#/?token=` | web.rs:218；paths.rs:63 | 需真机 | 确认路径一致；管理器无 `ksu.exec` 时退回普通链接 |
+| webroot（KernelSU WebUI） | 「在这里打开面板」 | `ksu.exec('concordd web start; concordd web url; cat token')` → `<web url>#/?token=`（r14 A1-10） | web.rs:218；paths.rs:63 | 需真机 | 确认路径一致；管理器无 `ksu.exec` 时退回普通链接 |
 | webroot | 「在浏览器打开面板（自动登录）」 | `ksu.exec('concordd service panel')`，成功判据 stdout 含 `opened` | service.rs:1130 → 849 | 需真机 | 确认判据与输出一致 |
 | action.sh | 模块管理器动作按钮 | `concordd service action` | service.rs:860-879, 1138 | 需真机 | 确认：停则启、启则停，忙时返回 1 |
 

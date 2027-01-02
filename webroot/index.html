@@ -4,25 +4,43 @@
 <style>body{font-family:sans-serif;margin:0;padding:24px;background:#fff7f0}a,button{display:block;box-sizing:border-box;text-align:center;text-decoration:none;width:100%;margin:12px 0;padding:14px;border:0;border-radius:12px;background:#c86b3c;color:#fff;font-size:17px}p{color:#555}#s{min-height:1.4em}code{background:#eee;padding:2px 4px;border-radius:4px}</style>
 </head><body>
 <h2>Concord TProxy</h2>
-<p>面板在 http://127.0.0.1:9091/（模块后台，开机自动启动，不需要核心在运行）。</p>
+<p>面板在 <span id="u">http://127.0.0.1:9091/</span>（端口是 settings.ini 的 WEB_PORT；模块后台，开机自动启动，不需要核心在运行）。</p>
 <a id="a" href="http://127.0.0.1:9091/">在这里打开面板</a>
 <button id="b">在浏览器打开面板（自动登录）</button>
 <p id="s"></p>
 <p>两个按钮都会自动登录。也可以在 root 终端运行 <code>/data/adb/concord/bin/concordd service panel</code>；<code>concordd service token</code> 只显示密码。</p>
 <script>
 (function () {
-  var s = document.getElementById('s');
-  var cmd = '/data/adb/concord/bin/concordd service panel';
-  // in-manager link: sign in automatically when the manager can read the token
-  document.getElementById('a').onclick = function (ev) {
-    if (!window.ksu || typeof window.ksu.exec !== 'function') return;
+  var s = document.getElementById('s'), a = document.getElementById('a'), u = document.getElementById('u');
+  var bin = '/data/adb/concord/bin/concordd', cmd = bin + ' service panel';
+  var has = function () { return !!(window.ksu && typeof window.ksu.exec === 'function'); };
+  var n = 0, exec = function (c, done) {
+    var cb = 'ct_x' + Date.now() + '_' + (n++);
+    window[cb] = function (code, out, err) { delete window[cb]; done(code, out || '', err || ''); };
+    try { window.ksu.exec(c, '{}', cb); } catch (e) { delete window[cb]; done(-1, '', String(e)); }
+  };
+  // r14 A1-10: the panel's address comes from concordd (`web url`: WEB_PORT in settings.ini), not a
+  // fixed :9091, as NetProxy's web manager follows the port it is served on and keeps the default
+  // only as the fallback (Main.kt localPanelOrigin); without ksu.exec the default stays
+  var base = 'http://127.0.0.1:9091/', pick = function (out) {
+    var m = /^http:\/\/127\.0\.0\.1:\d{1,5}\/$/m.exec(out);
+    if (m) { base = m[0]; a.href = base; u.textContent = base; }
+  };
+  if (has()) exec(bin + ' web url', function (code, out) { if (code === 0) pick(out); });
+  // in-manager link: start the panel, take its address and sign in automatically
+  a.onclick = function (ev) {
+    if (!has()) return;
     ev.preventDefault();
-    var cb = 'ct_tk_' + Date.now(), go = function (t) { location.href = 'http://127.0.0.1:9091/' + (t ? '#/?token=' + encodeURIComponent(t) : ''); };
-    window[cb] = function (code, out) { delete window[cb]; go(code === 0 ? (out || '').trim() : ''); };
-    try { window.ksu.exec('/data/adb/concord/bin/concordd web start >/dev/null 2>&1; cat /data/adb/concord/token', '{}', cb); } catch (e) { go(''); }
+    exec(bin + ' web start >/dev/null 2>&1; ' + bin + ' web url; cat /data/adb/concord/token', function (code, out) {
+      var lines = out.split('\n').map(function (l) { return l.trim(); }).filter(Boolean);
+      pick(out);
+      var t = code === 0 && lines.length ? lines[lines.length - 1] : '';
+      if (/^http:/.test(t)) t = '';
+      location.href = base + (t ? '#/?token=' + encodeURIComponent(t) : '');
+    });
   };
   document.getElementById('b').onclick = function () {
-    if (!window.ksu || typeof window.ksu.exec !== 'function') { s.textContent = '这个管理器不支持执行命令，请用上面的终端命令。'; return; }
+    if (!has()) { s.textContent = '这个管理器不支持执行命令，请用上面的终端命令。'; return; }
     var cb = 'ct_cb_' + Date.now();
     window[cb] = function (code, out, err) {
       delete window[cb];
