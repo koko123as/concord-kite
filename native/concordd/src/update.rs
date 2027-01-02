@@ -341,27 +341,106 @@ fn module_steps(lay: &Layout, step: &mut dyn FnMut(&str)) -> Result<String, Stri
     let Ok(held) = util::cli_lock(lay, true) else {
         return Err("正在执行其他操作，已放弃安装，请稍后再试".into());
     };
+    // who holds the state lock for the installer and the recovery below: this process, or the
+    // live holder named by the inherited CONCORD_LOCKED (the terminal under the panel)
+    let holder = if held.is_some() {
+        std::process::id().to_string()
+    } else {
+        std::env::var("CONCORD_LOCKED").unwrap_or_default()
+    };
     if held.is_some() {
-        c.env("CONCORD_LOCKED", std::process::id().to_string());
+        c.env("CONCORD_LOCKED", &holder);
     }
+    // B1: whether the core ran before the install, read under the lock (customize.sh reads the
+    // same with `pidof`; NetProxy customize.sh stop_proxy_if_running :105-106 PROXY_WAS_RUNNING)
+    let was_running = fetch::core_running(lay);
     step("install");
     let lim = install_limit();
     let r = util::run_limited(c, None, lim);
-    drop(held);
     if r.code != 0 {
         let all = format!("{}{}", r.stdout, r.stderr);
         let last = util::redact(all.trim_end().lines().last().unwrap_or(""), &util::token(lay));
-        if r.timed_out {
-            return Err(format!("安装超时（{} 秒）：{last}", lim.as_secs()));
+        let what = if r.timed_out {
+            format!("安装超时（{} 秒）：{last}", lim.as_secs())
+        } else {
+            format!("安装失败：{last}")
+        };
+        // B1: a killed installer (the time limit kills its whole process group, customize.sh
+        // with it, so its `restore` never runs) or one that failed past its `service stop` can
+        // leave the core stopped. Still under the lock, start it again when it ran before, as
+        // NetProxy's failed update always runs restore_live_service (customize.sh :115-128,
+        // :278, :321) and reports service.restore_failed when it did not come back.
+        if was_running {
+            step("restore");
         }
-        return Err(format!("安装失败：{last}"));
+        let core = recover_core(was_running, &|| fetch::core_running(lay), &mut || start_core(lay, &holder));
+        drop(held);
+        log(lay, "upgrade", &format!("module install did not finish; {core}"));
+        return Err(format!("{what}；{core}"));
     }
+    drop(held);
     log(
         lay,
         "upgrade",
         &format!("module {} -> {} installed and applied (module list updates at reboot)", m.installed, m.latest),
     );
     Ok(applied_message(&m.latest))
+}
+
+/// After a failed or timed-out install: start the core again when it ran before the install and
+/// does not run now (`running` reads it, `start` runs `service start`), and say how the core is
+/// left, for the job's message the panel shows. (NetProxy customize.sh dfa0788
+/// restore_live_service :115-128: the service is started again only when it was stopped and the
+/// proxy ran before (PROXY_WAS_RUNNING, mode=resume), and counts as restored only once the daemon
+/// says it is ready; :278 / :321 log service.restore_failed otherwise.)
+fn recover_core(
+    was_running: bool,
+    running: &dyn Fn() -> bool,
+    start: &mut dyn FnMut() -> Result<(), String>,
+) -> String {
+    if !was_running {
+        return "核心升级前未运行，保持停止".into();
+    }
+    if running() {
+        return "核心仍在运行".into();
+    }
+    match start() {
+        Ok(()) if running() => "核心已恢复运行".into(),
+        Ok(()) => "核心未能恢复：已执行启动但核心没有运行，请在面板手动启动核心".into(),
+        Err(e) => format!("核心未能恢复（{e}），请在面板手动启动核心"),
+    }
+}
+
+/// `service start` under the state lock held by `holder` (this job or its parent), within the
+/// start limit. Tests put a stub in its place with CONCORDD_SERVICE_CMD, as util::run_service.
+fn start_core(lay: &Layout, holder: &str) -> Result<(), String> {
+    let mut c = match std::env::var_os("CONCORDD_SERVICE_CMD") {
+        Some(stub) => std::process::Command::new(stub),
+        None => {
+            let mut c = std::process::Command::new(util::self_exe(lay));
+            c.arg("service");
+            c
+        }
+    };
+    c.arg("start")
+        .env("CONCORD_DIR", &lay.dir)
+        .env("DIR", &lay.dir)
+        .env("CONCORD_CALLER", "concordd update module: restore");
+    if holder.is_empty() {
+        c.env_remove("CONCORD_LOCKED");
+    } else {
+        c.env("CONCORD_LOCKED", holder);
+    }
+    let o = util::run_limited(c, None, Limit::Start.dur());
+    if o.timed_out {
+        return Err(format!("启动超时（{} 秒）", Limit::Start.secs()));
+    }
+    if o.code != 0 {
+        let all = format!("{}{}", o.stdout, o.stderr);
+        let last = util::redact(all.trim_end().lines().last().unwrap_or(""), &util::token(lay));
+        return Err(format!("启动失败：{last}"));
+    }
+    Ok(())
 }
 
 /// What a finished install means on a running system (customize.sh + `concordd install`): the new
@@ -550,6 +629,38 @@ mod tests {
         fs::write(&t, b"not a zip").unwrap();
         assert!(!zip_has(&t, "module.prop"));
         let _ = fs::remove_file(&t);
+    }
+
+    #[test]
+    fn failed_install_restores_a_core_that_ran_before() {
+        use std::cell::Cell;
+        // B1 / NetProxy customize.sh restore_live_service :115-128: started again only when it
+        // ran before and is not running now; restored only when it runs afterwards
+        let starts = Cell::new(0);
+        let up = Cell::new(false);
+        let mut start_ok = || -> Result<(), String> {
+            starts.set(starts.get() + 1);
+            up.set(true);
+            Ok(())
+        };
+        // it did not run before: left stopped, no start
+        assert_eq!(recover_core(false, &|| up.get(), &mut start_ok), "核心升级前未运行，保持停止");
+        assert_eq!(starts.get(), 0);
+        // it still runs (the installer was killed before `service stop`): nothing to do
+        up.set(true);
+        assert_eq!(recover_core(true, &|| up.get(), &mut start_ok), "核心仍在运行");
+        assert_eq!(starts.get(), 0);
+        // it ran and was stopped: started once, and it runs again
+        up.set(false);
+        assert_eq!(recover_core(true, &|| up.get(), &mut start_ok), "核心已恢复运行");
+        assert_eq!(starts.get(), 1);
+        // the start succeeded but the core is not running: not reported as restored
+        let msg = recover_core(true, &|| false, &mut || -> Result<(), String> { Ok(()) });
+        assert!(msg.starts_with("核心未能恢复") && !msg.contains("已恢复运行"), "{msg}");
+        // the start failed (timed out): its reason is in the message
+        let msg =
+            recover_core(true, &|| false, &mut || -> Result<(), String> { Err("启动超时（120 秒）".into()) });
+        assert!(msg.contains("核心未能恢复") && msg.contains("启动超时（120 秒）"), "{msg}");
     }
 
     #[test]
