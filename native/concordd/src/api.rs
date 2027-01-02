@@ -464,6 +464,11 @@ fn unknown_undo(base: &str) -> Undo {
     Undo { message: format!("{base}；{e}，请检查或重启核心"), runtime: "unknown", runtime_error: e }
 }
 
+/// A2 (r12): an a=options switch (IPV6 / SNIFFER / SUB_DNS): absent, 0 or 1, nothing else
+fn options_bool(v: &str) -> bool {
+    matches!(v, "" | "0" | "1")
+}
+
 /// R1-3 (r12): a runtime recovery step cut off at [`Limit::Recover`]: said with its limit, and that
 /// nothing starts the core after it (the script and what it started were killed)
 fn recover_timeout(what: &str) -> String {
@@ -880,8 +885,9 @@ fn options(c: &Ctx) -> R {
         if !matches!(lv.as_str(), "silent" | "error" | "warning" | "info" | "debug" | "") {
             return Err(bad("bad log level"));
         }
-        // API-5: SUB_DNS (a settings.ini bool) was ignored when it was neither 0 nor 1
-        if !format!("{v6}{sn}{sd}").chars().all(|c| c == '0' || c == '1') || sd.len() > 1 {
+        // API-5: SUB_DNS (a settings.ini bool) was ignored when it was neither 0 nor 1. A2 (r12):
+        // each switch on its own is "", "0" or "1" (the joined check let IPV6=11 / SNIFFER=10 through)
+        if ![&v6, &sn, &sd].iter().all(|v| options_bool(v)) {
             return Err(bad("bad value"));
         }
         let body = format!(
@@ -1621,10 +1627,11 @@ mod tests {
         assert!(u.json().starts_with("\"restored\":true,\"runtime\":\"failed\",\"runtime_error\":"));
     }
 
-    // B2 (r12): the panel waits at least the daemon's worst case for each action whose handler
-    // takes the state lock, downloads and then runs `service apply` (panel/src/api.ts timeoutFor,
-    // BACKEND_WORST_SECS); the panel used to give up first (mode 165 s < 170 s, profile_add 300 s <
-    // 350 s, profile_update 300 / 420 s < 350 / 470 s, kitecn_update 210 s < 350 s)
+    // B2 / A1 / A3 (r12): the panel waits at least the daemon's worst case for each action that
+    // takes the state lock and runs scripts under their limits (panel/src/api.ts timeoutFor,
+    // BACKEND_WORST_SECS). The panel used to give up first: mode 165 s < 170 s, profile_add 300 s <
+    // 350 s, profile_update 300 / 420 s < 350 / 470 s, kitecn_update 210 s < 350 s, script with a
+    // url 270 s < 440 s, core op=stop 75 s < 80 s
     #[test]
     fn panel_waits_at_least_the_daemons_worst_case() {
         let ts = include_str!("../../../panel/src/api.ts");
@@ -1633,53 +1640,73 @@ mod tests {
             let l = ts.lines().find_map(|l| l.strip_prefix(pre.as_str())).unwrap_or_else(|| panic!("{name} missing"));
             l.trim_end_matches(';').trim().parse().unwrap_or_else(|_| panic!("{name}: {l}"))
         };
-        let (lock, apply, dl, all, margin) = (
-            num("LOCK_WAIT_SECS"),
-            num("APPLY_LIMIT_SECS"),
-            num("DOWNLOAD_LIMIT_SECS"),
-            num("UPDATE_ALL_LIMIT_SECS"),
-            num("WAIT_MARGIN_SECS"),
-        );
         // the panel's copies are the daemon's limits
-        assert_eq!(lock, LOCK_WAIT.as_secs());
-        assert_eq!(apply, Limit::Apply.secs());
-        assert_eq!(dl, Limit::Download.secs());
-        assert_eq!(all, Limit::UpdateAll.secs());
+        let consts = [
+            ("LOCK_WAIT_SECS", LOCK_WAIT.as_secs()),
+            ("APPLY_LIMIT_SECS", Limit::Apply.secs()),
+            ("RECOVER_LIMIT_SECS", Limit::Recover.secs()),
+            ("DOWNLOAD_LIMIT_SECS", Limit::Download.secs()),
+            ("UPDATE_ALL_LIMIT_SECS", Limit::UpdateAll.secs()),
+            ("START_LIMIT_SECS", Limit::Start.secs()),
+            ("STOP_LIMIT_SECS", Limit::Stop.secs()),
+            ("QUICK_LIMIT_SECS", Limit::Quick.secs()),
+        ];
+        for (n, v) in consts {
+            assert_eq!(num(n), v, "{n}");
+        }
+        let margin = num("WAIT_MARGIN_SECS");
         assert!(margin > 0);
-        // each action's wait is built from them, and is at least the daemon's worst case
+        // BACKEND_WORST_SECS.<action>: `A + 2 * B + C`, evaluated from the panel's own constants
+        let block = ts.split("export const BACKEND_WORST_SECS = {").nth(1).expect("BACKEND_WORST_SECS");
+        let block = block.split("} as const;").next().unwrap();
+        let eval = |action: &str| -> u64 {
+            let pre = format!("  {action}: ");
+            let e =
+                block.lines().find_map(|l| l.strip_prefix(pre.as_str())).unwrap_or_else(|| panic!("{action} missing"));
+            e.trim_end_matches(',')
+                .split('+')
+                .map(|t| {
+                    let t = t.trim();
+                    match t.split_once('*') {
+                        Some((k, n)) => k.trim().parse::<u64>().unwrap() * num(n.trim()),
+                        None => num(t),
+                    }
+                })
+                .sum()
+        };
+        // the daemon's worst case: the state lock, then each step at its limit
         let daemon = |steps: &[Limit]| LOCK_WAIT.as_secs() + steps.iter().map(|l| l.secs()).sum::<u64>();
-        for (action, formula, panel, worst) in [
-            ("mode", "LOCK_WAIT_SECS + APPLY_LIMIT_SECS", lock + apply, daemon(&[Limit::Apply])),
-            (
-                "profile_add",
-                "LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS",
-                lock + dl + apply,
-                daemon(&[Limit::Download, Limit::Apply]),
-            ),
-            (
-                "profile_update",
-                "LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS",
-                lock + dl + apply,
-                daemon(&[Limit::Download, Limit::Apply]),
-            ),
-            (
-                "profile_update_all",
-                "LOCK_WAIT_SECS + UPDATE_ALL_LIMIT_SECS + APPLY_LIMIT_SECS",
-                lock + all + apply,
-                daemon(&[Limit::UpdateAll, Limit::Apply]),
-            ),
-            (
-                "kitecn_update",
-                "LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS",
-                lock + dl + apply,
-                daemon(&[Limit::Download, Limit::Apply]),
-            ),
+        use Limit::*;
+        for (action, worst) in [
+            ("mode", daemon(&[Apply])),
+            ("profile_add", daemon(&[Download, Apply])),
+            ("profile_update", daemon(&[Download, Apply])),
+            ("profile_update_all", daemon(&[UpdateAll, Apply])),
+            // kitecn.rs update_now: the download, then its reload under Limit::Apply
+            ("kitecn_update", daemon(&[Download, Apply])),
+            // profile.rs put-script fetches the url (Limit::Download), then post_then_apply
+            ("script_url", daemon(&[Download, Apply, Recover])),
+            ("settings", daemon(&[Apply, Apply, Recover])),
+            ("profile_edit", daemon(&[Apply, Recover])),
+            ("core_stop", daemon(&[Stop, Quick])),
+            ("core_start", daemon(&[Start, Quick])),
         ] {
-            assert!(ts.contains(&format!("  {action}: {formula},")), "{action}: BACKEND_WORST_SECS formula");
+            let panel = eval(action) + margin;
+            assert!(panel >= worst, "{action}: panel waits {panel} s < daemon {worst} s");
             assert!(ts.contains(&format!("s(BACKEND_WORST_SECS.{action})")), "{action}: timeoutFor uses it");
-            assert!(panel + margin >= worst, "{action}: panel {} s < daemon {worst} s", panel + margin);
         }
         assert!(ts.contains("const s = (sec: number) => (sec + WAIT_MARGIN_SECS) * 1000;"));
+    }
+
+    // A2 (r12): every a=options switch on its own (IPV6=11 / SNIFFER=10 / a repeated key are refused)
+    #[test]
+    fn options_switches_are_single_bits() {
+        for ok in ["", "0", "1"] {
+            assert!(options_bool(ok), "{ok:?}");
+        }
+        for bad in ["11", "10", "2", "01", "1\n1", " 1", "true"] {
+            assert!(!options_bool(bad), "{bad:?}");
+        }
     }
 
     #[test]

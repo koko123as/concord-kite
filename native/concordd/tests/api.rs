@@ -679,6 +679,15 @@ esac
         // checked first (d6), both files put back when the apply does not keep it
         let (opts0, ini0) = (read(d.join("override/options")), read(&ini));
         a.post(&mut c, "options-bad-subdns", &q("a=options"), "LOG_LEVEL=info\nIPV6=0\nSNIFFER=1\nSUB_DNS=2");
+        // A2 (r12): each switch on its own is "", 0 or 1 (IPV6=11 / SNIFFER=10 went through the
+        // joined check before); nothing written
+        a.post(&mut c, "options-bad-v6-multi", &q("a=options"), "LOG_LEVEL=info\nIPV6=11\nSNIFFER=1");
+        a.post(&mut c, "options-bad-sniffer", &q("a=options"), "LOG_LEVEL=info\nIPV6=0\nSNIFFER=10");
+        c.check(
+            read(d.join("override/options")) == opts0,
+            "options: A2 multi-digit switches write nothing",
+            read(d.join("override/options")),
+        );
         write(&calls, "");
         write(t.join("check.fail"), "");
         a.post(&mut c, "options-check-fail", &q("a=options"), "LOG_LEVEL=warning\nIPV6=0\nSNIFFER=1");

@@ -63,6 +63,12 @@ export const LOCK_WAIT_SECS = 20;
 export const DOWNLOAD_LIMIT_SECS = 180;
 /** util.rs Limit::UpdateAll (`profile update-all`) */
 export const UPDATE_ALL_LIMIT_SECS = 300;
+/** util.rs Limit::Start (`service start` / `restart`) */
+export const START_LIMIT_SECS = 120;
+/** util.rs Limit::Stop (`service stop`) */
+export const STOP_LIMIT_SECS = 45;
+/** util.rs Limit::Quick (`service status` after a core op) */
+export const QUICK_LIMIT_SECS = 15;
 /** what the panel waits on top of the daemon's worst case */
 export const WAIT_MARGIN_SECS = 30;
 
@@ -76,6 +82,16 @@ export const BACKEND_WORST_SECS = {
   profile_update: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS,
   profile_update_all: LOCK_WAIT_SECS + UPDATE_ALL_LIMIT_SECS + APPLY_LIMIT_SECS,
   kitecn_update: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS,
+  // A1 (r12): a script saved with a remote address on the current profile: the script's download
+  // (profile.rs put-script, Limit::Download), the apply, the transaction's recovery
+  script_url: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
+  // the candidate check (APPLY), the apply, the recovery (R1-3)
+  settings: LOCK_WAIT_SECS + 2 * APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
+  // a profile edit of the current profile (yaml / rules / script without url) and the other POSTs
+  profile_edit: LOCK_WAIT_SECS + APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
+  // A3 (r12): core op=stop / start / restart, then `service status` when the core is gone
+  core_stop: LOCK_WAIT_SECS + STOP_LIMIT_SECS + QUICK_LIMIT_SECS,
+  core_start: LOCK_WAIT_SECS + START_LIMIT_SECS + QUICK_LIMIT_SECS,
 } as const;
 
 export function timeoutFor(a: string, q: Query = {}, post = false): number {
@@ -96,17 +112,21 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
     case 'kitecn_update':
       return s(BACKEND_WORST_SECS.kitecn_update);
     case 'core':
-      return q.op === 'stop' ? s(45) : s(120 + 15);
+      return q.op === 'stop' ? s(BACKEND_WORST_SECS.core_stop) : s(BACKEND_WORST_SECS.core_start);
     case 'settings':
     case 'options':
       // R1-3 (r12): the candidate check (APPLY), the apply, and the recovery when it failed
-      return post ? s(2 * APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS) : 20000;
+      return post ? s(BACKEND_WORST_SECS.settings) : 20000;
+    case 'script':
+      // A1 (r12): with a remote address the script is downloaded first
+      if (post && q.url) return s(BACKEND_WORST_SECS.script_url);
+      return post ? s(BACKEND_WORST_SECS.profile_edit) : 20000;
     case 'groupicon':
       return s(20);
     default:
       // profile_set / select / delete / yaml / rules / script / apply / revisions (a profile edit
       // of the current profile is a transaction too: its recovery after the apply)
-      return post ? s(APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS) : 20000;
+      return post ? s(BACKEND_WORST_SECS.profile_edit) : 20000;
   }
 }
 

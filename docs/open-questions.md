@@ -531,6 +531,11 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   - B2：mode / profile_add / profile_update（单个、全部）/ kitecn_update 的面板等待由 `BACKEND_WORST_SECS`（锁等待 20 s + 下载
     180 s 或 update-all 300 s + APPLY 150 s）+ 30 s 推出：200 / 380 / 380 / 500 / 380 s（原来 165 / 300 / 300 / 420 / 210 s，都短于后台最坏耗时）；
     `api.rs` `panel_waits_at_least_the_daemons_worst_case` 断言面板常量与 Rust 上限一致、公式在用、等待 ≥ 后台最坏耗时。
+  - A1 / A3：`script` POST 带远程地址（当前配置）= 锁 20 + 下载 180 + APPLY 150 + RECOVER 90 = 440 s（原来 270 s）；`core` op=stop =
+    锁 20 + STOP 45 + QUICK 15 = 80 s（原来 75 s），start/restart = 20 + 120 + 15；settings/options 与其余配置编辑 POST 也计入锁等待。
+    全部进 `BACKEND_WORST_SECS`，测试逐项从面板常量求值并与 Rust 上限比较。
+- A2（r12）：`a=options` 的 IPV6 / SNIFFER / SUB_DNS 各自只收 ""、"0"、"1"（`api.rs` `options_bool`）；原来三者拼起来查每个字符，
+  `IPV6=11`、`SNIFFER=10` 能写进 override/options。单测 `options_switches_are_single_bits`，金样 `options-bad-v6-multi`、`options-bad-sniffer`（400 bad value，文件不变）。
 - NetProxy 引用（dfa0788 `src/netproxyd/internal/host/`）：`lifecycle.go`:23-24 `serviceReadyTimeout` 30 s / `serviceStopTimeout` 10 s；
   `config_transaction.go`:337-340 `rollbackConfigApply` 用 `context.WithTimeout(..., 2*serviceReadyTimeout+2*serviceStopTimeout+10*time.Second)`，
   「旧实例已受影响后，调用方取消也不能跳过有界恢复」；`lifecycle_process.go`:134-157 `terminateService`。
