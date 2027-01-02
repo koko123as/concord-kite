@@ -25,7 +25,7 @@
 //!   (`Pending::switch`, fix14 #6).
 //! - SSIDs are masked in the log (status shows them to the panel, which needs them for the lists).
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::mode::{self, State};
 use crate::settings::Ini;
@@ -234,12 +234,23 @@ pub fn wake() {
     }
 }
 
-fn drain(fd: i32) {
+/// Read everything queued on an event socket. false: the socket broke (an error other than
+/// "nothing more" / a dropped-events overflow / an interrupt), so it is resubscribed (bughunt2 #3).
+fn drain(fd: i32) -> bool {
     let mut b = [0u8; 16384];
     loop {
         let n = unsafe { libc::recv(fd, b.as_mut_ptr() as *mut libc::c_void, b.len(), libc::MSG_DONTWAIT) };
-        if n <= 0 {
-            break;
+        if n > 0 {
+            continue;
+        }
+        if n == 0 {
+            return true;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            // ENOBUFS: the kernel dropped events; the pass that follows looks at the network anyway
+            Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK || e == libc::ENOBUFS => return true,
+            _ => return false,
         }
     }
 }
@@ -281,6 +292,163 @@ pub fn retry_delay(attempt: u32) -> Duration {
         d *= 2;
     }
     d.min(RETRY_MAX)
+}
+
+// ------------------------------------------------------------------ event subscriptions (bughunt2 #3)
+
+/// The first wait before subscribing again: NetProxy dfa0788 worker/network.go:195
+/// (`runNetworkEventSource`, `retry := time.Second`)
+pub const SUB_RETRY_FIRST: Duration = Duration::from_secs(1);
+/// The longest wait, and how long a subscription must have lived for the wait to start over at
+/// [`SUB_RETRY_FIRST`]: NetProxy worker/network.go:16 `networkEventRetryInterval`, :207-216
+pub const SUB_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// When an event socket is next subscribed: NetProxy worker/network.go:194-219
+/// `runNetworkEventSource` (1 s, doubled per failure, capped at 30 s; back to 1 s once a
+/// subscription had lived 30 s).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resub {
+    delay: Duration,
+    /// Some: subscribed since then
+    up_since: Option<Instant>,
+    /// down: the next attempt is due then
+    due: Instant,
+}
+
+impl Resub {
+    /// Not subscribed yet; the first attempt is due now
+    pub fn new(now: Instant) -> Resub {
+        Resub { delay: SUB_RETRY_FIRST, up_since: None, due: now }
+    }
+    /// An attempt succeeded
+    pub fn up(&mut self, now: Instant) {
+        self.up_since = Some(now);
+    }
+    /// An attempt failed, or a live subscription broke: the next attempt waits
+    pub fn failed(&mut self, now: Instant) {
+        if let Some(t) = self.up_since.take() {
+            if now.saturating_duration_since(t) >= SUB_RETRY_MAX {
+                self.delay = SUB_RETRY_FIRST;
+            }
+        }
+        self.due = now + self.delay;
+        self.delay = (self.delay * 2).min(SUB_RETRY_MAX);
+    }
+    pub fn is_up(&self) -> bool {
+        self.up_since.is_some()
+    }
+    /// Down and the next attempt is due
+    pub fn is_due(&self, now: Instant) -> bool {
+        self.up_since.is_none() && now >= self.due
+    }
+    /// ms until the next attempt (None: subscribed, nothing to retry)
+    pub fn due_ms(&self, now: Instant) -> Option<i32> {
+        if self.up_since.is_some() {
+            return None;
+        }
+        Some(ms_until(now, self.due))
+    }
+}
+
+fn ms_until(now: Instant, at: Instant) -> i32 {
+    let d = at.saturating_duration_since(now);
+    // round up so the poll does not wake a hair early and spin
+    i32::try_from((d.as_micros() + 999) / 1000).unwrap_or(i32::MAX)
+}
+
+/// The sooner of poll timeouts (-1: no timeout)
+pub fn sooner(a: i32, b: Option<i32>) -> i32 {
+    match b {
+        None => a,
+        Some(b) if a < 0 => b,
+        Some(b) => a.min(b),
+    }
+}
+
+/// One event socket the thread keeps open while the policy is on (rtnetlink or nl80211's mlme)
+pub struct Sub {
+    name: &'static str,
+    open: fn() -> Option<i32>,
+    fd: Option<i32>,
+    back: Resub,
+    /// the current failure streak was logged
+    warned: bool,
+}
+
+impl Sub {
+    pub fn new(name: &'static str, open: fn() -> Option<i32>, now: Instant) -> Sub {
+        Sub { name, open, fd: None, back: Resub::new(now), warned: false }
+    }
+    /// the fd to poll (-1: none)
+    pub fn fd(&self) -> i32 {
+        self.fd.unwrap_or(-1)
+    }
+    /// Subscribe when down and due. true: a subscription was made now (the caller looks at the
+    /// network once more, as NetProxy's source notifies right after subscribing:
+    /// worker/network_events_unix.go:100).
+    pub fn ensure(&mut self, now: Instant, log: &mut dyn FnMut(&str)) -> bool {
+        if self.fd.is_some() || !self.back.is_due(now) {
+            return false;
+        }
+        match (self.open)() {
+            Some(fd) => {
+                self.fd = Some(fd);
+                self.back.up(now);
+                if self.warned {
+                    log(&format!("订阅 {} 已恢复", self.name));
+                }
+                self.warned = false;
+                true
+            }
+            None => {
+                self.back.failed(now);
+                if !self.warned {
+                    log(&format!("订阅 {} 失败，按退避重试（1 秒起，最长 30 秒）", self.name));
+                }
+                self.warned = true;
+                false
+            }
+        }
+    }
+    /// The socket broke: close it, subscribe again after the backoff
+    pub fn broke(&mut self, now: Instant, log: &mut dyn FnMut(&str)) {
+        self.close_fd();
+        self.back.failed(now);
+        if !self.warned {
+            log(&format!("{} 事件订阅中断，按退避重新订阅", self.name));
+        }
+        self.warned = true;
+    }
+    /// The policy went off: close and start over next time it is on
+    pub fn reset(&mut self, now: Instant) {
+        self.close_fd();
+        self.back = Resub::new(now);
+        self.warned = false;
+    }
+    pub fn due_ms(&self, now: Instant) -> Option<i32> {
+        self.back.due_ms(now)
+    }
+    fn close_fd(&mut self) {
+        if let Some(fd) = self.fd.take() {
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
+impl Drop for Sub {
+    fn drop(&mut self) {
+        self.close_fd();
+    }
+}
+
+/// One round's opening while the policy is on: subscribe first, then judge (bughunt2 #3;
+/// NetProxy worker/network.go:103-107 starts the event source before the first evaluation at
+/// :154), so a change between the look and the subscription is not lost.
+pub fn open_then_pass(subs: &mut [Sub], now: Instant, log: &mut dyn FnMut(&str), pass: &mut dyn FnMut()) {
+    for s in subs.iter_mut() {
+        s.ensure(now, log);
+    }
+    pass();
 }
 
 /// How a pass ended (fix14 #6: a busy lock is not a failed switch)
@@ -423,18 +591,35 @@ pub fn start(p: std::sync::Arc<Paths>) {
     let _ = WAKE_FD.set(efd);
     std::thread::spawn(move || {
         let mut pend = Pending::default();
-        let pass = |pend: &mut Pending| {
+        // when the pending decision's retry is due (None: nothing pending)
+        let mut retry_at: Option<Instant> = None;
+        let pass = |pend: &mut Pending, retry_at: &mut Option<Instant>| {
             let o = evaluate(&p, pend.first, pend.switch);
             pend.done(o);
+            *retry_at = None;
             if o != Outcome::Settled {
-                let d = retry_delay(pend.attempt).as_secs();
-                crate::util::log(&p, "wifi-policy", &format!("本次判定未完成，{d} 秒后重试（第 {} 次）", pend.attempt));
+                let d = retry_delay(pend.attempt);
+                *retry_at = Some(Instant::now() + d);
+                crate::util::log(
+                    &p,
+                    "wifi-policy",
+                    &format!("本次判定未完成，{} 秒后重试（第 {} 次）", d.as_secs(), pend.attempt),
+                );
             }
         };
+        let lp = p.clone();
+        let mut log = move |m: &str| crate::util::log(&lp, "wifi-policy", m);
+        // the event sockets outlive a wake while the policy stays on (bughunt2 #3): they are not
+        // torn down and rebuilt around every pass
+        let now = Instant::now();
+        let mut subs = [Sub::new("rtnetlink", rtnl::events, now), Sub::new("nl80211", nl80211::mlme_events, now)];
         loop {
-            pass(&mut pend);
             let ini = Ini::load(&p.settings_ini());
             if !mode::policy_on(&ini) {
+                for s in subs.iter_mut() {
+                    s.reset(Instant::now());
+                }
+                pass(&mut pend, &mut retry_at);
                 // off: nothing to listen to until the settings change (or a pending retry is due)
                 if pend.attempt == 0 {
                     while !wait(&[efd], -1)[0] {}
@@ -444,39 +629,51 @@ pub fn start(p: std::sync::Arc<Paths>) {
                 }
                 continue;
             }
-            let rt = rtnl::events();
-            let nl = nl80211::mlme_events();
-            if rt.is_none() {
-                crate::util::log(&p, "wifi-policy", "订阅 rtnetlink 失败，网络变化不会被察觉（设置变化时仍会判定）");
-            }
-            let fds = [efd, rt.unwrap_or(-1), nl.unwrap_or(-1)];
+            open_then_pass(&mut subs, Instant::now(), &mut log, &mut || pass(&mut pend, &mut retry_at));
             loop {
-                let r = wait(&fds, pend.poll_ms());
+                let now = Instant::now();
+                let mut ms = retry_at.map_or(-1, |t| ms_until(now, t));
+                for s in &subs {
+                    ms = sooner(ms, s.due_ms(now));
+                }
+                let fds = [efd, subs[0].fd(), subs[1].fd()];
+                let r = wait(&fds, ms);
                 if r[0] {
                     read_wake(efd);
                     break;
                 }
+                let mut look = false;
                 if r[1] || r[2] {
                     // let a burst of events settle (a connect is link + address + route + rule)
                     loop {
-                        for &fd in &fds[1..] {
-                            if fd >= 0 {
-                                drain(fd);
+                        let now = Instant::now();
+                        for s in subs.iter_mut() {
+                            if s.fd() >= 0 && !drain(s.fd()) {
+                                s.broke(now, &mut log);
                             }
                         }
-                        let more = wait(&fds[1..], 800);
-                        if !more.iter().any(|x| *x) {
+                        let ev = [subs[0].fd(), subs[1].fd()];
+                        if ev.iter().all(|&fd| fd < 0) || !wait(&ev, 800).iter().any(|x| *x) {
                             break;
                         }
                     }
-                    pass(&mut pend);
-                } else if pend.attempt > 0 {
-                    // the poll timed out with a decision pending: retry it
-                    pass(&mut pend);
+                    look = true;
                 }
-            }
-            for fd in [rt, nl].into_iter().flatten() {
-                unsafe { libc::close(fd) };
+                // a socket down and due: subscribe again; a new subscription looks once more,
+                // since what changed while it was down was not heard
+                let now = Instant::now();
+                for s in subs.iter_mut() {
+                    if s.ensure(now, &mut log) {
+                        look = true;
+                    }
+                }
+                // the pending decision's retry is due
+                if matches!(retry_at, Some(t) if Instant::now() >= t) {
+                    look = true;
+                }
+                if look {
+                    pass(&mut pend, &mut retry_at);
+                }
             }
         }
     });
@@ -1379,6 +1576,102 @@ mod tests {
             (6, 1024u32.to_ne_bytes().to_vec()),
         ];
         assert_eq!(rtnl::route_of(&h, &a), route(1021, 20, 1024));
+    }
+
+    #[test]
+    fn subscription_backoff_like_netproxy() {
+        // bughunt2 #3: NetProxy worker/network.go:194-219 — 1 s doubling to 30 s; back to 1 s
+        // once a subscription had lived 30 s
+        let t0 = Instant::now();
+        let mut r = Resub::new(t0);
+        assert!(r.is_due(t0));
+        assert_eq!(r.due_ms(t0), Some(0));
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            r.failed(t0);
+            waits.push(r.due_ms(t0).unwrap());
+        }
+        assert_eq!(waits, [1000, 2000, 4000, 8000, 16000, 30000, 30000]);
+        assert!(!r.is_due(t0));
+        assert!(r.is_due(t0 + Duration::from_secs(30)));
+        // up only briefly: the backoff keeps growing from where it was
+        r.up(t0);
+        assert!(r.is_up() && !r.is_due(t0 + Duration::from_secs(99)));
+        assert_eq!(r.due_ms(t0), None);
+        r.failed(t0 + Duration::from_secs(5));
+        assert_eq!(r.due_ms(t0 + Duration::from_secs(5)), Some(30000));
+        // up for 30 s: starts over at 1 s
+        let t1 = t0 + Duration::from_secs(100);
+        r.up(t1);
+        r.failed(t1 + SUB_RETRY_MAX);
+        assert_eq!(r.due_ms(t1 + SUB_RETRY_MAX), Some(1000));
+        // the poll takes the sooner timeout; -1 is none
+        assert_eq!(sooner(-1, None), -1);
+        assert_eq!(sooner(-1, Some(1000)), 1000);
+        assert_eq!(sooner(60_000, Some(1000)), 1000);
+        assert_eq!(sooner(500, Some(1000)), 500);
+        assert_eq!(sooner(500, None), 500);
+    }
+
+    #[test]
+    fn subscribe_before_judging_and_retry_a_failed_subscription() {
+        // bughunt2 #3: the socket is opened before the pass (NetProxy network.go:103-107 then
+        // :154); a failed subscription is retried after the backoff, logged once per streak, and a
+        // new subscription asks for one more look
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        static ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        static FAILS_LEFT: AtomicUsize = AtomicUsize::new(2);
+        fn open_ok() -> Option<i32> {
+            ORDER.lock().unwrap().push("open");
+            let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+            (fd >= 0).then_some(fd)
+        }
+        fn open_flaky() -> Option<i32> {
+            if FAILS_LEFT.load(Ordering::SeqCst) > 0 {
+                FAILS_LEFT.fetch_sub(1, Ordering::SeqCst);
+                return None;
+            }
+            let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+            (fd >= 0).then_some(fd)
+        }
+        let t0 = Instant::now();
+        let mut logs: Vec<String> = Vec::new();
+        let mut log = |m: &str| logs.push(m.to_string());
+
+        let mut subs = [Sub::new("rtnetlink", open_ok, t0)];
+        open_then_pass(&mut subs, t0, &mut log, &mut || ORDER.lock().unwrap().push("pass"));
+        assert_eq!(*ORDER.lock().unwrap(), ["open", "pass"]);
+        assert!(subs[0].fd() >= 0);
+        // already up: a later round does not reopen it
+        open_then_pass(&mut subs, t0, &mut log, &mut || ORDER.lock().unwrap().push("pass"));
+        assert_eq!(*ORDER.lock().unwrap(), ["open", "pass", "pass"]);
+
+        let mut s = Sub::new("nl80211", open_flaky, t0);
+        assert!(!s.ensure(t0, &mut log));
+        assert_eq!((s.fd(), s.due_ms(t0)), (-1, Some(1000)));
+        // not due yet: no attempt
+        assert!(!s.ensure(t0 + Duration::from_millis(500), &mut log));
+        assert_eq!(FAILS_LEFT.load(Ordering::SeqCst), 1);
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(!s.ensure(t1, &mut log));
+        assert_eq!(s.due_ms(t1), Some(2000));
+        let t2 = t1 + Duration::from_secs(2);
+        assert!(s.ensure(t2, &mut log), "the subscription made now asks for a look");
+        assert!(s.fd() >= 0 && s.due_ms(t2).is_none());
+        // a broken socket: closed, subscribed again after the backoff
+        s.broke(t2, &mut log);
+        assert_eq!((s.fd(), s.due_ms(t2)), (-1, Some(4000)));
+        assert!(s.ensure(t2 + Duration::from_secs(4), &mut log));
+        // policy off: closed, and the next on starts over now
+        s.reset(t2);
+        assert_eq!((s.fd(), s.due_ms(t2)), (-1, Some(0)));
+        drop(log);
+        assert_eq!(logs.len(), 4, "{logs:?}");
+        assert!(logs[0].contains("nl80211") && logs[0].contains("失败"));
+        assert!(logs[1].contains("已恢复"));
+        assert!(logs[2].contains("中断"));
+        assert!(logs[3].contains("已恢复"));
     }
 
     #[test]
