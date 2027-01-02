@@ -117,7 +117,7 @@ export function Access() {
       return !qq || a.p.toLowerCase().includes(qq);
     });
     // selected packages that are not installed (any more) stay visible so they can be removed
-    for (const p of curPkgs) if (!seen.has(p) && (!qq || p.includes(qq))) (seen.add(p), l.push({ p, u: -1, s: 0 }));
+    for (const p of curPkgs) if (!seen.has(p) && (!qq || p.toLowerCase().includes(qq))) (seen.add(p), l.push({ p, u: -1, s: 0 }));
     const name = (a: AppEntry) => a.p;
     return l.sort((a, b) => (sort === 'selected' ? Number(curPkgs.has(b.p)) - Number(curPkgs.has(a.p)) : 0) || name(a).localeCompare(name(b)));
   }, [apps, q, showSys, cur, curPkgs, sort, mode]);
