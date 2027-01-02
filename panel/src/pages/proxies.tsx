@@ -111,12 +111,15 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
       if (same()) delays.set(n, r?.delay || 0);
     } catch (e) {
       if (!same()) return; // another core: not this one's result (A5R-2)
-      // the core answers 504/408 (or "Timeout") for a node that did not answer in time: that is
-      // the result. Anything else (core gone, unknown node) is an error, said as one.
+      // the core answers 504/408 (or "Timeout") for a node that did not answer in time and 503
+      // "An error occurred in the delay test" for one whose test failed (concord routes.rs delay:
+      // -1 → 504, any other failure → 503): both are the result, shown on the node (r14 A5R-5,
+      // NetProxy PolicyViewModel.kt:63-69: a member's failure is its latency label; only a failed
+      // request is a notice, 284-289). Anything else (core gone, unknown node) is an error.
       const st = e instanceof CoreError ? e.status : 0;
       const m = e instanceof Error ? e.message : String(e);
       delays.set(n, 0);
-      if (st !== 504 && st !== 408 && !/timeout/i.test(m)) toast(`${n} 测试失败：${m}`, 'error');
+      if (st !== 504 && st !== 408 && st !== 503 && !/timeout/i.test(m)) toast(`${n} 测试失败：${m}`, 'error');
     } finally {
       if (same()) testing.delete(`p:${n}`);
       rerender();
