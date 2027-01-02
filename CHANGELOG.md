@@ -1,5 +1,13 @@
 # Changelog
 
+## 未发布
+
+- 修复（DP-1）：Android/Linux 上切网（Wi-Fi ↔ 移动数据、换 Wi-Fi、飞行模式）后核心从不重置网络：旧连接不关、DNS 缓存不清、
+  QUIC 类节点会话不重置，eBPF 入站的 `interface_updated`（generation、UDP NAT purge、reply socket、cgroup reset）和
+  `local.fake6` 的切网重算也从不执行。现在 kite-ebpf listener 的默认接口监视器（提到 listener 级，TC 接口监视器共用同一对）
+  在默认接口真的变化时调用 `EngineHooks::reset_network`（sing-box e04d310 route/network.go:720-735）；启动首检、默认接口不变、
+  默认路由消失时不调。不改核心补丁。
+
 ## r12（2027-01-02）
 
 > 模块版本 v0.1.4（versionCode 1002）。本版经 CI 验证（含 build 与模拟器集成测试），尚未真机验证；真机点按清单见 `docs/device-check.md`。

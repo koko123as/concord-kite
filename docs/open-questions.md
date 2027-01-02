@@ -808,3 +808,37 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - 决定（r12 bughunt B3，APK 读取上限）：`Zip::read` 先按中央目录声明的大小判断再分配：stored 条目要求压缩前后大小相同且 ≤ 上限，deflate 条目压缩后与解压后都 ≤ 上限（原来放行到 4×上限+1 KiB）；resources.arsc 上限 64 MiB→16 MiB（`apk::ARSC_MAX`），超出即无图标（写 `.none`，面板显示占位）。单测 apk.rs entry_sizes_bounded_before_reading / oversized_resource_table_means_no_icon。
 - 引用：NetProxy 不解析 APK，由 PackageManager 出图，daemon 只收 ≤256 KiB 的图标（httpapi/apps.go:93-137 readAppIcon，:109）。
 - 理由：两个 APP_ICONS 槽同时读大 APK 时，原上限可分配数百 MiB，concordd 受 OOM 保护，内存压力转给前台应用；16 MiB 覆盖常见应用，超出者退化为占位（有意与 NetProxy 不同：NetProxy 没有这一步）。
+## DP-1（ck33 数据面审计）：切网时谁调用 `Engine::reset_network`：已定（listener 的默认接口监视器）
+
+- 现象（确认，按代码）：核心只在控制 API `network.update`（`interface_changed=true`）里 reset；Linux/Android 上核心自带的
+  网络监视只移 epoch；本仓库此前没有任何 `reset_network()` 调用，所以切网后核心不关旧连接、不清 DNS、不重置出站会话，
+  `subscribe_network_change` 的订阅方（ext interfaces 的 `interface_updated`、fake6）从不执行。
+- 决定：ext 新增 `network_reset`：listener 级的一对网络监视器 / 默认接口监视器（`StartState::listener_network`，TC 接口监视器
+  改为注册在同一对上，不再各建一对），inbound 全部起好后（含 fake6）在默认接口监视器上挂 reset 回调，默认接口真的变化时调
+  `deps.engine.reset_network()`（通用扩展点，补丁 0001 已有，不改核心补丁）；listener 关闭时先摘回调再关这对监视器。
+  - 启动首检不 reset（包括首检失败、之后才拿到结果的那次）；A→A 不 reset（监视器只在变化时回调）；默认路由消失（None）不 reset，
+    之后出现的默认接口算一次变化（A→无→B、A→无→A 各 reset 一次）。
+- sing-box 引用（确认，e04d310）：route/network.go:132-153（Linux/Android 默认建 NetworkUpdateMonitor + DefaultInterfaceMonitor）、
+  :201-206（`interfaceMonitor.RegisterCallback(r.notifyInterfaceUpdate)`）、:638-646（置 `networkResetPending`，started 后才分发）、
+  :673-677（无默认接口时 "missing default interface" 返回、不 reset）、:720-735（更新默认接口后 `ResetNetwork`）、
+  :584-611（`ResetNetwork` → inbound `InterfaceUpdated` → `router.ResetNetwork`）。NetProxy dfa0788 用的就是这个 sing-box。
+- 与上游的差别（决定 + 理由）：sing-box 的首检也置 `networkResetPending`，:257-259 启动时分发，于是 box 启动时 reset 一次；
+  那时还没有连接，等于空操作。kite-ebpf listener 是在运行中的核心里起的，每次应用配置都会重建，照搬会在每次改配置时关掉所有
+  连接，所以首检不 reset。reset 按 `tokio::runtime::Handle::try_current` 在 listener 启动时所在的运行时里执行（监视器回调在
+  自己的计时线程上）。gen 只产生一个 `type: ebpf` listener（gen.rs 丢弃 profile 自带的），故每次切网只 reset 一次（推断：
+  手写多个 ebpf listener 会各自 reset，后果只是多关一次连接）。
+- 顺带（推断）：E4「监视器启停窗口外的切网」在 listener 内不再出现——reset 只由这个 listener 自己在起好之后发起。
+- 单测：`ext/src/network_reset.rs` 四个（启动首检/A→A/A→B、首检迟到、无默认路由、关闭后不调），reset 以计数闭包代替
+  `EngineHooks::reset_network`。经核心事件总线到订阅方的测试见下文「r13 接口修复 / ① DP-1 合入」。
+- 2027-01-02 静态审查补丁（问题 8、9）：
+  - 问题 8（确认，按代码）：`NetworkReset::arm` 与 `TcInterfaceMonitor::start` 原先先读 `default_interface()` 再 `register`，
+    两步之间的默认接口变化两边都收不到（reset 会把之后第一次真变化当成启动首检、TC 环停在旧默认接口）。改为先 register 再读：
+    reset 在 gate 锁内 register + 读基线，与基线相同的那次回调在 `ResetGate::on_default` 里丢掉；TC 监视器先注册、再读、再
+    `activate`（未激活时回调只记名字不通知，`start` 末尾的 `notify_update` 补一轮）。参照 NetProxy dfa0788
+    `src/netproxyd/internal/worker/network_events_unix.go:89-101`（先订阅 netlink 再首次 `notify()` 读状态）、`network.go:232`（指纹相同跳过）。
+  - 问题 9（确认，按代码）：回调在 gate 锁外调 reset，`disarm` 返回后仍可能 reset。改为 reset 在 gate 锁内执行，`disarm`
+    在同一把锁上关 gate，因此会等正在跑的 reset 结束，之后不再 reset。参照 NetProxy `network.go:143-151`（取消后
+    `evaluationWait.Wait()` 等在跑的评估结束）。等待上限是一次 `Engine::reset_network`（推断：concord 7305c41
+    `crates/engine/src/engine.rs:566-574` 只关连接、清 DNS、重置出站会话，不关 listener、不等本 listener，不会反向等 disarm）。
+  - 单测：`network_reset.rs` `dp1_p8_change_during_arm_is_not_lost`、`dp1_p8_gate_drops_the_baseline_repeat`、
+    `dp1_p9_disarm_waits_for_a_running_reset`；`interfaces.rs` `p8_tc_monitor_keeps_a_change_made_while_attaching`。

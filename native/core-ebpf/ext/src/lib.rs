@@ -26,6 +26,7 @@ pub mod fakeip_icmp_route;
 pub mod interfaces;
 pub mod listener;
 pub mod local_udp_nat;
+pub mod network_reset;
 pub mod process_owner;
 pub mod shared_rewrite;
 pub mod shared_rewrite_prod;
