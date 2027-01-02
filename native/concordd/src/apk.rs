@@ -266,9 +266,22 @@ impl Zip {
     }
 
     /// One entry's bytes (stored or deflate), None when missing, broken or over `max`.
+    ///
+    /// r12 bughunt B3: nothing over `max` is allocated. A stored entry must say the same size
+    /// before and after (csize == usize) and be at most `max`; a deflate entry's compressed data
+    /// is at most `max` too (it used to be let through up to 4 x max + 1 KiB, 256 MiB for the
+    /// 64 MiB resources.arsc, read whole into memory before inflating). NetProxy reads no APK:
+    /// PackageManager draws the icon and the daemon takes at most 256 KiB of it
+    /// (httpapi/apps.go readAppIcon).
     pub fn read(&self, name: &str, max: usize) -> Option<Vec<u8>> {
         let (_, e) = self.entries.iter().find(|(n, _)| n == name)?;
-        if e.usize_ as usize > max || e.csize > (max as u64) * 4 + 1024 {
+        let max = max as u64;
+        let fits = match e.method {
+            0 => e.csize == e.usize_ && e.usize_ <= max,
+            8 => e.csize <= max && e.usize_ <= max,
+            _ => false,
+        };
+        if !fits {
             return None;
         }
         let mut h = [0u8; 30];
@@ -602,6 +615,10 @@ fn best_bitmap(z: &Zip, t: &Table, id: u32, depth: u32) -> Option<String> {
 /// takes at most 256 KiB, httpapi/apps.go readAppIcon)
 pub const ICON_MAX: usize = 512 << 10;
 
+/// Largest resources.arsc read for an icon (r12 bughunt B3: was 64 MiB, with two reads at once).
+/// An APK whose table is larger gets no icon (the panel's placeholder, remembered as `.none`).
+pub const ARSC_MAX: usize = 16 << 20;
+
 /// Launcher icon bytes of an APK (PNG / WebP / JPEG, at most ICON_MAX), None when it has none
 /// the panel can show.
 pub fn icon(apk: &Path) -> Option<Vec<u8>> {
@@ -609,7 +626,7 @@ pub fn icon(apk: &Path) -> Option<Vec<u8>> {
     let man = z.read("AndroidManifest.xml", 8 << 20)?;
     let els = axml(&man)?;
     let app = els.into_iter().find(|e| e.name == "application")?;
-    let t = z.read("resources.arsc", 64 << 20).and_then(Table::parse)?;
+    let t = z.read("resources.arsc", ARSC_MAX).and_then(Table::parse)?;
     for id in [ATTR_ICON, ATTR_ROUND_ICON] {
         let Some((v, _)) = app.attr(id, if id == ATTR_ICON { "icon" } else { "roundIcon" }) else { continue };
         if v.kind != T_REF {
@@ -638,5 +655,91 @@ mod tests {
         assert_eq!(inflate(&s, 1000).unwrap(), b"abc");
         assert!(inflate(&d, 5).is_err());
         assert!(inflate(&[0xff, 0xff], 100).is_err());
+    }
+
+    /// A zip of (name, method, data as stored, size after unpacking as the central directory says)
+    fn zip_raw(entries: &[(&str, u16, &[u8], u32)]) -> Vec<u8> {
+        let (mut out, mut cd) = (Vec::new(), Vec::new());
+        for (name, method, data, usize_) in entries {
+            let off = out.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&[20, 0, 0, 0]);
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&[0; 8]); // time, date, crc
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&usize_.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&[20, 0, 20, 0, 0, 0]);
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&[0; 8]);
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&usize_.to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&[0; 12]); // extra, comment, disk, attributes
+            cd.extend_from_slice(&off.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_off = out.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    #[test]
+    fn entry_sizes_bounded_before_reading() {
+        // r12 bughunt B3: stored entries need csize == usize <= max, deflate entries csize <= max
+        let d = std::env::temp_dir().join(format!("concordd-apk-b3-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        let f = d.join("t.apk");
+        // "abc" as one stored deflate block: 8 bytes packed, 3 unpacked
+        let abc = [0x01, 0x03, 0x00, 0xfc, 0xff, b'a', b'b', b'c'];
+        std::fs::write(
+            &f,
+            zip_raw(&[
+                ("s", 0, &b"hello"[..], 5),
+                ("lie", 0, &b"hello"[..], 3),
+                ("big", 0, &b"hello"[..], u32::MAX),
+                ("d", 8, &abc[..], 3),
+                ("odd", 7, &b"hello"[..], 5),
+            ]),
+        )
+        .unwrap();
+        let z = Zip::open(&f).expect("zip");
+        assert_eq!(z.read("s", 5).as_deref(), Some(&b"hello"[..]));
+        assert_eq!(z.read("s", 4), None, "stored over max");
+        assert_eq!(z.read("lie", 100), None, "stored with two sizes");
+        assert_eq!(z.read("big", 100), None, "declared size over max: nothing read");
+        assert_eq!(z.read("d", 8).as_deref(), Some(&b"abc"[..]));
+        // unpacked 3 <= 5, but 8 packed bytes > 5: refused (was allowed up to 4 x max + 1 KiB)
+        assert_eq!(z.read("d", 5), None, "deflate data over max");
+        assert_eq!(z.read("odd", 100), None, "unknown method");
+        assert_eq!(z.read("missing", 100), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn oversized_resource_table_means_no_icon() {
+        // r12 bughunt B3: resources.arsc is read up to ARSC_MAX (16 MiB, was 64 MiB); a larger
+        // one is refused on its declared size, before any byte is read, and the APK has no icon
+        assert!(ARSC_MAX <= 16 << 20);
+        let d = std::env::temp_dir().join(format!("concordd-apk-arsc-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        let f = d.join("big.apk");
+        // the table claims ARSC_MAX + 1 bytes stored; only 4 are there
+        std::fs::write(&f, zip_raw(&[("resources.arsc", 0, &b"\x02\x00\x0c\x00"[..], ARSC_MAX as u32 + 1)])).unwrap();
+        let z = Zip::open(&f).expect("zip");
+        assert_eq!(z.read("resources.arsc", ARSC_MAX), None);
+        assert_eq!(icon(&f), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
