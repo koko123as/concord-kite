@@ -738,7 +738,12 @@ def main():
         check(wait_for(lambda: calls_has("ksud module install")), "update: module upgrade (update op=module) installs the verified zip")
         check(calls_has("curl https://x.invalid/m.zip.sha256"), "update: module upgrade fetched the zip's sha256")
         # N-1: a background job the panel follows (op=progress); the install applies at once
-        check(banner("并已生效"), "update: module upgrade (background job) says it is applied, no reboot needed")
+        # r14 A3-1/A3-2: the message says how the backend and the core are left (the stub ksud
+        # restarts no backend, so it says the old one still serves); it starts "已安装 <ver>"
+        check(banner("已安装 "), "update: module upgrade (background job) says the new version is installed")
+        # r14 A1-2 / A3-3: the page then reloads to load the new panel, and the reloaded page reads
+        # the job's result again from the backend (op=progress) and shows it
+        check(wait_for(lambda: page.locator("[data-testid=upgrade-last]", has_text="上次升级").count() > 0, 15), "update: after the upgrade the page reloads and shows the last upgrade's result (op=progress)")
         idle()
         shot("19-update")
         back()

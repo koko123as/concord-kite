@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart, upgradeModule, UPGRADE_WAIT_MS } from '../api';
+import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart, upgradeApplied, upgradeModule, upgradeProgress, type UpgradeJob, UPGRADE_STEPS, UPGRADE_WAIT_MS } from '../api';
 import { refreshStatus, useRunning } from '../data';
 import { back, go } from '../router';
 import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
@@ -414,6 +414,13 @@ async function keep<T>(k: Kept<T>, label: string, fn: () => Promise<T>, limitMs?
   keptL.forEach((l) => l());
 }
 
+// r14 A3-3 / A3-4: the upgrade's step while the panel follows it, and how the last one ended,
+// kept across pages (as keptCheck) and read again from the backend when the page opens
+const upg: { step: string; last: UpgradeJob | null } = { step: '', last: null };
+const upgNotify = () => keptL.forEach((l) => l());
+/** how long a finished job's result is shown when the page opens (a reload after the upgrade) */
+const UPGRADE_RESULT_SECS = 15 * 60;
+
 function UpdatePage() {
   const pending = usePending();
   useKept();
@@ -422,13 +429,54 @@ function UpdatePage() {
   const checking = pending.includes('正在检查更新');
   const check = () => (checking ? Promise.resolve() : keep(keptCheck, '正在检查更新', () => getJson<UpdateCheck>('update', { op: 'check' }), runLimitFor('update', { op: 'check' }, false)));
   const upgrading = pending.includes('正在升级模块');
-  const upgrade = async () => {
-    if (!(await confirmDialog({ title: '升级模块', message: '下载新版模块并安装（核心随模块更新），安装后立即生效：代理会短暂停止，面板后台会重启。', confirmText: '升级' }))) return;
-    const r = await run('正在升级模块', () => upgradeModule(), UPGRADE_WAIT_MS + 30000);
+  // follow = true: a job already running (after a reload, or started in another browser)
+  const follow = async (existing: boolean) => {
+    upg.step = existing ? 'start' : '';
+    upg.last = null;
+    upgNotify();
+    const r = await run(
+      '正在升级模块',
+      () =>
+        upgradeModule(
+          (st) => {
+            upg.step = st;
+            upgNotify();
+          },
+          UPGRADE_WAIT_MS,
+          1500,
+          existing,
+        ),
+      UPGRADE_WAIT_MS + 30000,
+    );
+    upg.step = '';
+    const j = await upgradeProgress().catch(() => null);
+    if (j && j.state !== 'running' && j.state !== 'idle') upg.last = j;
+    upgNotify();
     if (r?.ok) toast(r.message || '完成', 'success');
     refreshStatus();
-    check();
+    // r14 A1-2: the install replaced the panel (run/ui): load it; the new page reads this job's
+    // result again from the backend (A3-3) and shows it
+    if (upgradeApplied(j?.message ?? r?.message)) setTimeout(() => location.reload(), 2500);
+    else check();
   };
+  const upgrade = async () => {
+    if (!(await confirmDialog({ title: '升级模块', message: '下载新版模块并安装（核心随模块更新），安装后立即生效：代理会短暂停止，面板后台会重启，页面随后自动刷新。', confirmText: '升级' }))) return;
+    await follow(false);
+  };
+  useEffect(() => {
+    if (upgrading) return;
+    upgradeProgress()
+      .then((j) => {
+        if (j.state === 'running') follow(true);
+        else if ((j.state === 'ok' || j.state === 'error') && Date.now() / 1000 - (j.finished || 0) < UPGRADE_RESULT_SECS) {
+          upg.last = j;
+          upgNotify();
+        }
+      })
+      .catch(() => {});
+  }, []);
+  const stepText = upgrading ? UPGRADE_STEPS[upg.step] || '正在升级…' : '';
+  const last = !upgrading ? upg.last : null;
   // each row says its own result: a part that failed shows its reason, the other its version; when
   // the whole check failed both rows say so (the reason, from the daemon, is in the bar below)
   const sub = (p?: UpdatePart) => (checking ? '检查中…' : err ? '检查失败（原因见下方）' : partText(p) || (chk ? '没有结果' : '点「检查更新」'));
@@ -439,8 +487,19 @@ function UpdatePage() {
         <Bool k="SUB_AUTO_UPDATE" title="自动更新订阅" sub="按每个配置的更新间隔下载" />
       </Section>
       <Section title="版本" icon="update" footer={CORE_WITH_MODULE} trailing={<Button kind="text" onClick={check} disabled={checking}>{checking ? '检查中…' : failed ? '重试' : '检查更新'}</Button>}>
-        <ListItem title="模块" subtitle={sub(chk?.module || undefined)} trailing={chk?.module?.available ? <Button onClick={upgrade} disabled={upgrading}>升级</Button> : undefined} />
+        <ListItem
+          title="模块"
+          subtitle={stepText || sub(chk?.module || undefined)}
+          trailing={upgrading ? <Spinner size={22} /> : chk?.module?.available ? <Button onClick={upgrade}>升级</Button> : undefined}
+        />
       </Section>
+      {last && (
+        <div class={last.state === 'error' ? 'op-error gap-top' : 'gap-top'} role={last.state === 'error' ? 'alert' : 'status'} data-testid="upgrade-last">
+          <span>
+            上次升级{last.state === 'ok' ? '完成' : '失败'}：{last.message || (last.state === 'ok' ? '完成' : '模块升级失败')}
+          </span>
+        </div>
+      )}
       {err && !checking && (
         <div class="op-error gap-top" role="alert">
           <span>{err}</span>

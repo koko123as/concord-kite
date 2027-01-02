@@ -254,6 +254,8 @@ export interface UpgradeJob {
   state: 'idle' | 'running' | 'ok' | 'error';
   step?: string;
   message?: string;
+  /** when it ended (seconds since the epoch), 0 while it runs */
+  finished?: number;
 }
 
 /**
@@ -265,20 +267,49 @@ export interface UpgradeJob {
  */
 export const UPGRADE_WAIT_MS = (180 + 120 + 300 + 120 + 60) * 1000;
 
+/** r14 A3-4: the job's step (update.rs module_steps) in words */
+export const UPGRADE_STEPS: Record<string, string> = {
+  start: '正在开始升级…',
+  check: '正在检查新版本…',
+  download: '正在下载…',
+  verify: '正在校验…',
+  lock: '正在等待其他操作结束…',
+  install: '正在安装…',
+  restore: '正在恢复核心…',
+};
+
+/** r14 A1-2: the job's message when the new version was installed (update.rs applied_message),
+ *  also when it ended as an error because the core or the backend was not as before */
+export const upgradeApplied = (m?: string) => !!m && m.startsWith('已安装 ');
+
+/** the upgrade job's state now (r14 A3-3: read when the page opens, a reload or another browser) */
+export const upgradeProgress = () => getJson<UpgradeJob>('update', { op: 'progress' });
+
 /**
  * Upgrade the module (N-1): POST starts the backend's job, then its progress is read until it
  * ends. The install restarts the panel backend, so a failed read in between (no connection for a
- * moment) is waited out; the result survives the restart in run/upgrade.json.
+ * moment) is waited out; the result survives the restart in run/upgrade.json. r14 A3-3: a job
+ * already running (409, started before a reload or from another browser) is followed instead, as
+ * is one when `follow` says so (no POST).
  */
-export async function upgradeModule(onStep?: (step: string) => void, waitMs = UPGRADE_WAIT_MS, everyMs = 1500): Promise<OkResult> {
-  let j = await post<UpgradeJob>('update', { op: 'module' });
+export async function upgradeModule(onStep?: (step: string) => void, waitMs = UPGRADE_WAIT_MS, everyMs = 1500, follow = false): Promise<OkResult> {
+  let j: UpgradeJob;
+  if (follow) j = { state: 'running' };
+  else {
+    try {
+      j = await post<UpgradeJob>('update', { op: 'module' });
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 409)) throw e;
+      j = { state: 'running' };
+    }
+  }
   const end = Date.now() + waitMs;
   while (j.state === 'running') {
     if (j.step) onStep?.(j.step);
-    if (Date.now() > end) throw new ApiError(`模块升级 ${Math.round(waitMs / 1000)} 秒内没有结束，请稍后在「检查更新」查看结果`, 0);
+    if (Date.now() > end) throw new ApiError(`模块升级 ${Math.round(waitMs / 1000)} 秒内没有结束，请稍后回到本页查看结果`, 0);
     await new Promise((r) => setTimeout(r, everyMs));
     try {
-      j = await getJson<UpgradeJob>('update', { op: 'progress' });
+      j = await upgradeProgress();
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) throw e;
       // the backend restarting (concordd install's web restart): read again
