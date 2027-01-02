@@ -209,10 +209,22 @@ pub fn handle(p: &Paths, req: &Request) -> Response {
     }
 }
 
-fn api(p: &Paths, req: &Request) -> R {
+/// The access checks of /cgi-bin/api (Host, Origin, X-Token) and its methods, on the headers
+/// alone: http.rs runs this before it reads or allocates any body byte (API-1: a 16 MiB
+/// Content-Length from any local app used to be allocated before the token was looked at).
+/// NetProxy checks Host / Origin / the secret in ServeHTTP before a handler reads the body
+/// (httpapi/server.go:321, request.go:21-40). Some(answer) when the request is refused.
+pub fn gate(p: &Paths, req: &Request) -> Option<Response> {
+    if req.path != "/cgi-bin/api" {
+        return None;
+    }
     let ini = Ini::load(&p.dir.join("settings.ini"));
+    access(p, req, &ini).err()
+}
+
+/// Ok(token) when the request may use the API
+fn access(p: &Paths, req: &Request, ini: &Ini) -> Result<String, Response> {
     let port = ini.num("WEB_PORT", 9091);
-    // ---- access checks
     let host = req.header("Host").unwrap_or("");
     if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
         return Err(fail("bad host", "403 Forbidden"));
@@ -228,6 +240,20 @@ fn api(p: &Paths, req: &Request) -> R {
         std::thread::sleep(Duration::from_secs(1));
         return Err(fail("需要密码（token）", "401 Unauthorized"));
     }
+    // API-10: HEAD used to run the GET action (an update check, an eBPF probe) and drop the
+    // answer; NetProxy's management API does not take HEAD either (server.go:325-328)
+    if req.method == "HEAD" {
+        let mut r = fail("method not allowed", "405 Method Not Allowed");
+        r.headers.push(("Allow", "GET, POST".into()));
+        return Err(r);
+    }
+    Ok(tok)
+}
+
+fn api(p: &Paths, req: &Request) -> R {
+    let ini = Ini::load(&p.dir.join("settings.ini"));
+    // ---- access checks (also made by http.rs before the body is read: gate)
+    let tok = access(p, req, &ini)?;
     let a = qs(&req.query, "a");
     let id = qs(&req.query, "id");
     if !id.is_empty() && !valid_id(&id) {
@@ -261,6 +287,7 @@ fn api(p: &Paths, req: &Request) -> R {
         }
         "revisions" => revisions(&c),
         "kitecn_update" => kitecn_update(&c),
+        "appicon" => appicon(&c),
         "groupicon" => groupicon(&c),
         "update" => update(&c),
         "logs" => logs(&c),
@@ -802,9 +829,11 @@ fn apps(p: &Paths) -> String {
         .collect();
     others.sort_unstable();
     let mut items = Vec::new();
+    let mut known = std::collections::HashSet::new();
     for l in list.lines() {
         let mut f = l.split_whitespace();
         let (Some(pk), Some(uid)) = (f.next(), f.next()) else { continue };
+        known.insert(pk.to_string());
         if !pk.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
             || !uid.bytes().all(|b| b.is_ascii_digit())
         {
@@ -820,6 +849,7 @@ fn apps(p: &Paths) -> String {
             sys.contains(pk) as u8
         ));
     }
+    icon_housekeeping(p, &known);
     format!("{{\"apps\":[{}]}}", items.join(","))
 }
 
@@ -830,11 +860,211 @@ fn pm(args: &[&str]) -> String {
     crate::util::run_limited(c, None, Limit::Quick.dur()).stdout
 }
 
+// ------------------------------------------------------------------ icon slots
+/// At most `max` icon jobs (APK reads, downloads) at once, one per key. A request whose key is
+/// already being worked on, or that finds every slot taken, is answered at once (busy) instead of
+/// holding an HTTP thread and connection slot in a queue (API-2: one global lock queued every
+/// group icon download, 20 s each, and ~30 of them filled MAX_CONN so status / apply got 503).
+struct Slots {
+    max: usize,
+    busy: std::sync::Mutex<Vec<String>>,
+}
+
+struct Slot(&'static Slots, String);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut b = self.0.busy.lock().unwrap_or_else(|e| e.into_inner());
+        b.retain(|k| k != &self.1);
+    }
+}
+
+impl Slots {
+    const fn new(max: usize) -> Slots {
+        Slots { max, busy: std::sync::Mutex::new(Vec::new()) }
+    }
+    fn take(&'static self, key: &str) -> Option<Slot> {
+        let mut b = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        if b.len() >= self.max || b.iter().any(|k| k == key) {
+            return None;
+        }
+        b.push(key.to_string());
+        Some(Slot(self, key.to_string()))
+    }
+}
+
+/// downloads of proxy-group icons (network bound, each at most Limit::Icon)
+static GROUP_ICONS: Slots = Slots::new(4);
+/// APK icon reads (CPU and memory: resources.arsc is read whole, up to 64 MiB)
+static APP_ICONS: Slots = Slots::new(2);
+
+/// 404 "busy" with Retry-After: the panel asks again a little later (groupicon.tsx, access.tsx);
+/// nothing about the icon is remembered
+fn icon_busy() -> Response {
+    let mut r = fail("busy", "404 Not Found");
+    r.headers.push(("Retry-After", "2".into()));
+    r
+}
+
+// ------------------------------------------------------------------ app icons
+/// drop icons of uninstalled apps, anything older than 7 days, keep the folder under 8 MB; at
+/// most every 6 hours
+fn icon_housekeeping(p: &Paths, known: &std::collections::HashSet<String>) {
+    let ic = p.run.join("icons");
+    if !ic.is_dir() {
+        return;
+    }
+    let stamp = p.run.join("icons.stamp");
+    let now = crate::util::now_secs();
+    if mtime(&stamp).map(|t| now.saturating_sub(t) < 360 * 60).unwrap_or(false) {
+        return;
+    }
+    let _ = fs::write(&stamp, "");
+    let mut files: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
+    for e in fs::read_dir(&ic).into_iter().flatten().flatten() {
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        let pkg = name.strip_suffix(".none").unwrap_or(&name);
+        let pkg = pkg.strip_suffix(".png").unwrap_or(pkg);
+        let mt = mtime(&path).unwrap_or(0);
+        if !known.contains(pkg) || now.saturating_sub(mt) > 7 * 86400 {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        files.push((mt, fs::metadata(&path).map(|m| m.len()).unwrap_or(0), path));
+    }
+    files.sort();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    for (_, sz, path) in files {
+        if total <= 8 * 1024 * 1024 {
+            break;
+        }
+        let _ = fs::remove_file(&path);
+        total -= sz;
+    }
+}
+
+/// `?a=appicon&p=PACKAGE`: the app's launcher icon read from its APK (apk.rs), for managers
+/// whose WebUI cannot give it (`ksu://icon/<package>` is tried first by the panel, access.tsx).
+/// Cached in run/icons/<package>.png (or .png.none holding the APK's mtime when it has none)
+/// until the APK changes; at most two APKs read at once (busy: 404 + Retry-After).
+fn appicon(c: &Ctx) -> R {
+    let pkg = c.q("p");
+    if pkg.is_empty()
+        || pkg.len() > 255
+        || !pkg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+        || pkg.starts_with('.')
+    {
+        return Err(bad("bad package"));
+    }
+    let ic = c.p.run.join("icons");
+    let _ = fs::create_dir_all(&ic);
+    let f = ic.join(format!("{pkg}.png"));
+    let none = ic.join(format!("{pkg}.png.none"));
+    let apk = apk_path(c.p, &pkg);
+    let am = apk.as_deref().and_then(mtime).unwrap_or(0);
+    // a cached answer holds while the APK is the same file (an app update changes its mtime)
+    let fresh_png = nonempty(&f) && mtime(&f).unwrap_or(0) >= am;
+    let fresh_none = none.exists() && (apk.is_none() || cat(&none).trim() == am.to_string());
+    if !fresh_png && !fresh_none {
+        match APP_ICONS.take(&pkg) {
+            Some(_slot) => match apk.as_deref().and_then(crate::apk::icon) {
+                Some(b) => {
+                    if crate::util::write_atomic(&f, &b, 0o644).is_ok() {
+                        let _ = fs::remove_file(&none);
+                    }
+                }
+                None => {
+                    let _ = fs::remove_file(&f);
+                    let _ = crate::util::write_atomic(&none, format!("{am}\n").as_bytes(), 0o644);
+                }
+            },
+            // the icon from before the app's update is still better than none
+            None if nonempty(&f) => {}
+            None => return Err(icon_busy()),
+        }
+    }
+    let data = if nonempty(&f) { fs::read(&f).unwrap_or_default() } else { Vec::new() };
+    let Some(ct) = image_type(&data) else { return Err(fail("no icon", "404 Not Found")) };
+    let mut r = out("200 OK", ct, data);
+    r.headers.retain(|h| !(h.0 == "Cache-Control" && h.1 == "no-store"));
+    r.headers.push(("Cache-Control", "private, max-age=86400".into()));
+    Ok(r)
+}
+
+/// APK of an installed package: `pm list packages -f` once (cached in run/pkgapks until
+/// packages.list changes), `pm path` for one that is not in the list, /data/app last
+fn apk_path(p: &Paths, pkg: &str) -> Option<std::path::PathBuf> {
+    let cache = p.run.join("pkgapks");
+    let find = |t: &str| {
+        t.lines().find_map(|l| l.split_once(' ').filter(|(k, _)| *k == pkg).map(|(_, v)| std::path::PathBuf::from(v)))
+    };
+    let stale = || !cache.exists() || mtime(&p.pkg_list).unwrap_or(0) > mtime(&cache).unwrap_or(0);
+    let mut text = cat(&cache);
+    if stale() || find(&text).is_none() && crate::util::now_secs().saturating_sub(mtime(&cache).unwrap_or(0)) > 60 {
+        // one `pm` (a JVM, about a second) at a time; whoever waited reads what it wrote
+        static PM_LIST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = PM_LIST.lock().unwrap_or_else(|e| e.into_inner());
+        text = cat(&cache);
+        if stale() || find(&text).is_none() && crate::util::now_secs().saturating_sub(mtime(&cache).unwrap_or(0)) > 60 {
+            let o = pm(&["list", "packages", "-f"]);
+            let mut s = String::new();
+            for l in o.lines() {
+                let l = l.trim_end_matches('\r').trim_start_matches("package:");
+                if let Some((path, name)) = l.rsplit_once('=') {
+                    if path.ends_with(".apk") && !name.is_empty() && !name.contains(' ') {
+                        s.push_str(&format!("{name} {path}\n"));
+                    }
+                }
+            }
+            if !s.is_empty() {
+                text = s;
+            }
+            // (also when pm gave nothing: remember the attempt, no busy retries)
+            let _ = crate::util::write_atomic(&cache, text.as_bytes(), 0o644);
+        }
+    }
+    if let Some(a) = find(&text).filter(|a| a.is_file()) {
+        return Some(a);
+    }
+    let o = pm(&["path", pkg]);
+    if let Some(a) =
+        o.lines().find_map(|l| l.trim_end_matches('\r').strip_prefix("package:")).map(std::path::PathBuf::from)
+    {
+        if a.is_file() {
+            return Some(a);
+        }
+    }
+    // /data/app/<pkg>-*/base.apk, /data/app/~~*/<pkg>-*/base.apk
+    let app = Path::new("/data/app");
+    let pre = format!("{pkg}-");
+    for e in fs::read_dir(app).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with(&pre) {
+            let b = e.path().join("base.apk");
+            if b.is_file() {
+                return Some(b);
+            }
+        } else if n.starts_with("~~") {
+            for e2 in fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                if e2.file_name().to_string_lossy().starts_with(&pre) {
+                    let b = e2.path().join("base.apk");
+                    if b.is_file() {
+                        return Some(b);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 // ------------------------------------------------------------------ proxy-group icons
 /// `icon:` of a proxy group (an http(s) address, usually GitHub raw / jsDelivr): fetched once by
 /// `fetch::icon` with short time limits (through the core when it runs, then direct), kept in
 /// run/groupicons, served from this origin so the panel needs no outside access. A failure is
-/// remembered for an hour; the panel shows the group's first letter meanwhile.
+/// remembered for an hour; the panel shows the group's first letter meanwhile. Downloads run in
+/// parallel (at most four, one per address); busy: 404 + Retry-After at once.
 fn groupicon(c: &Ctx) -> R {
     let u = c.q("u");
     if !(u.starts_with("https://") || u.starts_with("http://"))
@@ -850,16 +1080,20 @@ fn groupicon(c: &Ctx) -> R {
     let none = dir.join(format!("{key}.none"));
     let now = crate::util::now_secs();
     if !nonempty(&f) && !(none.exists() && now.saturating_sub(mtime(&none).unwrap_or(0)) < 3600) {
-        static FETCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = FETCH.lock();
+        // one download per address, at most GROUP_ICONS.max at once; a request that finds its
+        // address being fetched or every slot busy is answered at once (API-2)
+        let Some(_slot) = GROUP_ICONS.take(&key) else { return Err(icon_busy()) };
+        // (one that finished just before this request took the slot)
         if !nonempty(&f) {
             let tmp = dir.join(format!("{key}.tmp"));
             let ok = crate::fetch::icon(c.p, &u, &tmp, std::time::Instant::now() + Limit::Icon.dur()).is_ok();
             let data = fs::read(&tmp).unwrap_or_default();
             let _ = fs::remove_file(&tmp);
             if ok && image_type(&data).is_some() {
-                let _ = fs::write(&f, &data);
-                let _ = fs::remove_file(&none);
+                // whole or not at all: a reader never sees half a picture
+                if crate::util::write_atomic(&f, &data, 0o644).is_ok() {
+                    let _ = fs::remove_file(&none);
+                }
             } else {
                 let _ = fs::write(&none, "");
             }
@@ -875,8 +1109,8 @@ fn groupicon(c: &Ctx) -> R {
     Ok(r)
 }
 
-/// Content type of an image by its first bytes (the formats the panel shows; was apk.rs)
-fn image_type(b: &[u8]) -> Option<&'static str> {
+/// Content type of an image by its first bytes (the formats the panel shows)
+pub(crate) fn image_type(b: &[u8]) -> Option<&'static str> {
     if b.starts_with(b"\x89PNG") {
         Some("image/png")
     } else if b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
@@ -1199,6 +1433,53 @@ fn mode(c: &Ctx) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_slots_one_per_key_and_capped() {
+        static S: Slots = Slots::new(2);
+        let a = S.take("a").expect("free slot");
+        // the same address while it is being fetched: busy at once, no second download
+        assert!(S.take("a").is_none());
+        let b = S.take("b").expect("second slot");
+        // every slot taken: busy at once (no queue holding HTTP connections, API-2)
+        assert!(S.take("c").is_none());
+        drop(a);
+        let c = S.take("c").expect("slot given back");
+        drop((b, c));
+        assert!(S.take("a").is_some());
+        let r = icon_busy();
+        assert_eq!(r.status, "404 Not Found");
+        assert!(r.headers.iter().any(|h| h.0 == "Retry-After"));
+    }
+
+    #[test]
+    fn head_on_the_api_refused_before_any_action() {
+        let d = std::env::temp_dir().join(format!("concordd-head-{}", std::process::id()));
+        let _ = fs::create_dir_all(d.join("run"));
+        let p = Paths { dir: d.clone(), run: d.join("run"), token: d.join("token"), ..Paths::from_env() };
+        fs::write(&p.token, "t0ken\n").unwrap();
+        let tok = token(&p);
+        assert_eq!(tok, "t0ken");
+        let req = |m: &str, path: &str, t: &str| Request {
+            method: m.into(),
+            path: path.into(),
+            query: "a=update&op=check".into(),
+            headers: vec![("Host".into(), "127.0.0.1:9091".into()), ("X-Token".into(), t.into())],
+            body: Vec::new(),
+        };
+        // API-10: HEAD with the token: 405 from the gate (http.rs) and from handle, nothing run
+        let r = gate(&p, &req("HEAD", "/cgi-bin/api", &tok)).expect("refused");
+        assert_eq!(r.status, "405 Method Not Allowed");
+        assert_eq!(handle(&p, &req("HEAD", "/cgi-bin/api", &tok)).status, "405 Method Not Allowed");
+        // GET with the token passes the gate; static files are not gated
+        assert!(gate(&p, &req("GET", "/cgi-bin/api", &tok)).is_none());
+        assert!(gate(&p, &req("HEAD", "/index.html", "")).is_none());
+        // no Host: refused before the token is even looked at
+        let mut r = req("POST", "/cgi-bin/api", &tok);
+        r.headers.retain(|h| h.0 != "Host");
+        assert_eq!(gate(&p, &r).expect("refused").status, "403 Forbidden");
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn settings_apply_kept_only_ok_saved() {

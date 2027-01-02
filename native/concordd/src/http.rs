@@ -1,12 +1,12 @@
 //! Minimal HTTP/1.x server for the panel: 127.0.0.1 only, one thread per connection, one request
 //! per connection (Connection: close, like busybox httpd + CGI did). Static files come from run/ui;
 //! /cgi-bin/api is answered natively (api.rs).
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::util::Paths;
 
@@ -37,64 +37,248 @@ impl Response {
     }
 }
 
-const MAX_HEADER: usize = 64 * 1024;
+/// Request line plus headers, all of them (NetProxy: MaxHeaderBytes 16 KiB, httpapi/server.go:159)
+const MAX_HEADER: usize = 16 * 1024;
 pub const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_CONN: usize = 32;
+/// Time for the request line and headers, and for the whole request with its body, counted from
+/// the connection's start (NetProxy ReadHeaderTimeout 5 s / ReadTimeout 15 s, server.go:159); a
+/// client that trickles one byte every few seconds no longer holds a connection slot for ever.
+const HEADER_TIME: Duration = Duration::from_secs(5);
+const REQUEST_TIME: Duration = Duration::from_secs(15);
+/// Time for writing the whole answer (NetProxy sets a 15 s write deadline on its answers,
+/// httpapi/apps.go readAppIcon; the biggest answers here are logs and profile YAML)
+const WRITE_TIME: Duration = Duration::from_secs(30);
 
-fn read_request(s: &mut TcpStream) -> Result<Request, &'static str> {
-    let mut r = BufReader::new(s.try_clone().map_err(|_| "io")?);
-    let mut line = String::new();
-    let mut total = 0usize;
-    r.read_line(&mut line).map_err(|_| "io")?;
-    total += line.len();
-    let mut parts = line.trim_end().split(' ');
+/// Why a request could not be read, with the answer it gets (None: the connection is dropped).
+#[derive(Debug, PartialEq)]
+pub enum ReadErr {
+    /// the peer went away or the socket failed
+    Io,
+    /// 400: no request line, bad Content-Length
+    Bad(&'static str),
+    /// 408: the header or request deadline passed
+    Timeout,
+    /// 411: Transfer-Encoding (chunked) bodies are not read (API-8: they used to be taken as empty,
+    /// so a chunked POST of rules / script emptied them and answered ok)
+    LengthRequired,
+    /// 413: body over MAX_BODY
+    TooLarge,
+    /// 431: request line and headers over MAX_HEADER
+    HeaderTooLarge,
+}
+
+impl ReadErr {
+    fn answer(&self) -> Option<Response> {
+        let (st, m): (&'static str, &str) = match self {
+            ReadErr::Io => return None,
+            ReadErr::Bad(m) => ("400 Bad Request", *m),
+            ReadErr::Timeout => ("408 Request Timeout", "request timeout"),
+            ReadErr::LengthRequired => ("411 Length Required", "chunked bodies are not supported, send Content-Length"),
+            ReadErr::TooLarge => ("413 Payload Too Large", "too large"),
+            ReadErr::HeaderTooLarge => ("431 Request Header Fields Too Large", "headers too large"),
+        };
+        Some(Response::new(st, "text/plain", format!("{m}\n").into_bytes()))
+    }
+}
+
+fn io_err(e: std::io::Error) -> ReadErr {
+    match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => ReadErr::Timeout,
+        _ => ReadErr::Io,
+    }
+}
+
+/// One `read` that gives up at `deadline` (the socket's read timeout is what is left of it).
+fn read_until(s: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> Result<usize, ReadErr> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(ReadErr::Timeout);
+    }
+    let _ = s.set_read_timeout(Some(left));
+    loop {
+        match s.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+}
+
+/// Request line and headers (no body yet): at most MAX_HEADER bytes, within HEADER_TIME. Also
+/// what was read past the blank line (the start of the body).
+pub fn read_head(s: &mut TcpStream, start: Instant) -> Result<(Request, Vec<u8>), ReadErr> {
+    let deadline = start + HEADER_TIME;
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    let end = loop {
+        if let Some(e) = head_end(&buf) {
+            break e;
+        }
+        if buf.len() >= MAX_HEADER {
+            return Err(ReadErr::HeaderTooLarge);
+        }
+        let want = chunk.len().min(MAX_HEADER + 4 - buf.len());
+        let n = read_until(s, &mut chunk[..want], deadline)?;
+        if n == 0 {
+            return Err(if buf.is_empty() { ReadErr::Io } else { ReadErr::Bad("bad request") });
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    if end.0 > MAX_HEADER {
+        return Err(ReadErr::HeaderTooLarge);
+    }
+    let rest = buf.split_off(end.1);
+    let req = parse_head(&String::from_utf8_lossy(&buf[..end.0]))?;
+    Ok((req, rest))
+}
+
+/// (end of the last header line, start of the body): the first blank line, CRLF or bare LF
+fn head_end(b: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while let Some(p) = b[i..].iter().position(|&c| c == b'\n') {
+        let nl = i + p;
+        // the line after this LF is empty: "\n\n" or "\n\r\n"
+        if b.get(nl + 1) == Some(&b'\n') {
+            return Some((nl, nl + 2));
+        }
+        if b.get(nl + 1) == Some(&b'\r') && b.get(nl + 2) == Some(&b'\n') {
+            return Some((nl, nl + 3));
+        }
+        i = nl + 1;
+    }
+    None
+}
+
+fn parse_head(h: &str) -> Result<Request, ReadErr> {
+    let mut lines = h.split('\n').map(|l| l.trim_end_matches('\r'));
+    let line = lines.next().unwrap_or("");
+    let mut parts = line.split(' ');
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
     if method.is_empty() || !target.starts_with('/') {
-        return Err("bad request");
+        return Err(ReadErr::Bad("bad request"));
     }
     let mut headers = Vec::new();
-    loop {
-        let mut h = String::new();
-        let n = r.read_line(&mut h).map_err(|_| "io")?;
-        total += n;
-        if total > MAX_HEADER {
-            return Err("headers too large");
-        }
-        let h = h.trim_end_matches(['\r', '\n']);
-        if n == 0 || h.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = h.split_once(':') {
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
             headers.push((k.trim().to_string(), v.trim().to_string()));
         }
     }
-    let len: usize = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or(0);
-    if len > MAX_BODY {
-        return Err("too large");
-    }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body).map_err(|_| "io")?;
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target, String::new()),
     };
-    Ok(Request { method, path, query, headers, body })
+    Ok(Request { method, path, query, headers, body: Vec::new() })
 }
 
+/// The body's length from the headers: a Transfer-Encoding is refused (411), Content-Length must
+/// be plain digits and agree with any other Content-Length (400), at most MAX_BODY (413)
+pub fn body_len(req: &Request) -> Result<usize, ReadErr> {
+    if req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding")) {
+        return Err(ReadErr::LengthRequired);
+    }
+    let mut len: Option<usize> = None;
+    for (_, v) in req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-length")) {
+        // "1, 1" from a proxy that merged two equal headers is the same length
+        for part in v.split(',').map(str::trim) {
+            if part.is_empty() || part.len() > 12 || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ReadErr::Bad("bad content-length"));
+            }
+            let n: usize = part.parse().map_err(|_| ReadErr::Bad("bad content-length"))?;
+            if len.is_some_and(|l| l != n) {
+                return Err(ReadErr::Bad("bad content-length"));
+            }
+            len = Some(n);
+        }
+    }
+    let len = len.unwrap_or(0);
+    if len > MAX_BODY {
+        return Err(ReadErr::TooLarge);
+    }
+    Ok(len)
+}
+
+/// The body (`len` bytes, `pre` already read with the headers), read as it arrives (nothing is
+/// allocated ahead for bytes that may never come), within REQUEST_TIME from the start.
+pub fn read_body(s: &mut TcpStream, pre: Vec<u8>, len: usize, start: Instant) -> Result<Vec<u8>, ReadErr> {
+    let deadline = start + REQUEST_TIME;
+    let mut body = pre;
+    body.truncate(len);
+    let mut chunk = [0u8; 16 * 1024];
+    while body.len() < len {
+        let want = chunk.len().min(len - body.len());
+        let n = read_until(s, &mut chunk[..want], deadline)?;
+        if n == 0 {
+            return Err(ReadErr::Io);
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Ok(body)
+}
+
+/// A refused request's body (the client may still be sending it): up to 64 KiB is read and
+/// dropped for a moment, so the answer is not lost to a reset; a bigger one is not waited for.
+fn drain(s: &mut TcpStream, pre: usize, req: &Request) {
+    let Ok(len) = body_len(req) else { return };
+    if len <= pre || len > 64 * 1024 {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut left = len - pre;
+    let mut chunk = [0u8; 8192];
+    while left > 0 {
+        match read_until(s, &mut chunk[..left.min(8192)], deadline) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => left = left.saturating_sub(n),
+        }
+    }
+}
+
+/// Whole request: headers, then `gate` (the access checks, before any body byte is read or
+/// allocated: API-1), then the body. Err(answer) when it must not reach the handler.
+fn read_request(
+    s: &mut TcpStream,
+    paths: &Paths,
+    gate: fn(&Paths, &Request) -> Option<Response>,
+) -> Result<Request, Option<Response>> {
+    let start = Instant::now();
+    let (mut req, pre) = read_head(s, start).map_err(|e| e.answer())?;
+    if let Some(r) = gate(paths, &req) {
+        drain(s, pre.len(), &req);
+        return Err(Some(r));
+    }
+    let len = body_len(&req).map_err(|e| e.answer())?;
+    req.body = read_body(s, pre, len, start).map_err(|e| e.answer())?;
+    Ok(req)
+}
+
+/// The answer, all of it within WRITE_TIME (a client that stops reading a big answer no longer
+/// holds its thread and connection slot).
 fn write_response(s: &mut TcpStream, r: &Response, head: bool) {
     let mut h = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n", r.status, r.ctype, r.body.len());
     for (k, v) in &r.headers {
         h.push_str(&format!("{k}: {v}\r\n"));
     }
     h.push_str("Connection: close\r\n\r\n");
-    let _ = s.write_all(h.as_bytes());
-    if !head {
-        let _ = s.write_all(&r.body);
+    let deadline = Instant::now() + WRITE_TIME;
+    let mut put = |mut b: &[u8]| -> bool {
+        while !b.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || s.set_write_timeout(Some(left)).is_err() {
+                return false;
+            }
+            match s.write(&b[..b.len().min(64 * 1024)]) {
+                Ok(0) => return false,
+                Ok(n) => b = &b[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+        true
+    };
+    if put(h.as_bytes()) && !head {
+        put(&r.body);
     }
     let _ = s.flush();
 }
@@ -179,7 +363,14 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub fn serve(paths: Arc<Paths>, port: u16, handler: fn(&Paths, &Request) -> Response) -> std::io::Result<()> {
+/// `gate` answers a request whose headers fail the access checks before its body is read (api.rs
+/// gate); `handler` answers the rest.
+pub fn serve(
+    paths: Arc<Paths>,
+    port: u16,
+    gate: fn(&Paths, &Request) -> Option<Response>,
+    handler: fn(&Paths, &Request) -> Response,
+) -> std::io::Result<()> {
     let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let live = Arc::new(AtomicUsize::new(0));
     for conn in l.incoming() {
@@ -196,23 +387,35 @@ pub fn serve(paths: Arc<Paths>, port: u16, handler: fn(&Paths, &Request) -> Resp
         let paths = paths.clone();
         let live2 = live.clone();
         std::thread::spawn(move || {
-            let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-            let _ = s.set_nodelay(true);
-            match read_request(&mut s) {
-                Ok(req) => {
-                    let resp = handler(&paths, &req);
-                    write_response(&mut s, &resp, req.method == "HEAD");
+            // the slot is given back however the thread ends
+            struct Release(Arc<AtomicUsize>);
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
                 }
-                Err(e) => write_response(
-                    &mut s,
-                    &Response::new("400 Bad Request", "text/plain", e.as_bytes().to_vec()),
-                    false,
-                ),
             }
-            live2.fetch_sub(1, Ordering::SeqCst);
+            let _release = Release(live2);
+            let _ = s.set_nodelay(true);
+            handle_conn(&mut s, &paths, gate, handler);
         });
     }
     Ok(())
+}
+
+fn handle_conn(
+    s: &mut TcpStream,
+    paths: &Paths,
+    gate: fn(&Paths, &Request) -> Option<Response>,
+    handler: fn(&Paths, &Request) -> Response,
+) {
+    match read_request(s, paths, gate) {
+        Ok(req) => {
+            let resp = handler(paths, &req);
+            write_response(s, &resp, req.method == "HEAD");
+        }
+        Err(Some(r)) => write_response(s, &r, false),
+        Err(None) => {}
+    }
 }
 
 #[cfg(test)]
@@ -224,5 +427,176 @@ mod tests {
         assert_eq!(percent_decode("a%20b+c%E6%96%B0"), "a b c新");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    /// a connected pair: (client, server side)
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        (c, s)
+    }
+
+    fn req_with(h: &[(&str, &str)]) -> Request {
+        Request {
+            method: "POST".into(),
+            path: "/cgi-bin/api".into(),
+            query: String::new(),
+            headers: h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn head_then_body_split_anywhere() {
+        let (mut c, mut s) = pair();
+        c.write_all(
+            b"POST /cgi-bin/api?a=rules&id=pa HTTP/1.1\r\nHost: 127.0.0.1:9091\r\nContent-Length: 11\r\n\r\nhello",
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let (req, pre) = read_head(&mut s, t0).unwrap();
+        assert_eq!(
+            (req.method.as_str(), req.path.as_str(), req.query.as_str()),
+            ("POST", "/cgi-bin/api", "a=rules&id=pa")
+        );
+        assert_eq!(req.header("host"), Some("127.0.0.1:9091"));
+        // what came with the headers (all of it or part, as the segments fell) starts the body
+        assert!(b"hello".starts_with(&pre), "{pre:?}");
+        c.write_all(b" world").unwrap();
+        assert_eq!(read_body(&mut s, pre, body_len(&req).unwrap(), t0).unwrap(), b"hello world");
+        // bare LF line ends too
+        let (mut c, mut s) = pair();
+        c.write_all(b"GET / HTTP/1.0\nHost: x\n\n").unwrap();
+        let (req, pre) = read_head(&mut s, Instant::now()).unwrap();
+        assert_eq!((req.path.as_str(), pre.len()), ("/", 0));
+    }
+
+    #[test]
+    fn header_bytes_capped_in_total() {
+        // one endless line (no LF): refused at MAX_HEADER, not read into memory without end
+        let (mut c, mut s) = pair();
+        let w = std::thread::spawn(move || {
+            let junk = vec![b'a'; MAX_HEADER + 8192];
+            let _ = c.write_all(b"GET /");
+            let _ = c.write_all(&junk);
+            c
+        });
+        assert_eq!(read_head(&mut s, Instant::now()).err(), Some(ReadErr::HeaderTooLarge));
+        drop(w.join());
+        // many short headers adding up
+        let (mut c, mut s) = pair();
+        let w = std::thread::spawn(move || {
+            let _ = c.write_all(b"GET / HTTP/1.1\r\n");
+            for i in 0..2000 {
+                if c.write_all(format!("X-H{i}: 0123456789\r\n").as_bytes()).is_err() {
+                    break;
+                }
+            }
+            c
+        });
+        assert_eq!(read_head(&mut s, Instant::now()).err(), Some(ReadErr::HeaderTooLarge));
+        drop(w.join());
+    }
+
+    #[test]
+    fn deadlines() {
+        // nothing sent and the header time used up: 408 at once, not after a 30 s read timeout
+        let (_c, mut s) = pair();
+        let t0 = Instant::now();
+        assert_eq!(read_head(&mut s, t0 - HEADER_TIME).err(), Some(ReadErr::Timeout));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        // a short wait left: the read gives up at the deadline
+        let (_c, mut s) = pair();
+        let t0 = Instant::now();
+        let mut b = [0u8; 8];
+        assert_eq!(read_until(&mut s, &mut b, t0 + Duration::from_millis(200)).err(), Some(ReadErr::Timeout));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        // a body that stops coming: 408 at the request deadline
+        let (mut c, mut s) = pair();
+        c.write_all(b"abc").unwrap();
+        let t0 = Instant::now();
+        assert_eq!(
+            read_body(&mut s, Vec::new(), 10, t0 - REQUEST_TIME + Duration::from_millis(200)).err(),
+            Some(ReadErr::Timeout)
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_eq!(ReadErr::Timeout.answer().unwrap().status, "408 Request Timeout");
+    }
+
+    #[test]
+    fn body_length_rules() {
+        // API-8: chunked is refused (it was read as an empty body), never taken as empty
+        let r = req_with(&[("Transfer-Encoding", "chunked")]);
+        assert_eq!(body_len(&r), Err(ReadErr::LengthRequired));
+        assert_eq!(ReadErr::LengthRequired.answer().unwrap().status, "411 Length Required");
+        let r = req_with(&[("Content-Length", "5"), ("transfer-encoding", "gzip, chunked")]);
+        assert_eq!(body_len(&r), Err(ReadErr::LengthRequired));
+        for bad in ["+5", "5x", "-1", "", " ", "0x10", "1, 2", "99999999999999999999"] {
+            assert_eq!(
+                body_len(&req_with(&[("Content-Length", bad)])),
+                Err(ReadErr::Bad("bad content-length")),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            body_len(&req_with(&[("Content-Length", "3"), ("content-length", "4")])),
+            Err(ReadErr::Bad("bad content-length"))
+        );
+        assert_eq!(body_len(&req_with(&[("Content-Length", "3, 3")])), Ok(3));
+        assert_eq!(body_len(&req_with(&[("Content-Length", "3"), ("Content-Length", "3")])), Ok(3));
+        assert_eq!(body_len(&req_with(&[])), Ok(0));
+        let big = (MAX_BODY + 1).to_string();
+        assert_eq!(body_len(&req_with(&[("Content-Length", &big)])), Err(ReadErr::TooLarge));
+        assert_eq!(body_len(&req_with(&[("Content-Length", &MAX_BODY.to_string())])), Ok(MAX_BODY));
+    }
+
+    fn refuse(_: &Paths, r: &Request) -> Option<Response> {
+        (r.header("X-Token") != Some("t")).then(|| Response::new("401 Unauthorized", "text/plain", b"no\n".to_vec()))
+    }
+
+    #[test]
+    fn gate_before_the_body() {
+        // API-1: a 16 MiB Content-Length without a token is answered from the headers alone:
+        // nothing is waited for or allocated for the body
+        let p = Paths::from_env();
+        let (mut c, mut s) = pair();
+        c.write_all(
+            format!("POST /cgi-bin/api?a=rules HTTP/1.1\r\nHost: h\r\nContent-Length: {MAX_BODY}\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let e = read_request(&mut s, &p, refuse).err().unwrap().unwrap();
+        assert_eq!(e.status, "401 Unauthorized");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        // with the token the body is read
+        let (mut c, mut s) = pair();
+        c.write_all(b"POST /x HTTP/1.1\r\nX-Token: t\r\nContent-Length: 2\r\n\r\nok").unwrap();
+        let r = read_request(&mut s, &p, refuse).ok().unwrap();
+        assert_eq!(r.body, b"ok");
+        // a chunked body with the token: 411, the handler never sees it
+        let (mut c, mut s) = pair();
+        c.write_all(b"POST /x HTTP/1.1\r\nX-Token: t\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").unwrap();
+        let e = read_request(&mut s, &p, refuse).err().unwrap().unwrap();
+        assert_eq!(e.status, "411 Length Required");
+        // a peer that connects and goes away: no answer at all
+        let (c, mut s) = pair();
+        drop(c);
+        assert!(read_request(&mut s, &p, refuse).err().unwrap().is_none());
+    }
+
+    #[test]
+    fn answer_written_whole() {
+        let (mut c, mut s) = pair();
+        let body = vec![b'x'; 300 * 1024];
+        let w = std::thread::spawn(move || {
+            write_response(&mut s, &Response::new("200 OK", "text/plain", body), false);
+        });
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).unwrap();
+        w.join().unwrap();
+        let text = String::from_utf8_lossy(&got[..200]).into_owned();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n") && text.contains("Content-Length: 307200\r\n"), "{text}");
+        assert!(got.ends_with(&[b'x'; 16]) && got.len() > 300 * 1024);
     }
 }

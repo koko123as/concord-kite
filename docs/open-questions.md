@@ -494,3 +494,10 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   FAKE6_PREFER=ipv4 下本就走 IPv4」；改 settings.def 要同步 `tests/entries/golden.txt` 的 settings.def 哈希（含 tests/entries.sh
   set_ini 派生行），单独一个小提交、跑含 build 的 run。面板「虚拟 IPv6」说明如有同样措辞一并改（待查）。
 - 不改代码，无新单测。
+
+## 应用图标恢复与 HTTP 加固（fix/http-api-icons，2027-01-02）
+- 决定：恢复访问控制的应用图标。面板优先用管理器 WebUI 的 `ksu://icon/<包名>`（KernelSU、KernelSU Next #674、APatch WebUIActivity.shouldInterceptRequest、MMRL WebUI X IconPathHandler 均支持；旧版 KernelSU Next / AxManager 有 `ksu.getPackagesIcons`；Magisk 无 WebUI），不可用时回退 concordd 纯 Rust 读 APK（恢复 b3 删除的 apk.rs 与 `?a=appicon`，位图优先、自适应图标取前景/背景位图、矢量不渲染→占位；缓存 run/icons 按 APK mtime 失效，7 天/8 MB 清理；最多 2 个并发、同包去重，忙时 404+Retry-After；图标上限 512 KiB），都失败显示占位。
+- 引用：NetProxy 其实有 Android 应用图标：`/api/v1/apps/icons/{key}`（httpapi/apps.go:53、:93-137，缓存上限 256 KiB、7 天 immutable），由 androidplatform 以 app_process + dex 调 PackageManager 生成（androidplatform/client.go:31）。本项目只用 Rust，不能跑 dex，故用 APK 解析替代。
+- 理由：用户要求恢复图标（偏离 b3「NetProxy 没有 APK 图标读取」的删除理由；该理由只对「解析 APK」成立，NetProxy 有图标功能）。
+- 决定（API-1/2/8/10）：HTTP 读完请求头即做 Host/Origin/X-Token 检查（http.rs gate → api.rs access），未通过不读不分配正文；头部总长 16 KiB（431）、头 5 s / 整请求 15 s 期限（408）、写 30 s 期限；正文按到达增量读；Transfer-Encoding 一律 411，Content-Length 非纯数字或多值不一致 400；/cgi-bin/api 的 HEAD 回 405（Allow: GET, POST）。groupicon 去掉全局锁：按 URL 去重、最多 4 个并发，忙时立即 404+Retry-After，缓存原子写。引用 NetProxy httpapi/server.go:159（ReadHeaderTimeout 5s/ReadTimeout 15s/MaxHeaderBytes 16<<10）、:321-328（鉴权在处理前、管理 API 不收 HEAD）、request.go:21-40（正文按 limit 读，超限 413）。
+- 未完成：面板 access.tsx（ksu://icon → getPackagesIcons → a=appicon → 占位，懒加载+限并发）与 groupicon.tsx 限并发/busy 重试、e2e.py 正向断言，留给下一轮。

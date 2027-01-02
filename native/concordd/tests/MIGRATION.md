@@ -837,3 +837,15 @@ settings.def 的两张表不改。参考：NetProxy dfa0788 `src/defaults/inboun
 |---|---|---|
 | `tests/daemon.rs`「stop while the core ignores SIGTERM」：supervisor 1 秒后 SIGKILL，`CONCORDD_LIMIT_STOP=4` 内答复 | 同处 | supervisor 的 SIGTERM 宽限改为 NetProxy `serviceStopTimeout` 10 秒（`lifecycle.go:24`），该段经新增的仅测试用 `CONCORDD_STOP_TIMEOUT_MS=1000` 仍为 1 秒，原断言不变；新增断言强杀写入 service.log 与 `run/last_error`（`ErrForcedTermination`） |
 | 无（新增） | `tests/service.rs` 金样之后一段、`src/supervisor.rs` `terminate_*` 单测 | 强杀的 `service stop` 返回 1、`restart` 不再启动、残留核心需强杀时启动失败 |
+
+## fix/http-api-icons：恢复 apk.rs 与 `?a=appicon`（用户要求恢复应用图标）
+
+b3 删除的 `src/apk.rs`（只保留图标，应用名不恢复）、`?a=appicon`、`run/icons` 缓存与清理恢复；新增按包名去重、最多 2 个并发读 APK，忙时 404 + Retry-After。
+
+| 用例 | 去向 |
+|---|---|
+| `tests/daemon.rs` 反向断言 "appicon: gone (unknown action)" | 改回 "appicon: obfuscated names, xxxhdpi bitmap chosen"、"appicon: adaptive icon -> foreground WebP (sparse table)"、"appicon: framework icon -> 404 (panel placeholder)"、"pm list packages -f once for all icons"、"no pm path per package"、"no-icon cache records the APK's mtime"、"updated APK read again despite the no-icon cache"；新增 "appicon: cached icon served with a day's browser cache"、"appicon: bad package refused" |
+| `tests/api.rs` `appicon-png`、`appicon-webp`、`appicon-none`、`appicon-bad`、`appicon-noapk` 及 golden | 恢复（golden 与 5d41481^ 相同） |
+| `src/apk.rs` `inflate_fixed_and_stored` | 恢复；`image_types` 仍在 `src/api.rs` |
+| "apps: labels from the APKs"、"appicon: zh-CN label (X-App-Label)" | 不恢复（只恢复图标） |
+| 面板 e2e 反向断言 "access: no icons from the APKs…" | 待面板改动（access.tsx 接 ksu://icon → a=appicon → 占位）时改回正向，见 docs/open-questions.md |

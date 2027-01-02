@@ -1,5 +1,9 @@
 # Changelog
 
+## 未发布（r11 之后）
+
+- concordd：恢复从 APK 读取应用图标（`?a=appicon`，限 2 并发、按 APK 变更失效）；HTTP 在读正文前先鉴权，限制头部 16 KiB、头 5 s/整请求 15 s/写 30 s 期限，拒绝 chunked（411）、非法 Content-Length（400）与 API 的 HEAD（405）；代理组图标下载改为按地址去重、最多 4 并发，忙时立即 404（fix/http-api-icons）。
+
 ## r11（2027-01-02）
 
 > 模块版本 v0.1.3（versionCode 1001）。本版经 CI 验证（含 build 与模拟器集成测试），尚未真机验证；真机点按清单见 `docs/device-check.md`。
