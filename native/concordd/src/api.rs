@@ -976,21 +976,26 @@ fn script_result(o: &Out, dflt: &str, tok: &str) -> R {
 fn kitecn_update(c: &Ctx) -> R {
     c.post_only()?;
     // BUG-8: the download runs without the state lock (the list is written atomically); only the
-    // reload of a changed list takes it. One download at a time.
-    static DL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let Ok(_d) = DL.try_lock() else {
-        return Err(fail("正在更新 kite-cn 网段，请稍后再试", "409 Conflict"));
-    };
+    // reload takes it. 问题 4: one download at a time is kitecn::update's own (a flock shared with
+    // the updater and the terminal): BUSY -> 409 at once.
     let l = Limit::Download;
     let t0 = std::time::Instant::now();
     let r = crate::kitecn::update(c.p, t0 + l.dur());
+    // 问题 2: a written list leaves its reload owed (run/kite-cn-reload.pending) until a holder of
+    // the state lock did it: here when the lock comes within LOCK_WAIT, else the updater (woken
+    // now) or the next press, which reloads even when the list did not change again (NetProxy
+    // worker/update.go:46-87: the subscription stays persisted with runtime_sync_pending and the
+    // next sync applies it)
     crate::updater::wake();
     let r = match r {
-        Ok(true) => {
-            let _g = lock!(c);
-            Ok(crate::kitecn::reload(c.p))
+        Ok(changed) if changed || crate::kitecn::reload_pending(c.p) => {
+            let Some(_g) = STATE_LOCK.take(c.p, LOCK_WAIT) else {
+                return Err(fail("kite-cn 网段已下载，核心正忙，稍后自动重新加载", "409 Conflict"));
+            };
+            Ok(crate::kitecn::updated(c.p, crate::kitecn::apply_pending(c.p)))
         }
-        Ok(false) => Ok(crate::kitecn::unchanged()),
+        Ok(_) => Ok(crate::kitecn::unchanged()),
+        Err(e) if e == crate::kitecn::BUSY => return Err(fail(&e, "409 Conflict")),
         Err(e) => Err(e),
     };
     match r {

@@ -39,6 +39,8 @@ pub fn active() -> bool {
 pub enum Job {
     Profile(String),
     KiteCn,
+    /// 问题 2: a written kite-cn list the core has not reloaded yet (kitecn.rs reload_pending)
+    KiteCnReload,
 }
 
 /// worker.go workerRetryDelay: base doubled per attempt up to max (transient 1 min .. 1 h,
@@ -113,6 +115,10 @@ pub fn plan(p: &Paths, ini: &Ini, kitecn_retry: u64, not_before: u64) -> Vec<(u6
     if kitecn_on(ini) {
         v.push((crate::kitecn::next_due(p).max(kitecn_retry).max(not_before), Job::KiteCn));
     }
+    // owed whatever the settings say now (the list was written): at once
+    if crate::kitecn::reload_pending(p) {
+        v.push((not_before, Job::KiteCnReload));
+    }
     v.sort_by_key(|x| x.0);
     v
 }
@@ -157,6 +163,14 @@ fn run_profile(p: &Paths, id: &str) -> bool {
         log(p, "updater", &format!("update failed for {name}: {why}（{} 分钟后重试）", delay / 60));
     }
     true
+}
+
+/// 问题 2: the owed kite-cn reload under the state lock (NetProxy worker/update.go:46-87
+/// applyRuntimeSync after the list was persisted). None when the lock stayed busy: still owed, the
+/// KiteCnReload job tries again in a minute.
+fn kitecn_reload(p: &Paths) -> Option<crate::kitecn::Reload> {
+    let _g = STATE_LOCK.take(p, COMMIT_WAIT)?;
+    Some(crate::kitecn::apply_pending(p))
 }
 
 pub fn start(p: Arc<Paths>) {
@@ -220,22 +234,33 @@ pub fn start(p: Arc<Paths>) {
                             Ok(changed) => {
                                 kitecn_retry = 0;
                                 kitecn_n = 0;
-                                if changed {
-                                    match STATE_LOCK.take(&p, COMMIT_WAIT) {
-                                        Some(_g) => {
-                                            let _ = run_service(&p, &["reload"], true, Limit::Apply);
-                                        }
-                                        None => log(
-                                            &p,
-                                            "updater",
-                                            "kite-cn: busy, the core reads the new list at its next reload or start",
-                                        ),
-                                    }
+                                // 问题 2: the reload stays owed until done (KiteCnReload)
+                                if (changed || crate::kitecn::reload_pending(&p)) && kitecn_reload(&p).is_none() {
+                                    log(&p, "updater", "kite-cn: busy, the reload is tried again in a minute");
+                                    busy = true;
                                 }
+                            }
+                            // 问题 4: the panel or the terminal is downloading it: not a failure
+                            Err(e) if e == crate::kitecn::BUSY => {
+                                ran.remove(&format!("{job:?}"));
+                                kitecn_retry = now_secs() + 60;
                             }
                             Err(e) => {
                                 kitecn_n += 1;
                                 kitecn_retry = now_secs() + retry_delay(kitecn_n, transient(&e));
+                            }
+                        }
+                    }
+                    Job::KiteCnReload => {
+                        crate::util::set_caller("updater:kite-cn");
+                        match kitecn_reload(&p) {
+                            None => busy = true,
+                            // a failed reload stays owed: again in 30 minutes (ran)
+                            Some(crate::kitecn::Reload::Failed) => {
+                                ran.insert(format!("{job:?}"), now);
+                            }
+                            Some(_) => {
+                                ran.remove(&format!("{job:?}"));
                             }
                         }
                     }
@@ -284,6 +309,12 @@ mod tests {
         fs::write(t.join("run/kite-cn.stamp"), "7000\n").unwrap();
         assert_eq!(plan(&p, &ini, 0, 0), vec![(7000 + 86400, Job::KiteCn)]);
         assert_eq!(plan(&p, &ini, 99999999, 0), vec![(99999999, Job::KiteCn)]);
+        // 问题 2: a reload still owed (the panel wrote the list, its lock wait ran out) is planned
+        // at once, whatever the kite-cn settings say now
+        fs::write(t.join("run/kite-cn-reload.pending"), "x\n").unwrap();
+        assert_eq!(plan(&p, &ini, 99999999, 5), vec![(5, Job::KiteCnReload), (99999999, Job::KiteCn)]);
+        let off = Ini::parse("SUB_AUTO_UPDATE=0\nEBPF_LOCAL_BYPASS_CN=0\nEBPF_SHARED_BYPASS_CN=0\n");
+        assert_eq!(plan(&p, &off, 0, 0), vec![(0, Job::KiteCnReload)]);
         let _ = fs::remove_dir_all(&t);
     }
 
