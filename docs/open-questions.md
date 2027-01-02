@@ -808,3 +808,76 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - 决定（r12 bughunt B3，APK 读取上限）：`Zip::read` 先按中央目录声明的大小判断再分配：stored 条目要求压缩前后大小相同且 ≤ 上限，deflate 条目压缩后与解压后都 ≤ 上限（原来放行到 4×上限+1 KiB）；resources.arsc 上限 64 MiB→16 MiB（`apk::ARSC_MAX`），超出即无图标（写 `.none`，面板显示占位）。单测 apk.rs entry_sizes_bounded_before_reading / oversized_resource_table_means_no_icon。
 - 引用：NetProxy 不解析 APK，由 PackageManager 出图，daemon 只收 ≤256 KiB 的图标（httpapi/apps.go:93-137 readAppIcon，:109）。
 - 理由：两个 APP_ICONS 槽同时读大 APK 时，原上限可分配数百 MiB，concordd 受 OOM 保护，内存压力转给前台应用；16 MiB 覆盖常见应用，超出者退化为占位（有意与 NetProxy 不同：NetProxy 没有这一步）。
+## DP-1（ck33 数据面审计）：切网时谁调用 `Engine::reset_network`：已定（listener 的默认接口监视器）
+
+- 现象（确认，按代码）：核心只在控制 API `network.update`（`interface_changed=true`）里 reset；Linux/Android 上核心自带的
+  网络监视只移 epoch；本仓库此前没有任何 `reset_network()` 调用，所以切网后核心不关旧连接、不清 DNS、不重置出站会话，
+  `subscribe_network_change` 的订阅方（ext interfaces 的 `interface_updated`、fake6）从不执行。
+- 决定：ext 新增 `network_reset`：listener 级的一对网络监视器 / 默认接口监视器（`StartState::listener_network`，TC 接口监视器
+  改为注册在同一对上，不再各建一对），inbound 全部起好后（含 fake6）在默认接口监视器上挂 reset 回调，默认接口真的变化时调
+  `deps.engine.reset_network()`（通用扩展点，补丁 0001 已有，不改核心补丁）；listener 关闭时先摘回调再关这对监视器。
+  - 启动首检不 reset（包括首检失败、之后才拿到结果的那次）；A→A 不 reset（监视器只在变化时回调）；默认路由消失（None）不 reset，
+    之后出现的默认接口算一次变化（A→无→B、A→无→A 各 reset 一次）。
+- sing-box 引用（确认，e04d310）：route/network.go:132-153（Linux/Android 默认建 NetworkUpdateMonitor + DefaultInterfaceMonitor）、
+  :201-206（`interfaceMonitor.RegisterCallback(r.notifyInterfaceUpdate)`）、:638-646（置 `networkResetPending`，started 后才分发）、
+  :673-677（无默认接口时 "missing default interface" 返回、不 reset）、:720-735（更新默认接口后 `ResetNetwork`）、
+  :584-611（`ResetNetwork` → inbound `InterfaceUpdated` → `router.ResetNetwork`）。NetProxy dfa0788 用的就是这个 sing-box。
+- 与上游的差别（决定 + 理由）：sing-box 的首检也置 `networkResetPending`，:257-259 启动时分发，于是 box 启动时 reset 一次；
+  那时还没有连接，等于空操作。kite-ebpf listener 是在运行中的核心里起的，每次应用配置都会重建，照搬会在每次改配置时关掉所有
+  连接，所以首检不 reset。reset 按 `tokio::runtime::Handle::try_current` 在 listener 启动时所在的运行时里执行（监视器回调在
+  自己的计时线程上）。gen 只产生一个 `type: ebpf` listener（gen.rs 丢弃 profile 自带的），故每次切网只 reset 一次（推断：
+  手写多个 ebpf listener 会各自 reset，后果只是多关一次连接）。
+- 顺带（推断）：E4「监视器启停窗口外的切网」在 listener 内不再出现——reset 只由这个 listener 自己在起好之后发起。
+- 单测：`ext/src/network_reset.rs` 四个（启动首检/A→A/A→B、首检迟到、无默认路由、关闭后不调），reset 以计数闭包代替
+  `EngineHooks::reset_network`。经核心事件总线到订阅方的测试见下文「r13 接口修复 / ① DP-1 合入」。
+- 2027-01-02 静态审查补丁（问题 8、9）：
+  - 问题 8（确认，按代码）：`NetworkReset::arm` 与 `TcInterfaceMonitor::start` 原先先读 `default_interface()` 再 `register`，
+    两步之间的默认接口变化两边都收不到（reset 会把之后第一次真变化当成启动首检、TC 环停在旧默认接口）。改为先 register 再读：
+    reset 在 gate 锁内 register + 读基线，与基线相同的那次回调在 `ResetGate::on_default` 里丢掉；TC 监视器先注册、再读、再
+    `activate`（未激活时回调只记名字不通知，`start` 末尾的 `notify_update` 补一轮）。参照 NetProxy dfa0788
+    `src/netproxyd/internal/worker/network_events_unix.go:89-101`（先订阅 netlink 再首次 `notify()` 读状态）、`network.go:232`（指纹相同跳过）。
+  - 问题 9（确认，按代码）：回调在 gate 锁外调 reset，`disarm` 返回后仍可能 reset。改为 reset 在 gate 锁内执行，`disarm`
+    在同一把锁上关 gate，因此会等正在跑的 reset 结束，之后不再 reset。参照 NetProxy `network.go:143-151`（取消后
+    `evaluationWait.Wait()` 等在跑的评估结束）。等待上限是一次 `Engine::reset_network`（推断：concord 7305c41
+    `crates/engine/src/engine.rs:566-574` 只关连接、清 DNS、重置出站会话，不关 listener、不等本 listener，不会反向等 disarm）。
+  - 单测：`network_reset.rs` `dp1_p8_change_during_arm_is_not_lost`、`dp1_p8_gate_drops_the_baseline_repeat`、
+    `dp1_p9_disarm_waits_for_a_running_reset`；`interfaces.rs` `p8_tc_monitor_keeps_a_change_made_while_attaching`。
+
+## r13 接口修复
+
+### r13 ebpf-iface（fix/r13-ebpf-iface，ebpf-interface-review-819ee8f 五条）
+
+- ① 切网不调 `reset_network`（DP-1）：决定 = 合入 fix/dp1-reset-network（f7c3760、ce79cf0，merge 保留原提交），实现与决定见上节「DP-1」。
+  参考：sing-box e04d310 route/network.go:720-735（新默认接口就位后 `ResetNetwork`）、:584-611（→ 各 inbound `InterfaceUpdated`）；
+  NetProxy dfa0788 跑的就是这个 sing-box（切网时核心 reset、eBPF inbound `InterfaceUpdated` 照跑），其 worker 对同样的 netlink 事件
+  重新评估（src/netproxyd/internal/worker/network.go:154-166）、先订阅再读（network_events_unix.go:89-101）。理由：kite 的核心不自带
+  默认接口监视，listener 自己的监视器是唯一能发起 reset 的地方。补测：ext `dp1_bus_tests::tc::r13_dp1_default_change_reaches_the_tc_monitor_through_the_bus`
+  （默认接口 wlan0→rmnet_data0 → `NetworkReset` → `EngineHooks::reset_network` → 按补丁 0002 总线形状的投递线程 → 真实
+  `TcInterfaceMonitor` 的订阅跑 `InterfaceUpdated`：generation 前进、cgroup `ResetNetworkState` 一次；停止后不再送达）、
+  `fake6::tests::r13_dp1_default_change_replans_fake6_through_the_bus`（同一链路到 fake6 订阅，`Fake6State::network_changed` 重算路由与规则）；
+  核心一侧 0002 `ext::tests::reset_network_reaches_network_subscribers`（真实 `Hooks::reset_network` → `Engine::reset_network` →
+  `concord-ext-events` 线程投递给 `subscribe_network_change` 订阅方，订阅丢弃后不再送达）。为什么拆成两半（确认）：ext 不在核心 workspace
+  成员里，dev-dependency 解析不到 concord-engine，且 core 作业 `--locked`，加依赖要改 0005 的 Cargo.lock 段；总线是 engine 的 pub(crate)。
+  未做：上节问题 14「fake6 改用 listener 级 `NetworkUpdateMonitor`」仍是待办（不在本次五条内）。
+- ② bypass_rule_set.rs 工作线程 spawn `expect`：决定 = 返回 `Err("start bypass rule-set worker: …")`，先 `scopes.stop(host)` 释放刚订阅的
+  规则集，listener 照常回滚（executor.rs `start_bypass_rule_sets` 已有 `Err` 分支）。参考：sing-box e04d310 inbound_policy.go:89-93
+  （启动刷新失败 `stopBypassRuleSetsLocked()` 后返回 err）；Go 的 `go`（:118）不会失败，NetProxy 无对应（没有规则集工作线程），按启动刷新失败
+  路径处理。理由：panic 发生在 listener start 里、无 `catch_unwind`，self-bypass 槽等不回滚。单测 config
+  `bypass_rule_set::tests::r13_worker_spawn_failure_is_an_error_and_stops_the_scopes`。
+- ③ 诊断锁：决定 = `DiagnosticsApiCache` 只在读 / 写时持锁、`compute` 放锁外，写回时只替换更旧的值；所有 `lock().unwrap()` 改
+  `unwrap_or_else(into_inner)`（runtime_diagnostics.rs、diagnostics_snapshot.rs `instance_id` / `samples`）；`KernelRuntimeGate` 的 busy
+  用 drop guard（`GateSlot`）释放。参考：sing-box diagnostics_api.go:17-28（`defer Unlock()`，Go mutex 不会中毒、net/http 恢复 handler panic）、
+  :66-67（`defer func(){ <-gate }()`）；NetProxy dfa0788 无诊断缓存（无对应），其 API 一律 `defer` 释放请求占用（httpapi/server.go:343
+  `defer group.Done()`、:352-353 `defer func(){ <-s.writeSlots }()`）。与上游差别：上游锁内计算只算一次；放锁外后同一过期窗口内的并发请求
+  可能各算一次（推断代价只是多一次快照）。理由：一次 panic 让 GET /ebpf 永久 panic、deep 永久 unknown。单测 config
+  `r13_cache_computes_outside_the_lock_and_survives_a_panic`、`r13_slow_compute_does_not_overwrite_a_fresher_value`、
+  `r13_kernel_gate_is_freed_when_the_scan_panics`；ext `diagnostics_snapshot::tests::r13_a_panicking_snapshot_does_not_break_later_requests`。
+- ④ 0004 JoinError 回 404：决定 = 只改 native/core-patches/0004：`Ok(Some)` 200、`Ok(None)` 404、`Err(JoinError)` 500，正文是控制器统一的
+  `{"message": "<route> diagnostics failed: <JoinError>"}`（含 panic 文本，同文件其它 500 的写法）。参考：NetProxy 无对应（不经 sing-box
+  控制器读诊断）；H2「永不 404」（sing-box started_service_ebpf.go:16-22）。理由：404 分不清「无此路由」与内部故障。单测 0004
+  `routes::extension_diagnostics_tests::a_panicking_hook_answers_500_with_the_reason`（CI core-ebpf-ext 作业新增步骤）；本地
+  `cargo xtask build-core --prepare` 六个补丁全部应用（确认）。
+- ⑤ diagnostics.rs H8 注释：原文「推断 0002 `ExtensionListeners::reconcile` 可能先起新 listener 再关旧的」与补丁不符——reconcile 先关
+  spec 变了 / 被删的 listener 再起新的，`ListenerSet::stop` 全关（确认，0002 ext.rs）。改为如实描述，实例校验保留为防御。NetProxy 无对应。
+  同一错误前提还出现在上文「问题 7」（fake6 close，「重载时新 listener 先起、旧的后关」），不在本次范围，未改（待另议）。
+- 审查第 5 条（GET /ebpf 与 `sing-box api ebpf` schema 不兼容）：不改，diagnostics.rs H7 已登记为有意偏离（concordd 不消费 GET /ebpf）。

@@ -299,9 +299,7 @@ impl Fake6Resource {
         let (state, (subscription, monitor), built) = subscribe_then_build(
             state,
             |state| {
-                let on_change = state.clone();
-                let subscription =
-                    deps.engine.subscribe_network_change(Box::new(move || system_network_changed(&on_change)));
+                let subscription = follow_network_change(deps.engine.as_ref(), state, system_network_changed);
                 (subscription, start_fake6_monitor(state))
             },
             |state| state.build(egress),
@@ -316,6 +314,18 @@ impl Fake6Resource {
         }
         Ok(resource)
     }
+}
+
+/// The coordinated network change (`EngineHooks::subscribe_network_change`, delivered after
+/// `Engine::reset_network`, patch 0002) re-plans fake6 with `on_change`; `system_network_changed` in
+/// production (r13 ①: tests reach it through the engine's bus, `crate::dp1_bus_tests`).
+fn follow_network_change(
+    engine: &dyn concord_common::ext::EngineHooks,
+    state: &Arc<Mutex<Fake6State>>,
+    on_change: impl Fn(&Mutex<Fake6State>) + Send + Sync + 'static,
+) -> Subscription {
+    let state = state.clone();
+    engine.subscribe_network_change(Box::new(move || on_change(&state)))
 }
 
 /// Problem 4 (bughunt2 2027-01-02): subscribe first, then build under the state lock.
@@ -509,6 +519,49 @@ mod tests {
         });
         assert!(k.calls.is_empty(), "{:?}", k.calls);
         assert_eq!(refreshed, 0);
+    }
+
+    /// r13 ① (DP-1; sing-box e04d310 route/network.go:720-735, :584-611): a default-interface
+    /// change on the listener's monitor → `NetworkReset` → `EngineHooks::reset_network` → the
+    /// engine's network-change bus (patch 0002's shape, [`crate::dp1_bus_tests::BusHooks`]) →
+    /// fake6's subscription re-plans concord6 (`Fake6State::network_changed`), once per real
+    /// change; after the resource dropped its subscription nothing reaches it.
+    #[test]
+    fn r13_dp1_default_change_replans_fake6_through_the_bus() {
+        use crate::dp1_bus_tests::{settable_default, BusHooks};
+        use core_ebpf_tc::rtnl_monitor::DefaultInterface;
+        let bus = BusHooks::new();
+        let a: Ipv6Addr = "fd00:c0c0::1".parse().unwrap();
+        let mut fake6 = Fake6::new(a, 0x2020000);
+        fake6.index = Some(9);
+        let state = Arc::new(Mutex::new(Fake6State { fake6, egress: None, closed: false }));
+        let kernel = Arc::new(Mutex::new(Kernel::default()));
+        let subscription = {
+            let kernel = kernel.clone();
+            follow_network_change(bus.as_ref(), &state, move |state| {
+                let mut k = kernel.lock().unwrap();
+                state.lock().unwrap().network_changed(&mut *k, |_, _| Ok(false));
+            })
+        };
+        let (default, next) = settable_default((8, "wlan0"));
+        default.post_check_update(); // the start-up check
+        let _reset = crate::network_reset::NetworkReset::arm(&default, crate::network_reset::engine_reset(bus.clone()));
+        *next.lock().unwrap() = Some(DefaultInterface { index: 19, name: "rmnet_data0".into() });
+        default.post_check_update();
+        assert!(bus.wait_delivered(1));
+        assert_eq!(
+            kernel.lock().unwrap().calls,
+            ["links", "addresses6", "routes", "rules6", "route_add", "rule_add"],
+            "the network change re-planned concord6's route and rule"
+        );
+        drop(subscription);
+        assert_eq!(bus.network_subscribers(), 0);
+        kernel.lock().unwrap().calls.clear();
+        *next.lock().unwrap() = Some(DefaultInterface { index: 8, name: "wlan0".into() });
+        default.post_check_update();
+        assert!(bus.wait_delivered(2));
+        assert!(kernel.lock().unwrap().calls.is_empty());
+        assert_eq!(bus.resets.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// bughunt2 problem 4: the followers are subscribed before the build. An update delivered

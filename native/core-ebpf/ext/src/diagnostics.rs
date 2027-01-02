@@ -35,9 +35,11 @@
 //! - H8 decision (not upstream, which enumerates every inbound): one slot keyed by the listener
 //!   instance, as kite runs a single `kite-ebpf` listener (config `get_ebpf_diagnostics`). A
 //!   listener registering replaces the slot; one unregistering clears it only while the slot is
-//!   still its own, so an old listener closing after its replacement started leaves the new one in
-//!   place (inferred: patch 0002 `ExtensionListeners::reconcile` may start the new listener before
-//!   closing the old one).
+//!   still its own. In the core an old listener never unregisters after its replacement
+//!   registered: patch 0002 `ExtensionListeners::reconcile` closes every listener whose spec
+//!   changed or that the profile dropped before it starts the new ones (and `ListenerSet::stop`
+//!   closes them all), so the instance check is a guard for a caller that overlaps two listeners,
+//!   not for the core's reload order (r13 ⑤; an earlier note here said the opposite).
 //! - H9 merging kernel runtimes starts from `pass`, keeps the latest `observed_at`, keeps each
 //!   program and map id once, takes the worst status (pass < unknown < warning < degraded) and the
 //!   last non-empty errors, and leaves the entries it read untouched

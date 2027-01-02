@@ -564,3 +564,32 @@ fn migrated_every_failure_is_retried_and_only_rebuild_is_unrecoverable() {
     assert!(!s.refresh_dirty(&mut h));
     assert!(h.tc.applied.is_empty() && h.cgroup.applied.is_empty() && h.rewrite.applied.is_empty());
 }
+
+// r13 ② (inbound_policy.go:89-93 stop + return on a failed start; Go's `go` at :118 cannot fail,
+// NetProxy dfa0788 has no counterpart): a worker thread that cannot be spawned is a start error,
+// not a panic; the scopes just started are stopped again (subscriptions released), no worker is
+// recorded, and a later start with a working spawner succeeds.
+#[test]
+fn r13_worker_spawn_failure_is_an_error_and_stops_the_scopes() {
+    let rs = BypassRuleSets::new(scopes(&["a"], &["b"]), Host::new());
+    let refuse: &SpawnWorker<'_> = &|_, _| Err(std::io::Error::from_raw_os_error(libc_eagain()));
+    let err = rs.start_with(refuse).unwrap_err();
+    assert!(err.0.starts_with("start bypass rule-set worker: "), "{}", err.0);
+    assert!(!rs.worker_running());
+    {
+        let guard = rs.lock();
+        let (s, h) = &*guard;
+        assert!(!s.local.started && !s.shared.started);
+        assert_eq!(h.events.iter().filter(|e| e.starts_with("sub ")).count(), 2);
+        assert!(h.events.contains(&"unsub false a".to_string()), "{:?}", h.events);
+        assert!(h.events.contains(&"unsub true b".to_string()), "{:?}", h.events);
+    }
+    rs.start().unwrap();
+    assert!(rs.worker_running());
+    rs.stop();
+}
+
+/// EAGAIN, what `pthread_create` answers when no thread can be made.
+fn libc_eagain() -> i32 {
+    11
+}
