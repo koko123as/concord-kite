@@ -117,6 +117,9 @@ def main():
             # (the exit-address 502 and the strict CN direct GET /ebpf 404 went with exitip.rs and
             # cngate.rs in b3, MIGRATION.md: either is now an unexpected answer)
             # the time limit answers the hung-action tests provoke on purpose (counted below)
+            # r14 A5R: answers the test fakes through page.route on purpose (audit/a5r.md)
+            if r.headers.get("x-e2e-expected") == "1":
+                return
             # S1 F3: the mock core's "all proxies timeout" for AUTO's group delay test, on purpose
             if r.status == 504 and "/group/AUTO/delay" in u:
                 return
@@ -378,6 +381,228 @@ def main():
         page.locator(".group-head", has_text="BIG").first.click()
         page.unroute(rp_big)
         page.unroute(rp_all)
+        # ------------------------------------------------------------ r14 A5R (audit/a5r.md)
+        # Answers faked through page.route carry x-e2e-expected: 1 (on_response lets them through).
+        # Held routes are answered later from here (a handler that sleeps would block this thread).
+        ACAO = {"Access-Control-Allow-Origin": "*", "x-e2e-expected": "1"}
+        rp_proxies = re.compile(r"127\.0\.0\.1:\d+/proxies$")
+
+        def pc(group, n):
+            return page.locator(f'.proxy-card[data-proxy^="{group}"]', has_text=n)
+
+        def ctl_count(pred):
+            k = 0
+            for line in read(CTL_CALLS).splitlines():
+                try:
+                    k += 1 if pred(json.loads(line)) else 0
+                except ValueError:
+                    pass
+            return k
+
+        gets = lambda: ctl_count(lambda c: c.get("m") == "GET" and c.get("p") == "/proxies")
+        puts = lambda: ctl_count(lambda c: c.get("m") == "PUT" and c.get("p") == "/proxies/PROXY")
+
+        def held_route(store):
+            def h(route):
+                if route.request.method == "OPTIONS":
+                    route.continue_()
+                else:
+                    store.append(route)
+            return h
+
+        def answer(route, status=200, body=None):
+            try:
+                if body is None:
+                    route.fulfill(status=status, headers=ACAO)
+                else:
+                    route.fulfill(status=status, headers=ACAO, json=body)
+            except Exception:
+                pass
+
+        tab("仪表盘")
+        tab("代理")
+        page.wait_for_selector('.proxy-card[data-proxy^="PROXY"]')
+        # A5R-2: a delay measured on one core is not shown for another (NetProxy PolicyViewModel.kt:
+        # 233-235: another core instance cancels the tests and forgets what was tested), and a test
+        # still running on the old core does not write its answer into the new one's view
+        check(wait_for(lambda: pc("PROXY", "HK 01").locator(".delay", has_text="88 ms").count() > 0), "r14 A5R-2: (before) HK 01 shows this session's 88 ms")
+        held_d = []
+        rp_hk = re.compile(r"/proxies/HK%2001/delay\?")
+        page.route(rp_hk, held_route(held_d))
+        pc("PROXY", "HK 01").locator(".delay").click()
+        wait_for(lambda: held_d)
+
+        def bump_status(route):
+            try:
+                r = route.fetch()
+                j = r.json()
+                j["configAt"] = (j.get("configAt") or 0) + 777
+                route.fulfill(response=r, json=j)
+            except Exception:
+                pass
+
+        rp_status = re.compile(r"/cgi-bin/api\?a=status")
+        page.route(rp_status, bump_status)
+        check(wait_for(lambda: pc("PROXY", "HK 01").locator(".delay", has_text="120 ms").count() > 0, 15), "r14 A5R-2: another core instance (configAt changed) shows the core's own delay, not the old session's")
+        if held_d:
+            answer(held_d[0], 200, {"delay": 77})
+        page.wait_for_timeout(800)
+        check(pc("PROXY", "HK 01").locator(".delay", has_text="77 ms").count() == 0, "r14 A5R-2: a test answered by the old core is dropped")
+        page.unroute(rp_hk)
+        page.unroute(rp_status)
+        page.wait_for_timeout(4500)
+        # A5R-7: one selection at a time; afterwards the groups are read again from the core
+        # (NetProxy PolicyViewModel.kt:78-80, 336-375; service/policy.go:286-295)
+        held_p = []
+        rp_put = re.compile(r"127\.0\.0\.1:\d+/proxies/PROXY$")
+        page.route(rp_put, held_route(held_p))
+        n0 = puts()
+        pc("PROXY", "HK 01").click()
+        wait_for(lambda: held_p)
+        try:
+            pc("PROXY", "DIRECT").click(timeout=1500)
+        except Exception:
+            pass
+        page.wait_for_timeout(600)
+        check(len(held_p) == 1, f"r14 A5R-7: no second selection while one is being sent ({len(held_p)} PUT)")
+        g0 = gets()
+        for r in held_p:
+            try:
+                r.continue_()
+            except Exception:
+                pass
+        check(wait_for(lambda: puts() >= n0 + 1 and gets() > g0), "r14 A5R-7: after the selection the groups are read again (GET /proxies)")
+        check(not ctl(lambda c: c.get("m") == "PUT" and c.get("p") == "/proxies/PROXY" and (c.get("b") or {}).get("name") == "DIRECT"), "r14 A5R-7: the second click sent nothing")
+        page.unroute(rp_put)
+        held_p.clear()
+        page.route(rp_put, lambda route: route.continue_() if route.request.method == "OPTIONS" else answer(route, 400, {"message": "Selector update error: e2e"}))
+        g1 = gets()
+        pc("PROXY", "DIRECT").click()
+        check(banner("Selector update error: e2e"), "r14 A5R-7: a refused selection is said")
+        check(wait_for(lambda: gets() > g1), "r14 A5R-7: after a refused selection the groups are read again, not rolled back locally")
+        check(wait_for(lambda: "selected" in (pc("PROXY", "HK 01").get_attribute("class") or "")), "r14 A5R-7: the core's selection (HK 01) is shown")
+        page.unroute(rp_put)
+        # A5R-8: a later read that fails is said, with 重试 (NetProxy PolicyScreen.kt:208-216)
+        page.route(rp_proxies, lambda route: route.continue_() if route.request.method == "OPTIONS" else answer(route, 500, {"message": "e2e boom"}))
+        tab("仪表盘")
+        tab("代理")
+        check(wait_for(lambda: page.locator(".op-error", has_text="无法读取节点").count() > 0 and page.locator(".group-head", has_text="PROXY").count() > 0), "r14 A5R-8: a failed read with groups shown says 无法读取节点")
+        page.unroute(rp_proxies)
+        if page.locator(".op-error .op-retry").count():
+            page.locator(".op-error .op-retry").first.click()
+        check(wait_for(lambda: page.locator(".op-error", has_text="无法读取节点").count() == 0), "r14 A5R-8: 重试 reads again")
+        # A5R-5 / A5R-4: a node whose test errs (the core's 503) is a result, 失败, no error banner
+        # (NetProxy PolicyViewModel.kt:63-69, PolicyNodeCard.kt:165, strings.xml:101)
+        rp_us = re.compile(r"/proxies/US%2003/delay\?")
+        page.route(rp_us, lambda route: route.continue_() if route.request.method == "OPTIONS" else answer(route, 503, {"message": "An error occurred in the delay test"}))
+        pc("PROXY", "US 03").locator(".delay").click()
+        check(wait_for(lambda: pc("PROXY", "US 03").locator(".delay.bad", has_text="失败").count() > 0), "r14 A5R-4/5: a node whose test errs shows 失败")
+        page.wait_for_timeout(500)
+        check(page.locator(".banner", has_text="An error occurred in the delay test").count() == 0, "r14 A5R-5: a node's 503 is no error banner")
+        page.unroute(rp_us)
+        # A5R-3: 0-799 ms good, 800-1499 slow, 1500+ bad (NetProxy PolicyNodeCard.kt:171-175)
+        vals = [700, 1200, 1600]
+        page.route(rp_hk, lambda route: route.continue_() if route.request.method == "OPTIONS" else answer(route, 200, {"delay": vals.pop(0) if vals else 1}))
+        for v, cls in ((700, "good"), (1200, "slow"), (1600, "bad")):
+            pc("PROXY", "HK 01").locator(".delay").click()
+            check(wait_for(lambda: pc("PROXY", "HK 01").locator(f".delay.{cls}", has_text=f"{v} ms").count() > 0), f"r14 A5R-3: {v} ms is {cls}")
+        page.unroute(rp_hk)
+        # A5R-6 / A5R-9 / A5R-10: groups added to /proxies: REJ (a reject member), ONLYREJ (nothing to
+        # test), EMPTY (no members), SORT (to sort)
+        def add_groups(route):
+            try:
+                r = route.fetch()
+                j = r.json()
+                p = j["proxies"]
+                p["S-b"] = {"name": "S-b", "type": "Vmess", "history": [{"time": "2027-01-01T00:00:00Z", "delay": 300}]}
+                p["S-a"] = {"name": "S-a", "type": "Trojan", "history": []}
+                p["S-c"] = {"name": "S-c", "type": "Shadowsocks", "history": [{"time": "2027-01-01T00:00:00Z", "delay": 100}]}
+                p["REJ"] = {"name": "REJ", "type": "Selector", "now": "HK 01", "all": ["REJECT", "HK 01"], "history": []}
+                p["ONLYREJ"] = {"name": "ONLYREJ", "type": "Selector", "now": "REJECT", "all": ["REJECT"], "history": []}
+                p["EMPTY"] = {"name": "EMPTY", "type": "Selector", "now": "", "all": [], "history": []}
+                p["SORT"] = {"name": "SORT", "type": "Selector", "now": "S-b", "all": ["S-b", "S-a", "S-c"], "history": []}
+                route.fulfill(response=r, json=j)
+            except Exception:
+                pass
+
+        page.route(rp_proxies, add_groups)
+        rp_rej = re.compile(r"/group/REJ/delay\?")
+        page.route(rp_rej, lambda route: route.continue_() if route.request.method == "OPTIONS" else answer(route, 200, {"HK 01": 60}))
+        tab("仪表盘")
+        tab("代理")
+        page.locator(".group-head", has_text="PROXY").first.click()
+        page.wait_for_selector(".group-head >> text=ONLYREJ")
+        page.locator(".group-head").filter(has=page.locator("b", has_text=re.compile(r"^REJ$"))).click()
+        page.wait_for_selector('.proxy-card[data-proxy^="REJ"]')
+        check(pc("REJ", "REJECT").locator(".delay").count() == 0, "r14 A5R-6: a reject member has no delay badge")
+        page.locator(".group-head").filter(has=page.locator("b", has_text=re.compile(r"^REJ$"))).locator("[aria-label='延迟测试']").click()
+        check(wait_for(lambda: pc("REJ", "HK 01").locator(".delay", has_text="60 ms").count() > 0), "r14 A5R-6: (group test answered)")
+        check(pc("REJ", "REJECT").locator(".delay").count() == 0, "r14 A5R-6: a group test does not mark a reject member")
+        page.locator(".group-head").filter(has=page.locator("b", has_text=re.compile(r"^REJ$"))).click()
+        only = page.locator(".group-head").filter(has=page.locator("b", has_text=re.compile(r"^ONLYREJ$")))
+        only.click()
+        page.wait_for_timeout(300)
+        check(only.locator("[aria-label='延迟测试']").count() == 0, "r14 A5R-6: a group with nothing to test has no delay test button")
+        only.click()
+        empty = page.locator(".group-head").filter(has=page.locator("b", has_text=re.compile(r"^EMPTY$")))
+        empty.click()
+        check(wait_for(lambda: page.locator("text=该分组暂时没有节点").count() > 0), "r14 A5R-9: an empty group says 该分组暂时没有节点")
+        empty.click()
+        srt = page.locator(".group-head").filter(has=page.locator("b", has_text=re.compile(r"^SORT$")))
+        srt.click()
+        page.wait_for_selector('.proxy-card[data-proxy^="SORT"]')
+        order = lambda: [t.strip() for t in page.locator('.proxy-card[data-proxy^="SORT"] .proxy-name').all_inner_texts()]
+        check(order() == ["S-b", "S-a", "S-c"], f"r14 A5R-10: default order is the config's ({order()})")
+        for label, want in (("名称", ["S-a", "S-b", "S-c"]), ("协议", ["S-c", "S-a", "S-b"]), ("延迟", ["S-c", "S-b", "S-a"])):
+            if page.locator(".bar-btn[aria-label='排序']").count():
+                page.locator(".bar-btn[aria-label='排序']").click()
+                page.locator(".sheet .row", has_text=label).first.click()
+            check(wait_for(lambda: order() == want, 4), f"r14 A5R-10: sort by {label} ({order()})")
+        check(page.evaluate("localStorage.getItem('concord/proxies-sort')") == "delay", "r14 A5R-10: the sort is remembered")
+        if page.locator(".bar-btn[aria-label='排序']").count():
+            page.locator(".bar-btn[aria-label='排序']").click()
+            page.locator(".sheet .row", has_text="默认").first.click()
+        srt.click()
+        page.unroute(rp_rej)
+        page.unroute(rp_proxies)
+        # A5R-11: back in the foreground the groups are read again (NetProxy PolicyViewModel.kt:135-151)
+        tab("仪表盘")
+        tab("代理")
+        page.wait_for_timeout(800)
+        g2 = gets()
+        page.evaluate("""() => { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+            document.dispatchEvent(new Event('visibilitychange'));
+            Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+            document.dispatchEvent(new Event('visibilitychange'));
+            delete document.visibilityState; }""")
+        check(wait_for(lambda: gets() > g2, 5), "r14 A5R-11: back in the foreground the proxies page reads the groups again")
+        # A5R-13 / A5R-12: 代理集合 — a failed read is an error with 重试, not 暂无数据; a health check
+        # is waited for up to 2 minutes (NetProxy PolicyScreen.kt:188-194; PolicyViewModel.kt:282)
+        rp_prov = re.compile(r"127\.0\.0\.1:\d+/providers/proxies$")
+        page.route(rp_prov, lambda route: route.continue_() if route.request.method == "OPTIONS" else answer(route, 500, {"message": "e2e providers"}))
+        page.locator(".bar-btn[aria-label='代理集合']").click()
+        check(wait_for(lambda: page.locator(".empty", has_text="无法读取代理集合").count() > 0), "r14 A5R-13: a failed read says 无法读取代理集合")
+        check(page.locator("text=暂无数据").count() == 0, "r14 A5R-13: a failed read is not 暂无数据")
+        page.unroute(rp_prov)
+        if page.get_by_role("button", name="重试").count():
+            page.get_by_role("button", name="重试").first.click()
+        check(wait_for(lambda: page.locator(".row", has_text="sub1").count() > 0), "r14 A5R-13: 重试 reads the providers")
+        if not page.locator(".row", has_text="sub1").count():
+            back()
+            page.locator(".bar-btn[aria-label='代理集合']").click()
+            page.wait_for_selector(".row >> text=sub1")
+        held_h = []
+        rp_hc = re.compile(r"/providers/proxies/sub1/healthcheck$")
+        page.route(rp_hc, held_route(held_h))
+        page.locator(".row", has_text="sub1").locator("[aria-label='测试']").click()
+        wait_for(lambda: held_h)
+        page.wait_for_timeout(31500)
+        if held_h:
+            answer(held_h[0], 204)
+        check(banner("sub1 已测试", 8000), "r14 A5R-12: a provider's health check longer than 30 s is waited for")
+        check(page.locator(".banner", has_text="没有回应").count() == 0, "r14 A5R-12: no time-limit error for a long health check")
+        page.unroute(rp_hc)
+        back()
         # (the exit address following the selected node, its failure and retry went with a=exitip)
         tab("仪表盘")
         check(not ctl(lambda c: c.get("p", "").startswith("/ebpf")), "dashboard: the core's GET /ebpf is never asked (kited-era state gone)")
