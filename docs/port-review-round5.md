@@ -5005,3 +5005,22 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
   2. 无 .boot 戳的 pid 文件（旧版本写的）在 boot 时一律删除、运行中 alive_exe 则接受；同一 boot 内模块升级后再跑 boot 可能丢失对旧核心的跟踪（推断，概率低）。
   3. module.rs:224 迁移旧 httpd/updater/watchdog 与 web.rs:133 legacy guard 仍用 cmdline 子串 `alive()`，属遗留迁移路径，可保留（确认范围）。
 - 结论：**有条件通过 @9ab2041**：run 53199686327 build success 后即通过。
+
+## §268 审查：eBPF 诊断未定结论不算通过（422）且结论不写「可用」（origin/fix/diag-fake6-accuracy @fa667e6 = d850ee2 + 65019f2 + fa667e6，基于 integrate/ebpf 6500aa8）（非作者审，r12 R3）
+
+### fa667e6（git diff 65019f2 fa667e6，确认）
+- `ebpfview.rs`：`Verdict` 新增 `Inconclusive`；判定顺序 必要项失败→不可用、`req_unknown > 0 || !err_explained`→无法确认、警告/可选项未确认/假 IPv6 注意事项→可用但有注意事项、其余→可用。`passed = req_fail == 0 && req_unknown == 0 && err_explained`，并 `debug_assert_eq!(passed, Usable|UsableWithNotes)`。与 NetProxy host/ebpf.go:53-55（`probeErr != nil || report.Result != "preflight_passed"` → 422 `ebpf.unsupported`）对齐（确认）。
+- 结论文字：`无法确认：必要检查「<标题>」查不出，见「未确认」项；eBPF 能力检查未通过`；核心报告未列项时为「N 项必要检查查不出（核心报告未列出是哪项…）」；命令错误解释不了时为「诊断命令未正常完成…」。三种文案均不含「可用」（确认，逐字读 format!）。
+- `ebpfdiag.rs::run`：`passed` 直接取 `v.passed`，不通过走 `DiagError::Unsupported(data)`，api.rs 回 422 且仍带 `text`（确认）。`Verdict` 只在 ebpfview.rs 内 match，其余调用方只读 `.passed`（git grep，确认）。
+- 单测：`probe_report_inconclusive` 期望恢复为 `ebpf.unsupported`（与 6500aa8 基线及 NetProxy host/ebpf_test.go:52 相同；d850ee2 曾改为通过，本提交撤销）；`api.rs::ebpf_diag_answers` 加 inconclusive → 422 + 「结论: 无法确认：1 项必要检查查不出」+ 不含「结论: 可用」；`ebpf_diag_parse_and_format`、`real_required_unknown_says_what_why_and_how` 改断言为「无法确认」且 `!passed`；新增 `inconclusive_is_not_a_pass_and_never_reads_usable`（6 组表驱动 + 核心 inconclusive 未列项 + 无法解释的命令错误，均断言 passed ⇔ 结论行以「可用」开头）（确认）。
+- 削弱测试检查：整分支（6500aa8..fa667e6）被删的 assert 只有 4 行，均是旧文案（「eBPF 能力预检通过」「部分必要检查无法确认」等）换成新文案的等价断言；无 `#[ignore]`、无删测试函数；MIGRATION.md 已登记每处断言变化（确认）。
+- 文档：open-questions.md「eBPF 诊断结论」第 1 条改为四种结论、撤销 inconclusive 回 200 的偏离；CHANGELOG「未发布」同步（确认）。
+
+### 整分支其余部分（d850ee2 / 65019f2，确认读过 diff）
+- options API 加 `IPV6_EFFECTIVE` / `IPV6_BY_EBPF`，由 `settings::core_ipv6` 统一（gen.rs 同用），面板覆写页在 eBPF IPv6 强制时锁定开关；`fake6_not_projected_reason` 增加 EBPF_LOCAL_IPV6=0 一项。golden options*.body 更新；release.yml cgi 对比已知漂移 14→16（options / options-after），MIGRATION.md 已登记。
+
+### CI：run 53283863520 @fa667e6（workflow_dispatch，8 作业全 success，确认）
+- concordd 作业 `cargo test --release --bins`：168 passed，其中 `ebpfdiag::tests::probe_report_inconclusive`、`ebpfdiag::tests::ebpf_diag_parse_and_format`、`api::tests::ebpf_diag_answers`、`ebpfview::tests::inconclusive_is_not_a_pass_and_never_reads_usable`、`settings::tests::core_ipv6_follows_the_ebpf_paths` 均 ok（日志逐条见到）。
+- build 作业：bins 168 passed、tests/api.rs 通过、panel-e2e 209 passed 0 failed（含「覆写 / IPv6 on and locked while eBPF IPv6 forces it」三条）；cgi 对比步 `16 check(s) failed` 正好等于登记的 16 项已知漂移（仅对比、不计）。
+- 非阻断（推断）：核心因无内置对象必然 inconclusive 时，若其余必要项均通过，concordd 把「selected … eBPF object」改判「需启动验证」后仍回 200「可用…」——这是 open-questions 第 2 条明示的有意差别，不属本修复回退；待 core-ebpf-tools 接上 AyaTcLoader 后应自然消失。
+- 结论：**通过 @fa667e6**，可进 r12 合并。
