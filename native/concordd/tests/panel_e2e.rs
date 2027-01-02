@@ -197,6 +197,9 @@ fn panel_e2e() {
         .env("CALLS", t.join("calls"))
         .env("FLAGS", &t)
         .env("CTL_CALLS", t.join("ctl-calls"))
+        // r14 A1-10: e2e.py opens webroot/index.html with a fake ksu.exec running this concordd
+        .env("CONCORDD", &cb)
+        .env("WEBROOT", repo.join("webroot"))
         .env("SHOTS", std::env::var("SHOTS").unwrap_or_default()));
     for l in o.out.lines().chain(o.err.lines()) {
         if let Some(m) = l.strip_prefix("ok   ").or_else(|| l.strip_prefix("ok ")) {

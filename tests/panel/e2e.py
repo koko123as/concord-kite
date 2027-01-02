@@ -15,7 +15,9 @@ DATA = os.environ["DATA"]
 CALLS = os.environ["CALLS"]
 CTL_CALLS = os.environ["CTL_CALLS"]
 SHOTS = os.environ.get("SHOTS", "")
-FLAGS = os.environ.get("FLAGS", "")  # flag files that make `concordd service` diag / stop, the update check (fake curl) hang
+FLAGS = os.environ.get("FLAGS", "")
+CONCORDD = os.environ.get("CONCORDD", "")  # the concordd under test (webroot's ksu.exec runs it)
+WEBROOT = os.environ.get("WEBROOT", "")  # the module's webroot/ (the KernelSU manager's page)  # flag files that make `concordd service` diag / stop, the update check (fake curl) hang
 BASE = f"http://127.0.0.1:{PORT}/"
 
 failures = 0
@@ -1061,6 +1063,32 @@ def main():
             page.locator(".side-item", has_text="代理").click()
             page.wait_for_timeout(600)
             shot("41-wide-proxies")
+
+        # ------------------------------------------------------------ webroot (r14 A1-10)
+        # the module manager's page opens the panel at WEB_PORT (this test's port is not 9091),
+        # not a fixed :9091: a fake KernelSU ksu.exec runs the page's commands with the real
+        # concordd on this test's module dir
+        if check(bool(CONCORDD and WEBROOT), "webroot: CONCORDD / WEBROOT given"):
+            import subprocess
+
+            def ksu_exec(c):
+                c = c.replace("/data/adb/concord/bin/concordd", CONCORDD).replace("/data/adb/concord/", DATA.rstrip("/") + "/")
+                r = subprocess.run(["sh", "-c", c], capture_output=True, text=True, timeout=20, env=dict(os.environ, CONCORD_DIR=DATA))
+                return [r.returncode, r.stdout, r.stderr]
+
+            wctx = browser.new_context(viewport={"width": 390, "height": 844})
+            wctx.expose_function("__ksuExec", ksu_exec)
+            wctx.add_init_script("window.ksu = { exec: function (c, o, cb) { window.__ksuExec(c).then(function (r) { window[cb](r[0], r[1], r[2]); }); } };")
+            wp = wctx.new_page()
+            werr = []
+            wp.on("pageerror", lambda e: werr.append(str(e)))
+            wp.goto("file://" + os.path.join(WEBROOT, "index.html"))
+            check(wait_for(lambda: wp.locator("#a").get_attribute("href") == BASE and BASE in wp.locator("#u").inner_text()), f"webroot: the page shows the panel at WEB_PORT ({BASE}), not :9091 (A1-10)")
+            wp.locator("#a").click()
+            check(wait_for(lambda: wp.url.startswith(BASE)), f"webroot: 在这里打开面板 opens {BASE} ({wp.url[:60]}) (A1-10)")
+            check(wp.wait_for_selector(".bar-title >> text=仪表盘", timeout=8000) is not None and "token" not in wp.url, "webroot: 在这里打开面板 signs in at WEB_PORT (A1-10)")
+            check(not werr, "webroot: no page errors" + ("" if not werr else ": " + " | ".join(werr[:4])))
+            wctx.close()
 
         page.wait_for_timeout(500)
         # §5 decision: the panel never reads GET a=mode (it shows the core's mode from GET /configs
