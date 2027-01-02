@@ -387,7 +387,19 @@ def main():
         check("ipinfo.io" not in json.dumps(failed_requests), "dashboard: the browser never asks an IP service itself")
 
         # ------------------------------------------------------------ profiles
+        # A2-9 (r14): a first read of the profile list that failed says so with 重试 instead of
+        # spinning forever (a fresh page load, a=profiles answers 503)
+        idle()
+        prof_get = re.compile(r"/cgi-bin/api\?a=profiles\b")
+        page.route(prof_get, lambda route: route.fulfill(status=503, content_type="application/json", body='{"ok":false,"error":"busy"}') if route.request.method == "GET" else route.continue_())
+        page.reload()
+        page.wait_for_selector(".bar-title >> text=仪表盘")
         tab("配置")
+        check(wait_for(lambda: page.locator(".empty", has_text="读取配置列表失败").count() > 0), "profiles: failed first list read says so, no endless spinner (A2-9)")
+        check(page.locator(".empty", has_text="busy").count() > 0 and page.locator(".loading-full").count() == 0, "profiles: failed first list read shows the error, not the spinner (A2-9)")
+        page.unroute(prof_get)
+        page.locator(".empty .btn", has_text="重试").click()
+        check(wait_for(lambda: page.locator(".profile-item", has_text="机场 A").count() > 0), "profiles: list read after 重试 (A2-9)")
         page.wait_for_selector(".profile-item >> text=机场 A")
         shot("06-profiles")
         page.locator(".bar-btn[aria-label='添加配置']").click()
@@ -410,6 +422,33 @@ def main():
         # select
         page.locator(".profile-item", has_text="E2E").click()
         check(wait_for(lambda: "selected" in (page.locator(".profile-item", has_text="E2E").get_attribute("class") or "")), "profiles: select (profile_select)")
+        idle()
+        # A2-10 (r14): the card is no <button> (it held 更多); Enter selects; while a switch runs
+        # only picking another card is off, 更多 stays usable (the profile_select POST is held)
+        check(page.locator("button.profile-item").count() == 0 and page.locator(".profile-item[role='button']").count() >= 3, "profiles: card is role=button, no nested <button> (A2-10)")
+        held = []
+        sel_post = re.compile(r"/cgi-bin/api\?a=profile_select\b")
+        page.route(sel_post, lambda route: held.append(route))
+        page.locator(".profile-item", has_text="机场 A").focus()
+        page.keyboard.press("Enter")
+        check(wait_for(lambda: len(held) == 1 and "正在切换配置" in (page.evaluate("document.documentElement.dataset.busy") or ""), 8), "profiles: Enter on a card starts the switch (A2-10)")
+        pasted_card = page.locator(".profile-item", has_text="Pasted")
+        check(pasted_card.get_attribute("aria-disabled") == "true", "profiles: other cards off while switching (A2-10)")
+        # aria-disabled passes clicks (Playwright's actionability would wait): force = a real click
+        pasted_card.click(position={"x": 30, "y": 20}, force=True)
+        page.wait_for_timeout(400)
+        check(len(held) == 1, "profiles: no second switch while one runs (A2-10)")
+        pasted_card.locator("[aria-label='更多']").click(force=True)
+        check(wait_for(lambda: page.locator(".sheet .row", has_text="编辑配置文件").count() > 0, 5), "profiles: 更多 usable while switching (A2-10)")
+        page.locator(".scrim-sheet").click(position={"x": 10, "y": 10})
+        page.wait_for_timeout(300)
+        for r in held:
+            r.continue_()
+        page.unroute(sel_post)
+        check(wait_for(lambda: "selected" in (page.locator(".profile-item", has_text="机场 A").get_attribute("class") or "")), "profiles: the switch started by Enter finishes (A2-10)")
+        idle()
+        page.locator(".profile-item", has_text="E2E").click()
+        check(wait_for(lambda: "selected" in (page.locator(".profile-item", has_text="E2E").get_attribute("class") or "")), "profiles: select E2E again")
         idle()
         # edit
         page.locator(".profile-item", has_text="E2E").locator("[aria-label='更多']").click()
@@ -526,8 +565,22 @@ def main():
         page.wait_for_selector(".row-title >> text=/\\d\\d-\\d\\d \\d\\d:\\d\\d/")
         shot("10-revisions")
         page.locator(".row").nth(1).click()
+        # A2-8 (r14): the seeded revisions come from 机场 A, the current profile is E2E-2: the
+        # confirm dialog says so; after the rollback status and the profile list are read again
+        page.locator(".dialog").first.wait_for()
+        dlg_text = page.locator(".dialog").first.inner_text()
+        check("来自配置「机场 A」" in dlg_text and "当前配置仍是「E2E-2」" in dlg_text, "profiles: rollback dialog names the other profile (A2-8)")
+        n_req = len(api_requests)
         page.locator(".dialog .btn", has_text="回滚").click()
         check(wait_for(lambda: calls_has("service rollback")), "profiles: rollback (revisions POST)")
+
+        def after_rollback(a):
+            reqs = api_requests[n_req:]
+            i = next((k for k, (m, u) in enumerate(reqs) if m == "POST" and re.search(r"a=revisions\b", u)), None)
+            return i is not None and any(m == "GET" and re.search(rf"a={a}\b", u) for m, u in reqs[i + 1:])
+
+        check(wait_for(lambda: after_rollback("status") and after_rollback("profiles")), "profiles: rollback refreshes status and the profile list (A2-8)")
+        check(wait_for(lambda: page.locator(".counter", has_text="来自配置「机场 A」").count() > 0), "profiles: revisions page says the running revision is another profile's (A2-8)")
         back()
         # delete
         page.locator(".profile-item", has_text="Pasted").locator("[aria-label='更多']").click()
