@@ -663,6 +663,12 @@ impl<'a> Svc<'a> {
     fn stop(&mut self) -> i32 {
         // (core_kill asks the supervisor first, as this did twice before)
         if self.stop_core() {
+            // r14 A1-5: a stop that succeeded leaves no error behind: what an earlier apply /
+            // reload / exit wrote is not why the core is down now. NetProxy host/lifecycle.go:305
+            // StopService: writeServiceState(…, "stopped", 0, 0, 0, "") (error cleared). A forced
+            // kill is a failed stop (stop_core writes it) and keeps its text; a start after one
+            // is still refused by util::start_blocked, which reads its own marker.
+            let _ = fs::remove_file(self.errf());
             0
         } else {
             1

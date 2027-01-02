@@ -74,9 +74,14 @@ export function errorTitle(lastError: string, running: boolean, unreachable = fa
 /** The status badge of a core that is not running (N-5): 已停止 when an apply / rollback / reload
  * or a forced kill stopped it (the files are restored, the runtime is what is down), 启动失败 for
  * any other error, 未运行 without one */
-export function stoppedBadge(lastError: string | undefined | null): '已停止' | '启动失败' | '未运行' {
+export function stoppedBadge(lastError: string | undefined | null): '已停止' | '启动失败' | '异常退出' | '未运行' {
   if (!lastError) return '未运行';
-  return stopCause(lastError) || forcedKill(lastError) ? '已停止' : '启动失败';
+  if (stopCause(lastError) || forcedKill(lastError)) return '已停止';
+  // r14 A1-5: a running core that exited by itself (supervisor.rs on_exit 「核心意外退出（状态 N）…」)
+  // did not fail to start; NetProxy calls that state failed / 服务异常 (service/control.go:131-136
+  // 「sing-box 进程已退出」, dashboard_service_failed), not 服务启动失败
+  if (/核心意外退出/.test(lastError)) return '异常退出';
+  return '启动失败';
 }
 
 /** A soft 8-lobed cookie, the shape FlClash's start button takes while running. */

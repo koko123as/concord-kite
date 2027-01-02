@@ -866,10 +866,19 @@ def main():
         # the pause button meanwhile
         tab("仪表盘")
         n = read(CALLS).count("service stop")
+        # r14 A1-5: an error a running core was left with (a refused reload) is gone after the stop
+        with open(os.path.join(DATA, "run/last_error"), "w", encoding="utf-8") as f:
+            f.write("监听器没有启动：listener kite-ebpf is not started: e2e\n")
         page.locator(".power").click()
         check(banner("已停止", 15000), "hung: pause works while a diagnosis hangs")
         check(read(CALLS).count("service stop") > n, "hung: service stop really ran")
         check(wait_for(lambda: page.locator(".status-card >> text=未运行").count() > 0), "hung: status refreshed from the module")
+        check(not os.path.exists(os.path.join(DATA, "run/last_error")) and page.locator(".status-card .chip", has_text="启动失败").count() == 0, "stop: a user's stop is not badged 启动失败, last_error cleared (A1-5)")
+        with open(os.path.join(DATA, "run/last_error"), "w", encoding="utf-8") as f:
+            f.write("核心意外退出（状态 1），未自动重启；请查看核心日志后重新启动\n")
+        check(wait_for(lambda: page.locator(".status-card .chip", has_text="异常退出").count() > 0, 15), "status: a core that exited by itself is badged 异常退出, not 启动失败 (A1-5)")
+        os.remove(os.path.join(DATA, "run/last_error"))
+        check(wait_for(lambda: page.locator(".status-card >> text=未运行").count() > 0, 15), "status: 未运行 again")
         # r14 A1-7: a stopped core shows the saved default mode, and it can be chosen (saved only)
         n_global = sum(1 for l in read(CTL_CALLS).splitlines() if '"PATCH"' in l and '"mode":"global"' in l.replace(" ", ""))
         page.locator(".mode-card .seg", has_text="全局").click()
