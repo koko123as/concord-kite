@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { getJson, type AppEntry } from '../api';
 import { back } from '../router';
-import { savedSettings, saveSettings, useSettings } from '../settings';
+import { loadSettings, savedSettings, saveSettings, useSettings } from '../settings';
 import { toast, usePending } from '../store';
 import { dropIcon, knownIcon, loadIcon, whenVisible } from '../ui/iconload';
 import { Icon } from '../ui/icons';
@@ -178,7 +178,12 @@ export function Access() {
     setDirty(true);
   };
   const save = async () => {
-    if (!s) return;
+    // r14 A4-11: settings not read yet: read them again; still unread, say so (nothing is saved)
+    const s = savedSettings() || (await loadSettings());
+    if (!s) {
+      toast('读取当前设置失败，未保存（请稍后重试）', 'error');
+      return;
+    }
     const patch: Record<string, string> = {};
     const bp = [...sel.bypass].sort().join(' ');
     const pp = [...sel.proxy].sort().join(' ');
