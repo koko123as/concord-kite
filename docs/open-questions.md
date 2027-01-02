@@ -504,6 +504,8 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
      `restored:true, runtime:"failed"`，`runtime_error` 为「核心在应用配置时被强制终止，无法确认入站及路由清理，自动恢复运行已暂停，请重启设备后重试」。
   2. 同一次开机内任何 `service start`（面板启动、restart、重试）都被拒绝（`service.rs` `start` → `util::start_blocked`），
      last_error 同上；重启设备后 `concordd boot`（`util::clean_stale_run`）删掉上次开机的标记。boot_id 缺失时按 NetProxy 视为同一次开机。
+     boot_id 读不到（标记内容为空，或当前开机读不到）时重启设备也不会自动清除（`util::cleanup_blocks`，与 NetProxy :363-368 相同）；
+     确认核心已退出、入站与路由已清理后，可手动 `rm /data/adb/concord/run/cleanup_failed` 解除（r12 bughunt C3，review §271）。
   3. 事务外的手动 `service stop` 被强制终止只让这次停止失败（status 1，已有行为），不写标记，之后仍可启动——与 NetProxy 一致。
 - NetProxy 引用（dfa0788 `src/netproxyd/internal/host/`）：`config_transaction.go`:332-335 `markCleanupFailed`（phase
   cleanup_failed + BootID）、:341-349 `rollbackConfigApply`（`ErrForcedTermination`：只恢复磁盘，「内核被强制终止，自动恢复运行已暂停，

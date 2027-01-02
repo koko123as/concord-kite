@@ -837,3 +837,16 @@ settings.def 的两张表不改。参考：NetProxy dfa0788 `src/defaults/inboun
 |---|---|---|
 | `tests/daemon.rs`「stop while the core ignores SIGTERM」：supervisor 1 秒后 SIGKILL，`CONCORDD_LIMIT_STOP=4` 内答复 | 同处 | supervisor 的 SIGTERM 宽限改为 NetProxy `serviceStopTimeout` 10 秒（`lifecycle.go:24`），该段经新增的仅测试用 `CONCORDD_STOP_TIMEOUT_MS=1000` 仍为 1 秒，原断言不变；新增断言强杀写入 service.log 与 `run/last_error`（`ErrForcedTermination`） |
 | 无（新增） | `tests/service.rs` 金样之后一段、`src/supervisor.rs` `terminate_*` 单测 | 强杀的 `service stop` 返回 1、`restart` 不再启动、残留核心需强杀时启动失败 |
+
+## concordd：应用事务中强制终止、恢复预算与 options 单位开关（wip/apply-transaction，r12 R1 / R1-3 / N-5 / B2 / A1–A3，review §271）
+
+无删除、无 `#[ignore]`、无改写旧断言；以下均为新增或有意的行为变化（决定见 docs/open-questions.md「R1（r12）」「R1-3（r12）」「N-5」）。
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| 无（新增金样） | `tests/api.rs` `options-bad-v6-multi`、`options-bad-sniffer`，`tests/api/golden/options-bad-{v6-multi,sniffer}.{body,meta}` | A2：`a=options` 的 IPV6 / SNIFFER / SUB_DNS 各自只收空、`0`、`1`；`IPV6=11`、`SNIFFER=10` 由 200 写入改为 400 `{"ok":false,"error":"bad value"}`，不写任何文件（旧 CGI 宽松，推断）。cgi 对比步 run 53292419251 仍为 passed 68 / failed 14，失败集合未变 |
+| 无（新相位） | `run/apply.phase` = `cleanup_failed`；新文件 `run/cleanup_failed`（内容为当时的 boot_id） | R1：事务（apply / rollback / reload / apply 内 restart）里核心被强制终止时写入；同一次开机 `service start` 返回 1、last_error 为「核心在应用配置时被强制终止…请重启设备后重试」；`concordd boot` 换了 boot 才删标记，boot_id 读不到时不删（NetProxy config_transaction.go:363-368）。`tests/service.rs` 金样之后一段（同 boot 拒绝、旧 boot 放行），单测 `util.rs` `cleanup_marker_blocks_its_own_boot_only` |
+| 事务恢复把被强杀的核心再 `service start` | `api.rs` `RuntimeFix::Forced` / `forced_undo`，单测 `forced_kill_is_never_started_again` | R1：只还原文件，应答 `restored:true, runtime:"failed"`，`runtime_error` 为上述文案；不 start、不 re-apply |
+| 恢复里的 `service start`（START 120 s）/ 再一整次 apply（APPLY 150 s） | `util.rs` `Limit::Recover` = 90 s，单测 `recover_limit_is_netproxys_rollback_budget`、`recovery_timeout_is_said_with_its_limit` | R1-3：超时应答 `runtime:"failed"`、`runtime_error`「启动超时（90 秒），已终止，未再次启动核心」/「重新应用原设置超时（90 秒）…」。新环境变量 `CONCORDD_LIMIT_RECOVER` 可覆盖（与其他 Limit 同规则） |
+| 面板各 POST 的等待（mode 165 s、profile_add 300 s、kitecn 210 s、script 带 url 270 s、core stop 75 s 等） | `panel/src/api.ts` `BACKEND_WORST_SECS` + 30 s，单测 `api.rs` `panel_waits_at_least_the_daemons_worst_case`、`util.rs` `panel_waits_for_the_apply_and_recover_limits` | B2 / A1 / A3：按守护进程的上限推导（锁 20 s + 各步 Limit），只变长不变短 |
+| 错误卡标题「启动失败」/ 状态「启动失败」 | `dashboard.tsx` `errorTitle` / `stoppedBadge`，`tests/panel/e2e.py` N-5 两段 | N-5：last_error 以「应用/回滚/重载失败，核心已停止：」开头时标题按原因命名、状态为「已停止」；强制终止为「核心已强制终止」。面板 toast 分开显示「设置文件」与「核心运行」 |
