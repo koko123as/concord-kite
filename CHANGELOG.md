@@ -1,6 +1,8 @@
 # Changelog
 
-## 未发布
+## r12（2027-01-02）
+
+> 模块版本 v0.1.4（versionCode 1002）。本版经 CI 验证（含 build 与模拟器集成测试），尚未真机验证；真机点按清单见 `docs/device-check.md`。
 
 ### 服务
 - 接管的核心（后台重启后发现核心仍在跑）在系统不支持 pidfd 时不再丢掉 pid：改为每秒经 /proc 看它是否退出（含 pid 被复用），退出照常处理；没有 pid 可停时停止不再删掉 concord.pid。
