@@ -310,6 +310,10 @@ export interface Options {
   IPV6: string;
   SNIFFER: string;
   SUB_DNS: string;
+  /** what the core really gets ('1' / '0'): IPV6, or forced on by an eBPF path with IPv6 (api.rs options) */
+  IPV6_EFFECTIVE?: string;
+  /** '1' when an enabled eBPF path with IPv6 turns the core's IPv6 on whatever IPV6 says */
+  IPV6_BY_EBPF?: string;
 }
 export interface Settings {
   editable: Record<string, string>;

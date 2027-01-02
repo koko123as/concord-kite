@@ -23,6 +23,7 @@
 mod api;
 mod apps;
 mod ebpfdiag;
+mod ebpfview;
 mod fake6;
 mod fetch;
 mod gen;

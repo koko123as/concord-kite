@@ -644,9 +644,40 @@ def main():
         page.locator(".sheet .row", has_text="debug").click()
         check(wait_for(lambda: "LOG_LEVEL=debug" in read(os.path.join(DATA, "override/options"))), "settings: 覆写 / 日志等级 (options LOG_LEVEL)")
         idle()
+        # an enabled eBPF path with IPv6 (local and shared IPv6 are on here) turns the core's IPv6 on
+        # whatever options IPV6 says (gen.rs): the backend says so (options IPV6_BY_EBPF) and the
+        # switch shows on, locked, with the reason
+        v6_class = lambda: row("IPv6").get_attribute("class") or ""
+        v6_on = lambda: "on" in (row("IPv6").locator(".switch").get_attribute("class") or "")
+        check(
+            wait_for(lambda: "已由 eBPF IPv6 接管开启" in row("IPv6").inner_text() and "disabled" in v6_class() and v6_on(), 10),
+            "settings: 覆写 / IPv6 on and locked while eBPF IPv6 forces it (options IPV6_BY_EBPF)",
+        )
+        row("IPv6").click(force=True)
+        page.wait_for_timeout(500)
+        check("IPV6=1" not in read(os.path.join(DATA, "override/options")), "settings: 覆写 / the locked IPv6 switch writes nothing")
+        # without an eBPF IPv6 path the switch is the options value again and saves IPV6
+        sp = os.path.join(DATA, "settings.ini")
+        saved_ini = read(sp)
+        no_v6 = saved_ini
+        for k in ("EBPF_LOCAL_IPV6", "EBPF_SHARED_IPV6"):
+            if re.search(rf"^{k}=", no_v6, re.M):
+                no_v6 = re.sub(rf"^{k}=.*$", f'{k}="0"', no_v6, flags=re.M)
+            else:
+                no_v6 += f'{k}="0"\n'
+        with open(sp, "w") as f:
+            f.write(no_v6)
+        back()
+        open_tool("覆写")
+        check(
+            wait_for(lambda: "已由 eBPF" not in row("IPv6").inner_text() and "disabled" not in v6_class() and not v6_on(), 10),
+            "settings: 覆写 / IPv6 follows options IPV6 without an eBPF IPv6 path",
+        )
         row("IPv6").click()
         check(wait_for(lambda: "IPV6=1" in read(os.path.join(DATA, "override/options"))), "settings: 覆写 / IPv6 (options IPV6)")
         idle()
+        with open(sp, "w") as f:
+            f.write(saved_ini)
         row("域名嗅探").click()
         check(wait_for(lambda: "SNIFFER=0" in read(os.path.join(DATA, "override/options"))), "settings: 覆写 / 域名嗅探 (options SNIFFER)")
         idle()

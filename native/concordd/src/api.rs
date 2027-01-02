@@ -571,14 +571,20 @@ fn options(c: &Ctx) -> R {
     let o = read_text(&of).unwrap_or_default();
     let g = |k: &str| kv_get(&o, k).unwrap_or_default();
     let sd = c.ini.raw("SUB_DNS").unwrap_or("").to_string();
+    // what the core really gets (gen.rs): an enabled eBPF path with IPv6 turns it on whatever IPV6
+    // says; the panel shows the switch on and locked then (settings::core_ipv6)
+    let (eff, forced) = crate::settings::core_ipv6(&g("IPV6"), &c.ini);
+    let b01 = |b: bool| if b { "1" } else { "0" };
     Ok(json(
         "200 OK",
         format!(
-            "{{\"LOG_LEVEL\":{},\"IPV6\":{},\"SNIFFER\":{},\"SUB_DNS\":{}}}",
+            "{{\"LOG_LEVEL\":{},\"IPV6\":{},\"SNIFFER\":{},\"SUB_DNS\":{},\"IPV6_EFFECTIVE\":\"{}\",\"IPV6_BY_EBPF\":\"{}\"}}",
             json_str(&g("LOG_LEVEL")),
             json_str(&g("IPV6")),
             json_str(&g("SNIFFER")),
-            json_str(&sd)
+            json_str(&sd),
+            b01(eff),
+            b01(forced)
         ),
     ))
 }
@@ -1301,7 +1307,10 @@ mod tests {
             st.starts_with("200") && b.starts_with("{\"ok\":true,\"mode\":\"configured\",\"raw\":false,"),
             "{st} {b}"
         );
-        assert!(b.contains(&format!("\"report\":{report}")) && b.contains("\"text\":\"结论: eBPF 能力预检通过"), "{b}");
+        assert!(
+            b.contains(&format!("\"report\":{report}")) && b.contains("\"text\":\"结论: 可用（eBPF 能力预检通过）"),
+            "{b}"
+        );
         let (st, b) = call(&p, "a=ebpf_diag&scope=bogus");
         assert!(st.starts_with("500") && b.contains("\"code\":\"ebpf.status_failed\""), "{st} {b}");
         let report = go_report("unsupported");
@@ -1314,6 +1323,14 @@ mod tests {
             "{b}"
         );
         assert!(b.contains(&format!("\"content\":{}", json_str(&report))), "{b}");
+        // review diag-1/2, host/ebpf.go:53-55: an inconclusive report is 422 ebpf.unsupported, and
+        // its text says 无法确认, never 可用
+        let report = go_report("inconclusive");
+        let p = stub_core(&report, "x\n", 1);
+        let (st, b) = call(&p, "a=ebpf_diag");
+        assert!(st.starts_with("422") && b.contains("\"code\":\"ebpf.unsupported\""), "{st} {b}");
+        assert!(b.contains("\"text\":\"结论: 无法确认：1 项必要检查查不出"), "{b}");
+        assert!(!b.contains("结论: 可用"), "{b}");
         // response.go:34-35, contract/result.go:40-41: a run past the time limit is 504 api.timeout
         let r = match ebpf_diag_answer(Err(crate::ebpfdiag::DiagError::Aborted("操作超时".into()))) {
             Ok(r) | Err(r) => r,

@@ -338,6 +338,7 @@ function DnsPage() {
 function OverridePage() {
   const o = useOptions();
   const savingOpt = usePending().includes('正在保存覆写');
+  const v6Forced = o?.IPV6_BY_EBPF === '1';
   const levels = ['silent', 'error', 'warning', 'info', 'debug'];
   const pickLevel = async () => {
     const v = await optionsSheet({ title: '日志等级', options: levels.map((l) => ({ value: l, label: l })), value: o?.LOG_LEVEL || 'info' });
@@ -347,7 +348,14 @@ function OverridePage() {
     <Page title="覆写" sub>
       <Section title="常规" icon="settings">
         <ListItem title="日志等级" value={o?.LOG_LEVEL || 'info'} chevron disabled={!o} onClick={pickLevel} />
-        <SwitchItem title="IPv6" subtitle="核心解析和连接 IPv6" value={o?.IPV6 === '1'} disabled={!o || savingOpt} onChange={(v) => saveOptions({ IPV6: v ? '1' : '0' })} />
+        {/* the backend says what the core really gets: an eBPF path with IPv6 forces it on (api.rs options) */}
+        <SwitchItem
+          title="IPv6"
+          subtitle={v6Forced ? '核心解析和连接 IPv6 · 已由 eBPF IPv6 接管开启' : '核心解析和连接 IPv6'}
+          value={v6Forced || o?.IPV6 === '1'}
+          disabled={!o || savingOpt || v6Forced}
+          onChange={(v) => saveOptions({ IPV6: v ? '1' : '0' })}
+        />
         <SwitchItem title="域名嗅探" subtitle="从连接里识别域名（TLS / HTTP / QUIC）" value={o?.SNIFFER !== '0'} disabled={!o || savingOpt} onChange={(v) => saveOptions({ SNIFFER: v ? '1' : '0' })} />
       </Section>
     </Page>

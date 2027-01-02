@@ -6,12 +6,14 @@
 //! Ported from NetProxy `src/netproxyd/internal/inbound/diagnostic.go` (ResolveProbeOptions,
 //! ProbeOptions.Args, ParseProbeReport, FormatProbeOutput, probeScope), as feat/b1h-diag carries it
 //! in core-ebpf-config `diagnostic.rs`; concordd reads the options from settings.ini instead of a
-//! parsed listener (settings → listener is gen.rs's projection, same defaults). The report is read and
-//! worded by core-ebpf-config (`parse_probe_report` / `format_probe_output`, one copy of
-//! ParseProbeReport / FormatProbeOutput); this file keeps the options, the command and `--json`.
+//! parsed listener (settings → listener is gen.rs's projection, same defaults). The report is parsed by
+//! core-ebpf-config (`parse_probe_report`, ParseProbeReport); the readable text and the verdict are
+//! concordd's reading of it (ebpfview.rs: 可用 / 可用但有注意事项 / 无法确认 / 不可用, Chinese
+//! findings, the checks concordd measures itself, fake IPv6; docs/open-questions.md「eBPF 诊断结论」).
+//! This file keeps the options, the command and `--json`.
 use std::time::Duration;
 
-use core_ebpf_config::diagnostic::{format_probe_output, parse_probe_report, ProbeReport};
+use core_ebpf_config::diagnostic::{parse_probe_report, ProbeReport};
 
 use crate::settings::Ini;
 use crate::util::Paths;
@@ -266,12 +268,33 @@ pub fn run(p: &Paths, ini: &Ini, requested: &str, raw: bool) -> Result<ProbeData
             return Err(DiagError::Invalid { message, raw, content });
         }
     };
-    let content = if raw { output.clone() } else { format_probe_output(&report, probe_err.as_deref()) };
+    // the readable text and the verdict are concordd's reading of the report (ebpfview.rs:
+    // 可用 / 可用但有注意事项 / 无法确认 / 不可用, the checks concordd settles, Chinese findings, fake IPv6);
+    // the core's report itself is answered unchanged with `raw`
+    let facts = if crate::ebpfview::needs_facts(&report, ini) {
+        crate::ebpfview::HostFacts::read()
+    } else {
+        crate::ebpfview::HostFacts::default()
+    };
+    let mut shown_args = opts.args();
+    shown_args.pop(); // --json
+    let core_cmd = format!("{} {}", p.bin("concord").display(), shown_args.join(" "));
+    let fake6 = crate::ebpfview::fake6_view(ini);
+    let v = crate::ebpfview::view(&report, probe_err.as_deref(), &facts, fake6.as_ref(), &core_cmd);
+    let content = if raw {
+        output.clone()
+    } else {
+        // the core's effective IPv6 (gen.rs / settings::core_ipv6), what override/options says aside
+        let opt = crate::util::read_text(&p.ovr.join("options"))
+            .and_then(|t| crate::util::kv_get(&t, "IPV6"))
+            .unwrap_or_default();
+        crate::ebpfview::with_core_ipv6(&v.text, &opt, ini)
+    };
     let mut mode = requested.trim().to_ascii_lowercase();
     if mode.is_empty() {
         mode = "configured".into();
     }
-    let passed = probe_err.is_none() && report.result == "preflight_passed";
+    let passed = v.passed;
     let data = ProbeData { mode, raw, content, report, report_json: output };
     if passed {
         Ok(data)
@@ -290,14 +313,19 @@ pub(crate) mod tests {
                   {"status":"WARN","reason":"unsupported","scope":"tc","importance":"performance","feature":"tcx","detail":"d"}],
       "summary":{"pass":1,"warn":1},"result":"preflight_passed"}"#;
 
+    /// concordd's reading of the report (ebpfview.rs): core-ebpf-config parses, concordd words it
+    fn text(r: &ProbeReport, err: Option<&str>) -> String {
+        crate::ebpfview::view(r, err, &crate::ebpfview::HostFacts::default(), None, "concord").text
+    }
+
     #[test]
     fn ebpf_diag_parse_and_format() {
         let r = parse_probe_report(OK).unwrap();
-        let t = format_probe_output(&r, None);
-        assert!(t.starts_with("结论: eBPF 能力预检通过，但有注意事项"), "{t}");
+        let t = text(&r, None);
+        assert!(t.starts_with("结论: 可用但有注意事项（1 项警告）"), "{t}");
         assert!(t.contains("检测范围: 本机应用流量") && t.contains("本机接管方式: 套接字分配"), "{t}");
         assert!(t.contains("网络协议: TCP/UDP") && t.contains("警告 · 网卡接管（TC） · 可选性能优化\ntcx"), "{t}");
-        assert!(t.contains("内核不支持所需能力") && t.ends_with("仍需启动服务验证。"), "{t}");
+        assert!(t.contains("内核不支持所需能力") && t.ends_with("在服务启动时验证。"), "{t}");
         for (from, to) in [
             (r#""mode":"local""#, r#""mode":"x""#),
             (r#""local_data_plane":"socket_assign""#, r#""local_data_plane":"packet_rewrite""#),
@@ -308,10 +336,14 @@ pub(crate) mod tests {
             assert!(parse_probe_report(&OK.replace(from, to)).is_err(), "{to}");
         }
         assert!(parse_probe_report("").is_err() && parse_probe_report("not json").is_err());
+        // a required check the core could not decide: 无法确认 (not a pass, NetProxy
+        // host/ebpf.go:53-55), never 「尚不能判断」 and never 可用 (review diag-1/2)
         let r =
             parse_probe_report(&OK.replace(r#""summary":{"pass":1,"warn":1}"#, r#""summary":{"required_unknowns":1}"#))
                 .unwrap();
-        assert!(format_probe_output(&r, Some("e")).starts_with("结论: 部分必要检查无法确认"));
+        let t = text(&r, Some("e"));
+        assert!(t.starts_with("结论: 无法确认：1 项必要检查查不出"), "{t}");
+        assert!(!t.contains("尚不能判断") && !t.lines().next().unwrap().contains("可用"), "{t}");
     }
 
     #[test]
@@ -454,7 +486,11 @@ pub(crate) mod tests {
             };
             // :100-107
             let report = parse_probe_report(&payload).unwrap();
-            let content = if raw { payload.clone() } else { format_probe_output(&report, probe_err) };
+            let content = if raw {
+                payload.clone()
+            } else {
+                crate::ebpfview::with_core_ipv6(&text(&report, probe_err), "", &ini)
+            };
             assert_eq!(
                 data,
                 ProbeData { mode: "configured".into(), raw, content, report, report_json: payload.clone() }
@@ -494,9 +530,11 @@ pub(crate) mod tests {
     fn probe_report_unsupported() {
         probe_case("ebpf", "unsupported", "ebpf.unsupported", false, true); // :51
     }
+    /// :52: an inconclusive report is ebpf.unsupported (host/ebpf.go:53-55), as NetProxy; the
+    /// text says 无法确认 and which required check is open (review diag-1).
     #[test]
     fn probe_report_inconclusive() {
-        probe_case("tun", "inconclusive", "ebpf.unsupported", false, false); // :52
+        probe_case("tun", "inconclusive", "ebpf.unsupported", false, false);
     }
     #[test]
     fn probe_report_nonzero() {
@@ -545,12 +583,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// The panel text is core-ebpf-config's (one FormatProbeOutput): what concordd printed before
-    /// it took the crate's parser, for the report the test stub core answers with.
+    /// The panel text for the report the test stub core answers with, in full.
     #[test]
     fn ebpf_diag_text_unchanged_for_the_stub_report() {
-        let t = format_probe_output(&parse_probe_report(OK).unwrap(), None);
-        let want = "结论: eBPF 能力预检通过，但有注意事项\n检测范围: 本机应用流量\n内核版本: 5.10\n设备架构: arm64\n本机接管方式: 套接字分配\n网络协议: TCP/UDP\nIPv6: 检测\n\n检查统计: 通过 1 项，警告 1 项，失败 0 项，未确认 0 项\n\n警告 · 网卡接管（TC） · 可选性能优化\ntcx\n内核不支持所需能力，请核对内核配置或更换支持的内核。\nd\n\n本次仅检查基础能力，程序加载、实际挂载与网络接管仍需启动服务验证。";
+        let t = text(&parse_probe_report(OK).unwrap(), None);
+        let want = "结论: 可用但有注意事项（1 项警告）\n检测范围: 本机应用流量\n内核版本: 5.10\n设备架构: arm64\n本机接管方式: 套接字分配\n网络协议: TCP/UDP\nIPv6: 检测\n\n检查统计: 通过 1 项，警告 1 项，失败 0 项，未确认 0 项，需启动验证 0 项，说明 0 项\n必要检查: 共 1 项，通过 1，失败 0，未确认 0，需启动验证 0\n\n警告 · 网卡接管（TC） · 可选性能优化\ntcx\n内核不支持所需能力，请核对内核配置或更换支持的内核。\n核心原文：d\n\n已通过的必要检查（1 项）: bpf\n\n本次已实测内核能力（最小程序加载、套接字选项、内核配置与权限），完整程序加载、实际挂载与网络接管在服务启动时验证。";
         assert_eq!(t, want);
     }
 }

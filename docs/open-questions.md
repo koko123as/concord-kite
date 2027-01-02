@@ -650,3 +650,25 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   4. 成功路径不变：安装成功时由 `customize.sh` 的 `restore` 按原状态恢复（`applied_message`）。
 - 单测：`update.rs` `failed_install_restores_a_core_that_ran_before`（注入「核心是否在跑」与「启动」两个函数，覆盖未运行 / 仍在跑 /
   恢复成功 / 启动成功但没起来 / 启动失败五种情况）。
+
+## eBPF 诊断结论（diag-fake6-accuracy，2027-01-02）：已定
+
+用户 r11 真机（5.15.119-android13、arm64、本机/共享 socket_assign、IPv6）看到「部分必要检查无法确认，尚不能判断是否可用」，统计 通过 46 / 警告 3 / 失败 0 / 未确认 1，警告是英文原文。
+
+- 机理（确认，按代码）：`concord tools ebpf status` 走 `core_ebpf_tools::SystemTools`，其 `SystemProber` 用 `NoObjects`（`native/core-ebpf/tools/src/lib.rs`:53-55，注释「without eBPF objects until the loader is wired in」），而 `status_options` 固定 `verify_object_load: true`（`native/core-ebpf/config/src/tools.rs`:391）。于是 `probe_selected_object_loads` 必然得到 `ProbeError::other("the eBPF objects are not built into this binary")`，`classify_kernel_probe_error` 把非 errno 错误归为 UNKNOWN、重要度 required → 每台设备都 `inconclusive`、命令退出 1。用户那 1 项未确认就是「selected TC eBPF object」（推断：与统计一致，且 socket_assign 下 `needs_socket_assignment()` 只加这一项对象加载）。
+- 这是移植缺口（bug），不是内核问题。上游 sing-box `tools ebpf status` 用真正嵌入的对象加载（NetProxy 通过它得到 `exact_object_load=true` 的真实结论）。修复建议（未做，属核心改动，需单独分支送审）：在 `core-ebpf-tools` 里给 `SystemProber` 接上 `core_ebpf_tc` 的 `AyaTcLoader`（`tc/src/aya_load.rs`:529 已实现 `TcObjectLoader`）实现 `ObjectLoader`；在那之前也可让 `status_options` 在无对象时 `verify_object_load=false`。
+- 决定（concordd 格式化层，`src/ebpfview.rs`）：
+  1. 结论四种：不可用（有必要项失败）/ 无法确认（必要项查不出，或诊断命令报错而报告解释不了）/ 可用但有注意事项（警告、可选项未确认或假 IPv6 注意事项）/ 可用。NetProxy diagnostic.go FormatProbeOutput 的「部分必要检查无法确认，尚不能判断是否可用」改写为明确的「无法确认：必要检查「<哪几项>」查不出，…；eBPF 能力检查未通过」，未确认的必要项逐项写明是哪项、系统返回什么、怎么自查。API 判定已按 NetProxy 对齐（2027-01-02 审查后修正，原先 inconclusive 回 200 的偏离撤销）：host/ebpf.go:53-55 `probeErr != nil || report.Result != "preflight_passed"` 即 422 `ebpf.unsupported`；concordd 的 `passed` = 无必要项失败 且 无必要项未确认（req_unknown == 0）且 命令错误可由报告解释，不通过时结论文字一定是「不可用」或「无法确认」，不会写「可用」。仅剩的差别（推断，属第 2 条）：核心报告里被 concordd 改判为「需启动验证」/ 已实测通过的必要项不再算未确认，所以这版核心因无内置对象必然给出的 inconclusive 在其余必要项都通过时仍回 200。
+  2. 「selected … eBPF object」报「not built into this binary」时列为「需启动验证」，不算必要项未确认（程序类型、各 helper 已在预检里以最小程序实测加载；完整对象加载在启动时由核心真正执行）。
+  3. 「TC namespace isolation」：sing-ebpf 对套接字分配**总是**加一条 required WARN（`kernel_probe.go` probeCommonCapabilities，本仓 `kernel_probe.rs` 同处），不做任何检测。它对 socket_assign **是**必要项（私有网络命名空间 + veth 投递），不是无关项；concordd 在预检时实测：/proc/config.gz 的 CONFIG_NET_NS、CONFIG_VETH（读不到时 CONFIG_NET_NS 以 /proc/self/ns/net 是否存在判断），/proc/self/status CapEff 的 CAP_SYS_ADMIN、CAP_NET_ADMIN。任一缺失判失败；都满足判通过；读不到列「需启动验证」并给自查命令。
+  4. 「local TC interface」（没传 --local-interface）、「downstream interface」（没配共享网卡名）改为「说明」，不计警告。NetProxy 引用：`src/netproxyd/internal/inbound/diagnostic.go` ProbeOptions.Args 从不传 `--local-interface`（本仓 `ebpfdiag.rs::ProbeOptions::args` 同），所以 NetProxy 上同样每次出现这条 WARN；它描述的是「没有检查」，不是检查结果。
+  5. 所有 finding 在 concordd 映射成中文标题 / 说明（不改核心源码）；`every_core_sentence_and_feature_is_translated` 钉住核心每个固定句子都有译文，新句子会让单测失败。
+- 假 IPv6 与「IPv6 节点」（用户：「开启假 IPv6 之后要把 IPv6 优先级选出 IPv6 才能使用 IPv6 节点」）：
+  - 确认：RFC 6724 §2.1 策略表与安卓 bionic `getaddrinfo.c` `_get_label`/`_get_precedence`（ULA fc00::/7 标签 13、优先级 3；其余全局 IPv6 标签 1、优先级 40；IPv4 映射标签 4、优先级 35）。源地址 fd00:c0c0::1（ULA）对全局 IPv6 目的地标签不匹配（Rule 5），IPv4 源/目的标签匹配 → 双栈目标选 IPv4；源 2001:db8:c0c0::1 标签 1 与全局目的匹配且优先级 40>35 → 选 IPv6。bionic `_have_ipv6` 以 UDP connect 2000:: 判断有无 IPv6，concord6 的默认路由让它成立，与优先级无关。
+  - 确认（mihomo `dns/middleware.go` withFakeIP）：fake-ip 模式下没有 `fake-ip-range6` 时 AAAA 返回空。r11 的 integrate 还没合 c3（fake-ip-range6），所以走 fake-ip 的域名应用只拿到 IPv4 假地址；假 IPv6 与「IPv6 优先级」只影响拿到真实 AAAA 的流量（fake-ip-filter 域名、自带 DoH 的应用、IP 字面量）。
+  - 推断：本项目里「IPv6 节点」有两种含义。(a) 节点服务器本身是 IPv6 地址：核心自己的连接被自旁路放行，按真实网络路由；在无真实 IPv6 的网络上它走不通，假 IPv6 帮不上（核心出站不经 concord6 接管）。(b) 经节点访问 IPv6 / 双栈目标：应用按上面的 RFC 6724 选地址族，`FAKE6_PREFER=ipv4` 时双栈目标走 IPv4，所以用户观察到「选优先 IPv6 才用上 IPv6」——这是 ULA 的设计后果，按 settings.def:109-112 的注释属预期，不是 bug；诊断现在明确提示。
+  - 发现的缺陷（推断，未改）：c3 合入后 fake-ip-range6 取 fc00::/18 起的 ULA 段；目的是 ULA（标签 13、优先级 3）时，无论源是 fd00:c0c0::1 还是 2001:db8:c0c0::1，IPv4（优先级 35）都胜出 → 双栈域名在 fake-ip 下**永远**走 IPv4，「优先 IPv6」失效。修复建议：`FAKE6_PREFER=ipv6` 时 fake-ip-range6 改用非 ULA 段（如 2001:db8 下与 FAKE6_DOC 不重叠的 /18…/96，标签 1、优先级 40 胜 IPv4），或文档说明 fake-ip 下只对纯 IPv6 域名有效。不改默认值。
+  - FlClash 对照（推断，未逐行核对源码）：FlClash 的 VpnService 给 TUN 配的 IPv6 也是 ULA（fdfe:dcba:9876::1），同样受 RFC 6724 影响，双栈目标默认走 IPv4；NetProxy dfa0788 没有 fake6（确认，grep 钉住版）。
+- 假 IPv6 未投射原因：`settings::fake6_not_projected_reason`（本机路径关闭 / 本机 IPv6 关闭）；`fake6_projected` 改为同时要求 EBPF_LOCAL_IPV6=1（以前 IPV6_FAKE=1 + EBPF_LOCAL_IPV6=0 时状态报 projected:true，但 gen 必然报错）。gen 的 FAKE6_NOT_PROJECTED 警告仍只对本机路径关闭（本机 IPv6 关闭时 gen 直接报错）。
+- 核心 IPv6 有效值：`settings::core_ipv6`（gen、`?a=options` 的 `IPV6_EFFECTIVE`/`IPV6_BY_EBPF`、诊断共用）。面板不再自己猜。
+- 单测见 tests/MIGRATION.md「diag-fake6-accuracy」。

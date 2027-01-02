@@ -1,1 +1,1 @@
-{"LOG_LEVEL":"info","IPV6":"0","SNIFFER":"1","SUB_DNS":"0"}
+{"LOG_LEVEL":"info","IPV6":"0","SNIFFER":"1","SUB_DNS":"0","IPV6_EFFECTIVE":"1","IPV6_BY_EBPF":"1"}

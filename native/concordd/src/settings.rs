@@ -405,8 +405,40 @@ pub fn fake6_ok(v: &str) -> bool {
 /// nothing). The status API (`fake6.projected`) and gen's warning share this one predicate.
 /// §261: both keys are read the way gen.rs `eb_spec` reads them (`gen_value`: an empty value takes
 /// settings.def's default, a missing key the environment), so `EBPF_LOCAL_ENABLED=` counts as on.
+/// diag-fake6: EBPF_LOCAL_IPV6=0 with IPV6_FAKE=1 is not projected either (gen.rs ebpf_listener
+/// refuses local.fake6 without local.ipv6, so the generation fails and the core keeps its profile).
 pub fn fake6_projected(ini: &Ini) -> bool {
-    gen_value(ini, "IPV6_FAKE") == "1" && gen_value(ini, "EBPF_LOCAL_ENABLED") == "1"
+    gen_value(ini, "IPV6_FAKE") == "1" && fake6_not_projected_reason(ini).is_none()
+}
+
+/// Why IPV6_FAKE=1 does not reach `local.fake6` (None when it does, or IPV6_FAKE is off): the
+/// eBPF diagnosis names it (ebpfview.rs).
+pub fn fake6_not_projected_reason(ini: &Ini) -> Option<&'static str> {
+    if gen_value(ini, "IPV6_FAKE") != "1" {
+        return None;
+    }
+    if gen_value(ini, "EBPF_LOCAL_ENABLED") != "1" {
+        return Some("本机路径已关闭（EBPF_LOCAL_ENABLED=0），不写 local.fake6");
+    }
+    if gen_value(ini, "EBPF_LOCAL_IPV6") != "1" {
+        return Some("本机 IPv6 已关闭（EBPF_LOCAL_IPV6=0）：假 IPv6 需要本机 IPv6，生成配置会报错，请打开本机 IPv6");
+    }
+    None
+}
+
+/// Whether an enabled eBPF path that takes IPv6 turns the core's IPv6 on whatever override/options
+/// IPV6 says (gen.rs: core `ipv6` = IPV6=1 || local on with EBPF_LOCAL_IPV6=1 || shared on with
+/// EBPF_SHARED_IPV6=1). The one predicate gen, the options API (`IPV6_BY_EBPF`) and the eBPF
+/// diagnosis share, so the panel shows what the core really gets.
+pub fn ebpf_forces_core_ipv6(ini: &Ini) -> bool {
+    let on = |en: &str, en_d: &str, v6: &str| setting(ini, en, en_d) == "1" && setting(ini, v6, "1") == "1";
+    on("EBPF_LOCAL_ENABLED", "1", "EBPF_LOCAL_IPV6") || on("EBPF_SHARED_ENABLED", "0", "EBPF_SHARED_IPV6")
+}
+
+/// The core's effective IPv6 for override/options IPV6 `opt`: (effective, forced by an eBPF path).
+pub fn core_ipv6(opt: &str, ini: &Ini) -> (bool, bool) {
+    let forced = ebpf_forces_core_ipv6(ini);
+    (opt == "1" || forced, forced)
 }
 
 /// One key as gen.rs `eb_spec` reads it: `setting` with settings.def's default (so an empty value
@@ -1094,6 +1126,20 @@ pub fn main(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+
+    /// gen's core `ipv6` (and the options API's IPV6_EFFECTIVE / IPV6_BY_EBPF): an enabled eBPF
+    /// path with IPv6 turns it on whatever override/options IPV6 says.
+    #[test]
+    fn core_ipv6_follows_the_ebpf_paths() {
+        let c = |opt: &str, ini: &str| core_ipv6(opt, &Ini::parse(ini));
+        // fresh settings: local on, local IPv6 on -> forced
+        assert_eq!(c("0", "EBPF_LOCAL_ENABLED=1\nEBPF_LOCAL_IPV6=1\n"), (true, true));
+        assert_eq!(c("0", "EBPF_LOCAL_IPV6=0\nEBPF_SHARED_ENABLED=0\n"), (false, false));
+        assert_eq!(c("1", "EBPF_LOCAL_IPV6=0\nEBPF_SHARED_ENABLED=0\n"), (true, false));
+        assert_eq!(c("0", "EBPF_LOCAL_ENABLED=0\nEBPF_SHARED_ENABLED=1\nEBPF_SHARED_IPV6=1\n"), (true, true));
+        assert_eq!(c("0", "EBPF_LOCAL_ENABLED=0\nEBPF_SHARED_ENABLED=0\n"), (false, false));
+    }
+
     use super::*;
 
     #[test]
