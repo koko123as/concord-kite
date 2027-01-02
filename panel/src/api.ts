@@ -113,7 +113,8 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
   const s = (sec: number) => (sec + WAIT_MARGIN_SECS) * 1000;
   switch (a) {
     case 'diag':
-      return s(60);
+      // the daemon's Limit::Diag: its probes' caps (86 s, service.rs DIAG_PROBES_WORST_SECS) + 34 s
+      return s(120);
     case 'ebpf_diag':
       return s(15);
     case 'mode':

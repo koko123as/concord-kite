@@ -1021,7 +1021,7 @@ impl<'a> Svc<'a> {
     }
 
     /// The diagnosis report: every probe has its own cap (the whole process group is killed at
-    /// it), so the report always finishes. Written to CONCORD_DIAG_FILE (/sdcard/concord-diag.txt)
+    /// it), so the report always finishes within DIAG_PROBES_WORST_SECS. Written to CONCORD_DIAG_FILE (/sdcard/concord-diag.txt)
     /// and printed.
     fn diag(&mut self) -> i32 {
         let p = self.p;
@@ -1181,6 +1181,11 @@ impl<'a> Svc<'a> {
 /// "api:<action>" / "watchdog" / "updater:<job>", action, service.sh boot, customize.sh) and the
 /// two parent processes (pid, name, command line), which name anything that did not say who it
 /// is (a terminal, another app or module).
+/// r14 A3-5: the diagnosis' probes run one after another, each within its cap (`diag` below):
+/// `nc --help` 5, `date` 5, four nc 7 + 7 + 7 + 10, three ping 5 each, two udp 5 each, the eBPF
+/// preflight 20 (ebpfdiag.rs run) = 86 s. The report's own limit (util Limit::Diag) is above it.
+pub const DIAG_PROBES_WORST_SECS: u64 = 5 + 5 + (7 + 7 + 7 + 10) + 3 * 5 + 2 * 5 + 20;
+
 pub fn log_caller(p: &Paths, what: &str) {
     let p1 = unsafe { libc::getppid() } as u32;
     let p2 = ppid_of(p1);

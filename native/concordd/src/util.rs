@@ -543,7 +543,10 @@ pub enum Limit {
 impl Limit {
     fn name_secs(self) -> (&'static str, u64) {
         match self {
-            Limit::Diag => ("DIAG", 60),
+            // r14 A3-5: the probes' caps add up to 86 s; at 60 s a slow network (DNS hanging, every
+            // probe at its cap) lost the whole report. Their sum plus a margin for the report's
+            // own work.
+            Limit::Diag => ("DIAG", crate::service::DIAG_PROBES_WORST_SECS + 34),
             Limit::Check => ("CHECK", 30),
             Limit::Download => ("DOWNLOAD", 180),
             Limit::UpdateAll => ("UPDATE_ALL", 300),

@@ -479,7 +479,20 @@ function DiagPage() {
   const text = keptDiag.value || '';
   const err = keptDiag.error;
   const running = usePending().includes('正在诊断');
-  const runDiag = () => (running ? Promise.resolve() : keep(keptDiag, '正在诊断', () => postText('diag'), runLimitFor('diag')));
+  // r14 A3-9: an empty answer is said, never a blank page
+  const runDiag = () =>
+    running
+      ? Promise.resolve()
+      : keep(
+          keptDiag,
+          '正在诊断',
+          async () => {
+            const t = await postText('diag');
+            if (!t.trim()) throw new Error('诊断没有输出');
+            return t;
+          },
+          runLimitFor('diag'),
+        );
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(text);
@@ -490,7 +503,7 @@ function DiagPage() {
   };
   return (
     <Page title="诊断" sub actions={text ? [{ icon: 'copy', label: '复制', onClick: copy }] : []}>
-      <Section footer="检查核心、数据面、DNS 和网络连通性（每项有时限，整份报告最多约 1 分钟），结果同时保存在 /sdcard/concord-diag.txt。">
+      <Section footer="检查核心、数据面、DNS 和网络连通性（每项有时限，整份报告最多约 2 分钟），结果同时保存在 /sdcard/concord-diag.txt。">
         <ListItem icon="activity" title={running ? '正在诊断…' : err ? '重新诊断' : '运行诊断'} trailing={running ? <Spinner size={22} /> : undefined} onClick={runDiag} disabled={running} chevron={!running} />
       </Section>
       {err && !running && (
