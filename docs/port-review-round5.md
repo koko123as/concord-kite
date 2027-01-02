@@ -5116,3 +5116,41 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 | fix/wifipolicy-egress @f9cc3fe | B4 acfd46b/f9cc3fe | 通过（确认） | 无（§269 的 wifipolicy 文档必改仍待 R5；可顺带改 :136→:137） |
 
 R5 合 integrate 时用这两个新头替换 r12a 里的 152b480 / 101e3d7；open-questions 末尾「B1」「B4」两节与其他分支的追加节按 R3 并集法处理。
+
+## §271 审查：R1 应用事务中强制终止后不再拉起 + R1-3 恢复预算 90 s + N-5 + B2 + A1–A3（origin/wip/apply-transaction 16f3860..74754f9 = e0745ff + d376ddd + c812056 + f75e8d3 + 74754f9；本审文档修 a08f2a9）（非作者审，r12 R4b）
+
+依据：`git diff 16f3860 74754f9` 逐行、NetProxy dfa0788 `src/netproxyd/internal/host/` 逐行、run 53292419251 的 concordd / build 作业日志；未本地编译。
+
+### 1. 语义：同一次开机手动启动也被拒绝，需重启设备（按 NetProxy，确认）
+- NetProxy 确实如此（确认）：`config_transaction.go`:332-335 `markCleanupFailed`（BootID + phase cleanup_failed）；:339 回滚预算；:341-351 `ErrForcedTermination` 只恢复磁盘、「内核被强制终止，自动恢复运行已暂停，请重启设备后重试」；:363-368 `restoreConfigApply` 见 cleanup_failed 且 boot 相同或任一 boot id 为空 → `ErrForcedTermination`；`lifecycle.go`:114-120 `startService` 先 `recoverConfigApply`（:118），所以 `start` 也失败；:100-103 restart 停止失败不启动。concordd `service.rs` `start`（:633-644）在核心未运行时 `util::start_blocked` → 返回 1、last_error = `CLEANUP_PAUSED`，与之等价。
+- 事务外手动 stop 被强杀不受影响（确认）：`service.rs` `stop`（:664-671）只 `stop_core`，不写标记。NetProxy `lifecycle.go`:87-92 只有存在未提交 journal 时 stop 的强杀才 `markCleanupFailed`；concordd 的事务在状态锁内同步执行（API `lock!`、CLI `take_lock`），手动 stop 不可能与事务并发，故等价（推断）。concordd 没有跨进程持久 journal（concordd 在事务中被杀后不做 `recoverConfigApply`），是既有差异，非本分支引入（推断）。
+- boot_id 读不到（bughunt C3，确认）：`util::cleanup_blocks` 对空标记或空当前 boot 都返回 true，`clean_stale_run`（util.rs:237-242）因此不删，重启后仍拒绝启动——与 NetProxy :365 相同。按定案保持；本审在 open-questions「R1（r12）」第 2 条补了手动 `rm /data/adb/concord/run/cleanup_failed` 的说明（a08f2a9）。
+- 面板显示「请重启设备后重试」（确认，读代码）：启动被拒时 last_error = `CLEANUP_PAUSED`，`dashboard.tsx` `errorTitle` → 「核心已强制终止」、`stoppedBadge` → 「已停止」，错误卡正文是 last_error 全文（含「请重启设备后重试」）；`stop_if_still_faulty` 路径 last_error 以「应用/回滚/重载失败，核心已停止：」开头，标题按原因命名，正文带 `forced_message`（同样含该句）；事务应答 `runtime:"failed"`、`runtime_error` = `CLEANUP_PAUSED`，toast 经 `undoSummary` 显示「核心运行：恢复失败：…请重启设备后重试」。e2e 只覆盖 stopCause 前缀与 undo toast，`forcedKill` 标题无 e2e（非阻断，推断足够：正则单一）。
+
+### 2. Txn::finish / RuntimeFix::Forced 的误判与漏判
+- 标记点（确认）：apply 的 restart 分支（service.rs:808-818，`me service restart` 非 0 且 last_error 为强杀文本）与 `stop_if_still_faulty`（:998-1005，覆盖 apply / rollback / reload 三处回退后停核心）。`runtime_fix` 见 phase cleanup_failed 一律 `Forced`，优先于 was_running / running_now（api.rs:256-258，单测 `forced_kill_is_never_started_again` 三组合）。
+- 不会误判（确认）：`is_forced` 只认 `FORCED_TEXT`「核心已强制终止」（`forced_message` 前缀）；restart 内 `start` 先删 last_error（:634），stop 失败时 last_error 是本次 `stop_core` 写的，读不到陈旧文本；`CLEANUP_PAUSED` 不含 `FORCED_TEXT`，拒绝启动不会再次写标记（无害）。
+- **漏判（必改 M1，确认）**：`api.rs`:404-416 `RuntimeFix::Start` 的恢复 `service start` 若在 `start_core` 失败后 `stop_core`（service.rs:648-650）不得不强杀核心，last_error 为强杀文本、应答 `runtime_error` 也带「请重启设备后重试」，但**不写 `run/cleanup_failed`、phase 也不是 cleanup_failed**，同一次开机的下一次手动启动会被放行。NetProxy `config_transaction.go`:390-394：`restoreRuntime` 返回 `ErrForcedTermination` → `markCleanupFailed`。
+  - 修法：把 `Svc::mark_cleanup_failed` 的两次写入（`run/apply.phase` = cleanup_failed、`run/cleanup_failed` = `boot_id()`）抽成 `util::mark_cleanup_failed(p: &Paths)`，service.rs 两处改调它；api.rs `RuntimeFix::Start` 分支在 `o.code != 0 && crate::supervisor::is_forced(&e)` 时调用，并把 `runtime_error` 设为 `CLEANUP_PAUSED`（与 Forced 同一文案）。普通手动 `service start` 失败时的强杀**不要**标记（NetProxy `failServiceStart` 不标记），所以只能放在 API 恢复路径。单测：把判定抽成纯函数（如 `start_recovery_forced(code, last_error) -> bool`）加两组断言，或 tests/api.rs 用 stub 让恢复启动失败且 last_error 为强杀文本、断言 `run/cleanup_failed` 存在。改动约 20 行，需 CI。
+  - `Reapply`（api.rs:417-427）无此问题：重新应用的 `service apply` 自己走上面两个标记点，`r.phase == "cleanup_failed"` → `CLEANUP_PAUSED`（确认）。
+- 锁与超时（确认 / 推断）：`finish` 在 `post_then_apply` / settings 的 `lock!` 内执行，恢复脚本经 `run_service(…, true, …)` 借锁（`CONCORD_LOCKED`），不会自锁。`Limit::Recover` 超时时 `run_limited` 杀的是脚本进程组；核心由 web 监管进程经 `ctl core-start` 拉起（service.rs `start_core`），不在该进程组，所以恢复启动超时后核心可能仍在启动 / 已运行，「已终止，未再次启动核心」字面可能不准（推断，非阻断；原 START 120 s 同样如此，且脚本内就绪等待 30 s 远小于 90 s，实际很难触发）。
+- 90 s 来源（确认）：`config_transaction.go`:339 `2*serviceReadyTimeout+2*serviceStopTimeout+10*time.Second`，`lifecycle.go`:23-24 = 30 s / 10 s → 90 s；`APPLY_RECOVER_SECS = 2*APPLY_READY_SECS + 2*(APPLY_STOP_SECS-1) + 10`，单测断言 `APPLY_STOP_SECS-1 == supervisor::STOP_TIMEOUT`。
+
+### 3. 面板（确认）
+- N-5：`STOP_CAUSE` 以 `^` 锚定 `stopped_error` 的前缀；优先级 stopCause > forcedKill > listenerFault；`undoSummary` 先文件后运行，unchanged / restored 不附错误。e2e「N-5」5 项在 run 53292419251 ok，panel-e2e 212/0。
+- `BACKEND_WORST_SECS`：`panel_waits_at_least_the_daemons_worst_case` 先断言面板 8 个常量 = Rust `LOCK_WAIT` / `Limit::{Apply,Recover,Download,UpdateAll,Start,Stop,Quick}`，再按面板表达式求值 + margin ≥ 守护进程「锁 + 各步 Limit」，并断言 `timeoutFor` 用到每一项。`script_url`（20+180+150+90=440）与 `core_stop`（20+45+15=80）都在表里；`script` 分支 `post && q.url` 与 profiles.tsx `post('script', {id, url}, code)` 一致。mode 只会 apply 或 PATCH 其一（mode.rs:213-235），LOCK+Apply 正确；kitecn_update 按 `Limit::Apply` reload（kitecn.rs:120）正确。
+
+### 4. A2、测试、MIGRATION
+- A2（确认）：`options_bool` 对三个开关逐一要求空 / 0 / 1（api.rs:468-470、:890-892）；金样 `options-bad-v6-multi` / `options-bad-sniffer` = 400 `{"ok":false,"error":"bad value"}`，与 `options-bad-subdns` 同形；tests/api.rs 另断言 options 文件未变。daemon api 160/0；cgi 对比 68/14，失败集合与 §登记的 14 项相同。
+- 测试没削弱（确认）：16f3860..74754f9 无被删 assert / check / `#[test]`，无 `#[ignore]`；零 Go。
+- MIGRATION：分支原未登记（确认）。本审提交 **a08f2a9**（docs only，wip/apply-transaction 与 wip/ci/r12-apply，普通 push）新增一节：两个新 400 金样、`run/apply.phase` = cleanup_failed 与 `run/cleanup_failed`、`runtime:"failed"` 的 Forced / 恢复超时应答、`Limit::Recover`（`CONCORDD_LIMIT_RECOVER`）、面板等待与 N-5 标题；dispatch run 53295063872。
+
+### 结论
+| 范围 | 结论 | 必改 |
+|---|---|---|
+| e0745ff R1-1 | 有条件通过（确认） | **M1**（代码）：api.rs:404-416 恢复启动被强杀时补写 cleanup_failed 标记（NetProxy config_transaction.go:390-394） |
+| d376ddd R1-3 | 通过（确认） | 无 |
+| c812056 N-5 | 通过（确认） | 无 |
+| f75e8d3 B2 / 74754f9 A1–A3 | 通过（确认） | 无；MIGRATION 已由 a08f2a9 补 |
+
+R5 合 integrate 前须有 M1 的修复提交及其绿 run；wip/apply-transaction 现头 a08f2a9。
