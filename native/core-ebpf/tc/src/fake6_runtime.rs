@@ -41,6 +41,7 @@
 //! | F5 | the route request: IPv6, no destination, table, src = fake, priority 4096, oif concord6, protocol static, scope universe, type unicast |
 //! | F5b | the rule request: IPv6 fib_rule_hdr, action to-table, FIB_RULE_INVERT with FRA_FWMARK = FRA_FWMASK = the core mark (no invert, no mark without one), FRA_PRIORITY, FRA_TABLE; a dumped rule decodes back to it |
 //! | F6 | close: fake6's rules go first (even with the link already gone), then concord6's default routes, then the link; a failure keeps the state for the next close; a gone link is done |
+//! | F9 | reconcile first checks concord6: missing, another ifindex, not up, or without the fake address → `ensure` again (adopt / create, up, address) before the route and the rule (ck33 DP-5); a closed runtime (no index) does nothing |
 //! | F7 | creating the dummy fails permanently on EOPNOTSUPP (no CONFIG_DUMMY) / EPERM / EACCES: `local.fake6: create dummy link concord6: …` |
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -164,6 +165,16 @@ pub fn stale_addrs(addrs6: &[(i32, Ipv6Addr)], index: i32, fake: &Ipv6Addr) -> V
         .filter(|(i, a)| *i == index && a != fake && (a.segments()[0] & 0xffc0) != 0xfe80)
         .map(|(_, a)| *a)
         .collect()
+}
+
+/// F9 (ck33 DP-5): whether concord6 must be ensured again before a reconcile: it is gone, has
+/// another ifindex than `index`, is down, or lacks the fake address (a down link loses its IPv6
+/// addresses and routes, keep_addr_on_down=0).
+pub fn link_needs_ensure(links: &[Fake6Link], addrs6: &[(i32, Ipv6Addr)], index: i32, fake: &Ipv6Addr) -> bool {
+    match links.iter().find(|l| l.name == FAKE6_IFNAME) {
+        None => true,
+        Some(l) => l.index != index || !l.up || !addrs6.iter().any(|(i, a)| *i == index && a == fake),
+    }
 }
 
 /// F5: the fake default route in `table`.
@@ -340,13 +351,20 @@ impl Fake6 {
         }
     }
 
-    /// F4: whether a route or the rule changed.
+    /// F9 + F4: whether the link, a route or the rule changed.
     pub fn reconcile<K: Fake6Kernel>(&mut self, kernel: &mut K) -> Result<bool, String> {
-        let Some(index) = self.index else { return Ok(false) };
+        let Some(known) = self.index else { return Ok(false) };
+        let links = kernel.links().map_err(|e| format!("local.fake6: list interfaces: {e}"))?;
+        let addrs6 = kernel.addresses6().map_err(|e| format!("local.fake6: list addresses: {e}"))?;
+        let mut changed = false;
+        if link_needs_ensure(&links, &addrs6, known, &self.addr) {
+            self.ensure_link(kernel)?;
+            changed = true;
+        }
+        let Some(index) = self.index else { return Ok(changed) };
         let routes6 = kernel.routes(AF_INET6).map_err(|e| format!("local.fake6: list IPv6 routes: {e}"))?;
         let rules = kernel.rules6().map_err(|e| format!("local.fake6: list IPv6 rules: {e}"))?;
         let present = present_tables(&routes6, index);
-        let mut changed = false;
         let mut errors = Vec::new();
         // an older run's per-network routes (and any other table's) go
         for &table in present.iter().filter(|t| **t != FAKE6_TABLE) {

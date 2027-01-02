@@ -193,6 +193,9 @@ impl Fake6Kernel for FakeKernel {
     }
     fn set_up(&mut self, index: i32) -> Result<(), NlError> {
         self.calls.push(format!("up {index}"));
+        for l in self.links.iter_mut().filter(|l| l.index == index) {
+            l.up = true;
+        }
         Ok(())
     }
     fn del_link(&mut self, index: i32) -> Result<(), NlError> {
@@ -213,7 +216,10 @@ impl Fake6Kernel for FakeKernel {
         self.calls.push(format!("addr_add {index} {addr}"));
         match self.addr_add_errno {
             Some(e) => Err(errno(e)),
-            None => Ok(()),
+            None => {
+                self.addrs6.push((index, addr));
+                Ok(())
+            }
         }
     }
     fn addr_del(&mut self, index: i32, addr: Ipv6Addr) -> Result<(), NlError> {
@@ -352,6 +358,7 @@ fn f4_reconcile_adds_and_removes() {
     let mut k = wifi_kernel();
     k.index = Some(90);
     k.links.push(link(90, FAKE6_IFNAME));
+    k.addrs6 = vec![(90, f)];
     k.routes6 = vec![v6(1050, 90)];
     k.rules.push(listed(&Fake6Rule::wanted(100, CORE)));
     k.fail_route_add = Some(libc::EEXIST);
@@ -376,6 +383,66 @@ fn f4_reconcile_adds_and_removes() {
     // without a link nothing is planned
     let mut none = Fake6::new(f, CORE);
     assert!(!none.reconcile(&mut wifi_kernel()).unwrap());
+}
+
+// F9 (ck33 DP-5)
+#[test]
+fn f9_reconcile_repairs_concord6() {
+    let f = fake();
+    let healthy = vec![link(20, "wlan0"), link(90, FAKE6_IFNAME)];
+    let addrs = vec![(90, f), (90, "fe80::1".parse().unwrap())];
+    assert!(!link_needs_ensure(&healthy, &addrs, 90, &f));
+    assert!(link_needs_ensure(&healthy[..1], &addrs, 90, &f), "gone");
+    assert!(link_needs_ensure(&healthy, &addrs, 77, &f), "another ifindex");
+    let mut down = healthy.clone();
+    down[1].up = false;
+    assert!(link_needs_ensure(&down, &addrs, 90, &f), "down");
+    assert!(link_needs_ensure(&healthy, &addrs[1..], 90, &f), "the fake address gone");
+    // set down (its address and route flushed): up again, address and route back
+    let mut k = wifi_kernel();
+    let mut s = Fake6::new(f, CORE);
+    s.start(&mut k).unwrap();
+    k.links.iter_mut().filter(|l| l.index == 90).for_each(|l| l.up = false);
+    k.addrs6.clear();
+    k.routes6.clear();
+    k.calls.clear();
+    assert!(s.reconcile(&mut k).unwrap());
+    assert_eq!(k.calls, vec!["up 90".to_string(), format!("addr_add 90 {f}"), format!("route_add {FAKE6_TABLE}")]);
+    // deleted: created again (new ifindex), route follows; the rule stays as it is
+    k.links.retain(|l| l.index != 90);
+    k.addrs6.clear();
+    k.routes6.clear();
+    k.index = None;
+    k.calls.clear();
+    assert!(s.reconcile(&mut k).unwrap());
+    assert_eq!(
+        k.calls,
+        vec![
+            "add_dummy concord6".to_string(),
+            "up 90".into(),
+            format!("addr_add 90 {f}"),
+            format!("route_add {FAKE6_TABLE}")
+        ]
+    );
+    assert_eq!(s.index, Some(90));
+    // healthy again: nothing
+    k.calls.clear();
+    assert!(!s.reconcile(&mut k).unwrap());
+    assert!(k.calls.is_empty());
+    // a closed runtime (no index) never re-creates the link
+    s.close(&mut k).unwrap();
+    k.calls.clear();
+    assert!(!s.reconcile(&mut k).unwrap());
+    assert!(k.calls.is_empty(), "{:?}", k.calls);
+    // creating it again fails: reported, nothing else tried
+    let mut k = wifi_kernel();
+    let mut s = Fake6::new(f, CORE);
+    s.start(&mut k).unwrap();
+    k.links.retain(|l| l.index != 90);
+    k.index = None;
+    k.fail_dummy = Some(libc::EPERM);
+    let e = s.reconcile(&mut k).unwrap_err();
+    assert!(e.starts_with("local.fake6: create dummy link concord6: "), "{e}");
 }
 
 // F5
@@ -596,6 +663,17 @@ fn f8_system_kernel_in_netns() {
         // another mark without the core bits still gets fake6
         assert!(route_get("2606:4700::1", Some(0x20000)).is_some_and(|o| o.contains("dev concord6")));
         // stable
+        assert!(!s.reconcile(&mut k).unwrap());
+        // F9 (ck33 DP-5): set down (address and route flushed) -> repaired
+        ip(&["link", "set", FAKE6_IFNAME, "down"]);
+        assert!(s.reconcile(&mut k).unwrap());
+        assert!(route_get("2606:4700::1", None).is_some_and(|o| o.contains("dev concord6")));
+        // deleted -> created again with a new ifindex
+        ip(&["link", "del", FAKE6_IFNAME]);
+        assert!(s.reconcile(&mut k).unwrap());
+        let index = k.link_index(FAKE6_IFNAME).unwrap().expect("concord6 created again");
+        assert_eq!(s.index, Some(index));
+        assert!(route_get("2606:4700::1", None).is_some_and(|o| o.contains("dev concord6")));
         assert!(!s.reconcile(&mut k).unwrap());
         // netd's catch-all: the rule moves in front of it, the core stays unreachable
         ip(&["-6", "rule", "add", "pref", "32000", "unreachable"]);

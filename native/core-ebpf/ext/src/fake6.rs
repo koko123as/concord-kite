@@ -13,6 +13,15 @@
 //! when a network change finds concord6 re-created or one of its filters missing.
 //! GET /ebpf lists concord6's attachment on its own, with role `fake6` (docs §5 Q8;
 //! [`fake6_attachment_diagnostics`], read through [`Fake6Resource::diagnostics_reader`]).
+//!
+//! Re-planning (ck33 DP-2 / DP-4): besides the coordinated network change, the resource owns a
+//! [`NetworkUpdateMonitor`] (link / address / route, and on Android rule notifications, debounced
+//! 1 s, the monitor the TC interface loop uses) and re-plans on each of its updates, so a table
+//! netd flushed, a lost RA route, or a concord6 deleted / set down (F9) is repaired without a
+//! default-interface change. Fake6's own route / rule / link changes wake it once more; that
+//! reconcile finds nothing to do, so it does not loop. A callback that runs after close (the bus
+//! and the monitor do not wait for a running callback) sees `closed` and returns: it never re-plans
+//! or re-attaches the old backend's program on a concord6 a newer listener created.
 
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
@@ -31,8 +40,9 @@ use core_ebpf_tc::backend::TcBackend;
 use core_ebpf_tc::dataplane_ops_prod::BackendPrograms;
 use core_ebpf_tc::dataplane_prod::framing_string;
 use core_ebpf_tc::dataplane_reconcile::{clear_stale_attachments, filters_attached, TcFilterQuery};
-use core_ebpf_tc::fake6_runtime::{Fake6, SysFake6Kernel, FAKE6_IFNAME};
+use core_ebpf_tc::fake6_runtime::{Fake6, Fake6Kernel, SysFake6Kernel, FAKE6_IFNAME};
 use core_ebpf_tc::netlink::{AttachedFilter, NetlinkTcOps};
+use core_ebpf_tc::rtnl_monitor::{CallbackId, NetworkUpdateMonitor, NetworkUpdates};
 use core_ebpf_tc::TcError;
 
 /// What a started listener does with `local.fake6`.
@@ -191,27 +201,69 @@ impl Fake6Egress {
     }
 }
 
+type Fake6Attachment = Option<InterfaceAttachment<AttachedFilter>>;
+
 struct Fake6State {
     fake6: Fake6,
-    egress: Option<(Fake6Egress, Option<InterfaceAttachment<AttachedFilter>>)>,
+    egress: Option<(Fake6Egress, Fake6Attachment)>,
+    /// set by close (ck33 DP-4): a network callback that runs afterwards does nothing
+    closed: bool,
 }
 
 impl Fake6State {
     /// the egress filters first (they live on the link), then the link and its routes
-    /// (`close_fake6_egress_then_link`: the link goes even when a filter did not)
+    /// (`close_fake6_egress_then_link`: the link goes even when a filter did not). Once the
+    /// attachment is gone the old backend is released too (DP-4).
     fn close(&mut self) -> Result<(), String> {
+        self.closed = true;
         let fake6 = &mut self.fake6;
-        match self.egress.as_mut() {
+        let result = match self.egress.as_mut() {
             Some((_, a)) => close_fake6_egress_then_link(&mut NetlinkTcOps, a, || fake6.close(&mut SysFake6Kernel)),
             None => fake6.close(&mut SysFake6Kernel),
+        };
+        if matches!(self.egress, Some((_, None))) {
+            self.egress = None;
+        }
+        result
+    }
+
+    /// One network update (coordinated network change or the rtnl monitor): re-plan the link,
+    /// route and rule, then put concord6's egress filter back where it went missing. Nothing
+    /// after close (DP-4). `refresh` is [`refresh_fake6_egress`] on the system.
+    fn network_changed<K: Fake6Kernel>(
+        &mut self,
+        kernel: &mut K,
+        mut refresh: impl FnMut(&Fake6Egress, &mut Fake6Attachment) -> Result<bool, String>,
+    ) {
+        if self.closed {
+            return;
+        }
+        if let Err(e) = self.fake6.reconcile(kernel) {
+            tracing::warn!("{e}");
+        }
+        if let Some((egress, attachment)) = self.egress.as_mut() {
+            if let Err(e) = refresh(&*egress, attachment) {
+                tracing::warn!("{e}");
+            }
         }
     }
+}
+
+/// The system network update: the fake6 runtime on rtnetlink, concord6's filters through
+/// `NetlinkTcOps`.
+fn system_network_changed(state: &Mutex<Fake6State>) {
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    state.network_changed(&mut SysFake6Kernel, |egress, attachment| {
+        refresh_fake6_egress(&mut NetlinkTcOps, attachment, &egress.programs(), egress.priority).map_err(|e| e.message)
+    });
 }
 
 /// The listener's fake6 as a hook resource.
 pub struct Fake6Resource {
     state: Arc<Mutex<Fake6State>>,
     subscription: Option<Subscription>,
+    /// DP-2: the resource's own rtnl monitor and its callback
+    monitor: Option<(Arc<NetworkUpdateMonitor>, CallbackId)>,
 }
 
 impl Fake6Resource {
@@ -224,7 +276,7 @@ impl Fake6Resource {
         egress: Option<Fake6Egress>,
         deps: &ListenerDeps,
     ) -> Result<Self, String> {
-        let mut state = Fake6State { fake6: Fake6::new(addr, core_mark), egress: None };
+        let mut state = Fake6State { fake6: Fake6::new(addr, core_mark), egress: None, closed: false };
         let built = state.fake6.start(&mut SysFake6Kernel).and_then(|()| match egress {
             None => Ok(()),
             Some(egress) => {
@@ -243,20 +295,33 @@ impl Fake6Resource {
         }
         let state = Arc::new(Mutex::new(state));
         let on_change = state.clone();
-        let subscription = deps.engine.subscribe_network_change(Box::new(move || {
-            let mut state = on_change.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = state.fake6.reconcile(&mut SysFake6Kernel) {
-                tracing::warn!("{e}");
-            }
-            if let Some((egress, attachment)) = state.egress.as_mut() {
-                let programs = egress.programs();
-                if let Err(e) = refresh_fake6_egress(&mut NetlinkTcOps, attachment, &programs, egress.priority) {
-                    tracing::warn!("{}", e.message);
-                }
-            }
-        }));
-        Ok(Fake6Resource { state, subscription: Some(subscription) })
+        let subscription = deps.engine.subscribe_network_change(Box::new(move || system_network_changed(&on_change)));
+        let monitor = start_fake6_monitor(&state);
+        Ok(Fake6Resource { state, subscription: Some(subscription), monitor })
     }
+}
+
+/// DP-2: an rtnl monitor (sing-tun's NetworkUpdateMonitor port, 1 s debounce) re-planning fake6
+/// on link / address / route / rule updates. A monitor that cannot be created or started is
+/// logged and left out: the coordinated network change still re-plans.
+fn start_fake6_monitor(state: &Arc<Mutex<Fake6State>>) -> Option<(Arc<NetworkUpdateMonitor>, CallbackId)> {
+    let android = core_ebpf_probe::default_iface::is_android();
+    let monitor = match NetworkUpdateMonitor::new(android, crate::interfaces::monitor_log()) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!("local.fake6: create network monitor: {e}");
+            return None;
+        }
+    };
+    let on_update = state.clone();
+    let id = monitor.register(Arc::new(move || system_network_changed(&on_update)));
+    if let Err(e) = monitor.start() {
+        tracing::warn!("local.fake6: start network monitor: {e}");
+        monitor.unregister(id);
+        let _ = monitor.close();
+        return None;
+    }
+    Some((monitor, id))
 }
 
 impl Fake6Resource {
@@ -278,6 +343,11 @@ impl Resource for Fake6Resource {
 
     fn close(&mut self) -> Result<(), String> {
         drop(self.subscription.take());
+        // the monitor's threads are joined outside the state lock (a running callback waits on it)
+        if let Some((monitor, id)) = self.monitor.take() {
+            monitor.unregister(id);
+            let _ = monitor.close();
+        }
         self.state.lock().unwrap_or_else(|e| e.into_inner()).close()
     }
 }
@@ -288,6 +358,115 @@ mod tests {
     use core_ebpf_config::tc_cleanup::tc_slot_filter;
     use core_ebpf_tc::attach::{FilterSpec, RolePrograms};
     use core_ebpf_tc::dataplane_reconcile::LinkInfo;
+
+    /// A fake6 kernel that only records what is asked of it.
+    #[derive(Default)]
+    struct Kernel {
+        calls: Vec<String>,
+    }
+
+    impl Fake6Kernel for Kernel {
+        fn link_index(&mut self, _: &str) -> Result<Option<i32>, core_ebpf_tc::redirect_route_set::NlError> {
+            self.calls.push("link_index".into());
+            Ok(Some(9))
+        }
+        fn add_dummy(&mut self, _: &str) -> Result<(), core_ebpf_tc::redirect_route_set::NlError> {
+            self.calls.push("add_dummy".into());
+            Ok(())
+        }
+        fn set_up(&mut self, _: i32) -> Result<(), core_ebpf_tc::redirect_route_set::NlError> {
+            self.calls.push("set_up".into());
+            Ok(())
+        }
+        fn del_link(&mut self, _: i32) -> Result<(), core_ebpf_tc::redirect_route_set::NlError> {
+            self.calls.push("del_link".into());
+            Ok(())
+        }
+        fn links(&mut self) -> Result<Vec<core_ebpf_tc::fake6_runtime::Fake6Link>, String> {
+            self.calls.push("links".into());
+            Ok(vec![core_ebpf_tc::fake6_runtime::Fake6Link {
+                index: 9,
+                name: FAKE6_IFNAME.into(),
+                up: true,
+                loopback: false,
+            }])
+        }
+        fn addresses6(&mut self) -> Result<Vec<(i32, Ipv6Addr)>, String> {
+            self.calls.push("addresses6".into());
+            Ok(vec![(9, "fd00:c0c0::1".parse().unwrap())])
+        }
+        fn addr_add(&mut self, _: i32, _: Ipv6Addr) -> Result<(), core_ebpf_tc::redirect_route_set::NlError> {
+            self.calls.push("addr_add".into());
+            Ok(())
+        }
+        fn addr_del(&mut self, _: i32, _: Ipv6Addr) -> Result<(), core_ebpf_tc::redirect_route_set::NlError> {
+            self.calls.push("addr_del".into());
+            Ok(())
+        }
+        fn routes(&mut self, _: u8) -> Result<Vec<core_ebpf_tc::redirect_route::RouteView>, String> {
+            self.calls.push("routes".into());
+            Ok(Vec::new())
+        }
+        fn route_add(
+            &mut self,
+            _: &core_ebpf_tc::redirect_route::RouteView,
+        ) -> Result<(), core_ebpf_tc::redirect_route_set::NlError> {
+            self.calls.push("route_add".into());
+            Ok(())
+        }
+        fn route_del(
+            &mut self,
+            _: &core_ebpf_tc::redirect_route::RouteView,
+        ) -> Result<(), core_ebpf_tc::redirect_route_set::NlError> {
+            self.calls.push("route_del".into());
+            Ok(())
+        }
+        fn rules6(&mut self) -> Result<Vec<core_ebpf_tc::fake6_runtime::Fake6ListedRule>, String> {
+            self.calls.push("rules6".into());
+            Ok(Vec::new())
+        }
+        fn rule_add(
+            &mut self,
+            _: &core_ebpf_tc::fake6_runtime::Fake6Rule,
+        ) -> Result<(), core_ebpf_tc::redirect_route_set::NlError> {
+            self.calls.push("rule_add".into());
+            Ok(())
+        }
+        fn rule_del(
+            &mut self,
+            _: &core_ebpf_tc::fake6_runtime::Fake6Rule,
+        ) -> Result<(), core_ebpf_tc::redirect_route_set::NlError> {
+            self.calls.push("rule_del".into());
+            Ok(())
+        }
+    }
+
+    /// ck33 DP-4: a network update (bus or rtnl monitor) that runs after close does nothing: no
+    /// re-plan, and the refresh (which would attach the old backend's program on a concord6 a
+    /// newer listener made) is never reached. An open state re-plans.
+    #[test]
+    fn network_update_after_close_does_nothing() {
+        let a: Ipv6Addr = "fd00:c0c0::1".parse().unwrap();
+        let mut fake6 = Fake6::new(a, 0x2020000);
+        fake6.index = Some(9);
+        let mut state = Fake6State { fake6, egress: None, closed: false };
+        let mut k = Kernel::default();
+        let mut refreshed = 0;
+        state.network_changed(&mut k, |_, _| {
+            refreshed += 1;
+            Ok(false)
+        });
+        // healthy concord6, route and rule added to an empty kernel
+        assert_eq!(k.calls, ["links", "addresses6", "routes", "rules6", "route_add", "rule_add"]);
+        state.closed = true;
+        let mut k = Kernel::default();
+        state.network_changed(&mut k, |_, _| {
+            refreshed += 1;
+            Ok(false)
+        });
+        assert!(k.calls.is_empty(), "{:?}", k.calls);
+        assert_eq!(refreshed, 0);
+    }
 
     /// kite Q8 (docs/ebpf-config.md §5; no upstream counterpart, NetProxy dfa0788 has no fake6)
     #[test]

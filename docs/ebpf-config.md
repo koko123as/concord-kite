@@ -198,7 +198,11 @@ local:
   照走真实路由；核心自己的套接字带 routing-mark，跳过这条规则落到 unreachable，得到内核的 ENETUNREACH（与不开 fake6、
   与 NetProxy 一致）。netd 的各网络表与真实网卡都不动（fix/fake6-core-route；此前假路由加在每个无 IPv6 网络的表里，
   核心只打 routing-mark、netId 为 0，走 netd 默认网络规则进了 concord6，IPv6 节点被当成可达却进 dummy 丢掉）。
-  不写 `fake6-core-mark` 时规则不带 fwmark 条件（核心的 IPv6 也进 concord6）。由核心（core-ebpf，Rust netlink）建拆，随 listener 生命周期：Start 时建、Close 时拆，
+  不写 `fake6-core-mark` 时规则不带 fwmark 条件（核心的 IPv6 也进 concord6）。
+- 重算时机（ck33 DP-2/4/5）：除协调的切网回调外，fake6 资源自带一个 rtnl 监视器（`NetworkUpdateMonitor`，link/addr/route，
+  Android 另加 rule，1 秒去抖），每次更新都重算；重算先查 concord6 是否还在、ifindex 是否一致、是否 up、假地址是否还在，
+  不对就重新 ensure（认领/新建、up、加地址）再补路由与规则；关闭后到达的回调（总线与监视器都不等正在执行的回调）直接返回，
+  不会把旧后端的程序挂到新 listener 建的 concord6 上。由核心（core-ebpf，Rust netlink）建拆，随 listener 生命周期：Start 时建、Close 时拆，
   切网时按 §9 的 `interface_updated` 重算路由；拆除失败按 sing-box 失败保留语义登记重试。
 - 删除：ip6tables 链兜底；concordd 不碰 fake6。
 - 实现（fix/cgroup-mark-fallback）：`core_ebpf_tc::fake6_runtime`（F1–F8）+ ext `fake6.rs`：listener 启动成功后建

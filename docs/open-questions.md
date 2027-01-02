@@ -539,3 +539,26 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - 附带：`settings.def` IPV6_FAKE 注释改为新行为（核心 IPv6 不走假路由、IPv6 节点需要真实 IPv6、放行的应用 IPv6 超时），同步
   `files/settings.ini`、tests/settings/*.out 与 tests/entries 金样哈希；面板「虚拟 IPv6」说明加「IPv6 节点需要真实 IPv6 网络」。
   FAKE6_PREFER 只决定假地址，与核心能否连 IPv6 节点无关（调查结论 4，推断）。
+
+## F1e（ck33 数据面审计 DP-2 / DP-4 / DP-5）：fake6 的重算时机、关闭后回调、concord6 丢失：已定
+
+- 现象（确认，按代码；审计 /workspace/work/ck33-audit-dp.md）：DP-2 fake6 只在协调切网回调里重算，默认接口不变时（netd 重建网络表、
+  RA 变化、concord6 被删/被 down）不会补；DP-4 回调不检查是否已关闭，关闭与回调并发时可能把旧后端的 egress 程序挂到重载后新建的
+  concord6 上；DP-5 reconcile 只用启动时的 ifindex，concord6 丢失后每次只报 WARN、永不恢复。
+- 决定：
+  1. DP-2：Fake6Resource 自带一个 `core_ebpf_tc::rtnl_monitor::NetworkUpdateMonitor`（与 TC 接口循环同一个 sing-tun 移植，
+     link/addr/route，Android 另加 rule 组，1 秒去抖），每次更新调用同一个重算；创建/启动失败只 WARN，协调切网回调照旧。
+     自己加删路由/规则/链路会再触发一次，那次重算无事可做（present==wanted、链路健康），不会循环。
+  2. DP-4：Fake6State 加 `closed`，close 一开始置位；回调拿锁后先判 closed 直接返回；close 后 attachment 已清空时同时释放旧
+     backend（egress = None）。Resource::close 先注销订阅与监视器回调并 join 监视器线程（在 state 锁外），再锁 state 关闭。
+  3. DP-5：`Fake6::reconcile` 先读链路与地址，`link_needs_ensure`（不存在 / ifindex 变了 / 没 up / 假地址不在）为真就重跑
+     `ensure_link`，再按新 ifindex 补路由与规则；egress 的 refresh 已按 ifindex 变化重挂。已关闭（index=None）时不重建。
+- 引用：NetProxy dfa0788 没有 fake6（无对照）；重算触发照 sing-tun @6aa3075 monitor_linux.go（`NetworkUpdateMonitor`，
+  loopUpdate 1 秒）与 sing-box e04d310 route/network.go:132-153 的监视器用法；关闭后回调直接返回照 ext/src/interfaces.rs
+  回调先查 `is_cancelled()`（sing-box interface_events.go stop 先清状态再注销，port-review E6）。kited r9 的 fake6 也是由自己的
+  网络事件驱动（fake6_runtime.rs 头注释）。
+- 理由：fake6 的正确性取决于路由表与链路的实际状态，而不只是默认接口；事件驱动 + 幂等重算是最小且不改 BPF 的做法。
+  DP-1（reset_network 接线）由 fix/dp1-reset-network 另做，本节不涉及。
+- 单测：tc `fake6_runtime_tests` F9（`link_needs_ensure` 四种情况、down 后修复、删除后重建、健康时无动作、关闭后不重建、重建失败
+  报错）、F8 特权 netns 增加 down / 删除后重算修复；ext `fake6::tests::network_update_after_close_does_nothing`。
+
