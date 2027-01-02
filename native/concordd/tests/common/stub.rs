@@ -334,6 +334,8 @@ fn daemon_curl(args: &[String]) -> i32 {
         .find(|a| {
             a.ends_with("update.json")
                 || a.ends_with("update.json.sha256")
+                || a.ends_with("/m.zip")
+                || a.ends_with("/m.zip.sha256")
                 || a.contains("/releases")
                 || a.ends_with("-aarch64-unknown-linux-musl")
         })
@@ -367,7 +369,16 @@ fn daemon_curl(args: &[String]) -> i32 {
         }
         _ => {}
     }
-    let ok = if u.ends_with("-aarch64-unknown-linux-musl") {
+    let ok = if u.ends_with("/m.zip") || u.ends_with("/m.zip.sha256") {
+        // the module zip update.json names and its sha256: $STUB_DIR/gh/m.zip(.sha256)
+        match fs::read(rec_file(&format!("gh/{}", u.rsplit('/').next().unwrap_or("")))) {
+            Ok(b) => write_out(&o, &b),
+            Err(_) => {
+                err("curl: (22) The requested URL returned error: 404\n");
+                return 22;
+            }
+        }
+    } else if u.ends_with("-aarch64-unknown-linux-musl") {
         // a core release asset: $STUB_DIR/gh.asset
         match fs::read(rec_file("gh.asset")) {
             Ok(b) => write_out(&o, &b),
