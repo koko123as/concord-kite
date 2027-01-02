@@ -5079,3 +5079,40 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 | wip/panel-upgrade @152b480 | 有条件通过（确认） | open-questions 补 N-1/BUG-8/API-7 节；MIGRATION 登记 |
 
 必改全是文档，不影响 r12a@147f0ce 的代码与 run 53287785355 结论；可在 R5 合 integrate 时以一个 `docs: …` 提交一并落地（三处 open-questions / MIGRATION 都是追加或行内替换，与 R3 的并集解法不冲突），落地后跑一次 jobs 含 build 的 run 作为 r12 候选即可。
+
+## §270 审查：B1 升级安装失败 / 超时后锁内补启动核心 + B4 Wi-Fi 策略事件合并 4 秒上限（origin/wip/panel-upgrade 152b480..a014747 = 79083b6 + e4f85fc + a014747；origin/fix/wifipolicy-egress 101e3d7..f9cc3fe = acfd46b + f9cc3fe）（非作者审，r12 R4a）
+
+审法：`git diff 152b480 a014747`、`git diff 101e3d7 f9cc3fe` 逐行读，并读 update.rs / util.rs（`cli_lock`、`StateLock::take`、`core_alive`、`self_exe`）、service.rs `take_lock`、wifipolicy.rs `start` 全段与 panel/src/api.ts、pages/tools.tsx 的调用方；对照 NetProxy dfa0788 源码核行号；查被删断言 / `#[ignore]` / 零 Go；读 run 53290589094、53290747343 作业日志找新测试名。未本地编译。
+
+### B1 wip/panel-upgrade @a014747（update.rs +121、api.ts、open-questions「B1」节）
+- 锁内补启动不死锁（确认）：job 取锁时 `StateLock::take` 写 `run/api.lock/pid` = `<job pid>\n`；`holder` = 本进程 pid（自己持锁）或继承的、已被 `cli_lock` 验证为活持有者的 `CONCORD_LOCKED`（终端持锁）；`start_core` 以 `CONCORD_LOCKED=holder` 运行 `concordd service start`，service.rs `take_lock` 比较 `cat(api.lock/pid)`（`cat` 去尾部 `\n`）== holder 且 `/proc/<holder>` 存在 → `lock_mine=false` 直接进入，不等锁、退出时也不删锁；`drop(held)` 移到 `recover_core` 之后，补启动全程仍在锁内，其他命令插不进来。holder 为空只可能在无持锁时出现（不会发生，`cli_lock` 返回 Ok(None) 必有活持有者），此时 `env_remove` 也不会误借锁。
+- 「原来在跑」判定时机正确（确认）：`was_running = fetch::core_running(lay)`（`core_alive`：concord.pid + 可执行文件为 bin/concord 或 gidrun，含「(deleted)」后缀匹配）在取锁之后、`step("install")` 与安装器运行之前读，即 customize.sh `service stop` 之前、且锁内无人能改核心状态；与 customize.sh 自己 `pidof` 的时机（NetProxy stop_proxy_if_running :105-106 PROXY_WAS_RUNNING 在 `netproxyd stop` 前）同义。
+- 恢复条件照 NetProxy（确认）：`recover_core` 只在 was_running && 现在不在跑时启动；启动返回 0 仍以再读 `running()` 为准才报「核心已恢复运行」（对应 restore_live_service 等 daemon.pid.ready）；未跑过 → 不拉起。成功路径不变（`drop(held)` 后记日志返回 `applied_message`）。
+- 结果文案与面板一致（确认）：job_run 把 Err 原样写入 run/upgrade.json 的 message；面板 `upgradeModule` 在 state=error 时 `throw new ApiError(j.message …)`，tools.tsx:419 `run('正在升级模块', …)` 直接显示该 message，即「安装超时（300 秒）：<末行>；核心已恢复运行 / 核心仍在运行 / 核心升级前未运行，保持停止 / 核心未能恢复（原因），请在面板手动启动核心」。终端 `update module` 同一 Err。
+- 进度 `restore` 状态（确认）：面板调用 `upgradeModule()` 未传 `onStep`，step 只用于后台记录，不按 step 名分支，新增的 `restore` 对面板无影响；`job_status` 对 running 记录只看 pid 存活，补启动期间 job 进程仍在（`job_alive` 认 `module-job` cmdline），不会被误判「意外结束」。`UPGRADE_WAIT_MS` = (180+120+300+120+60) s = 780 s ≥ 后台最坏 720 s（下载 180 + 等锁 120 + 安装 300 + 启动 `Limit::Start` 120）+ 余量，tools.tsx 再加 30 s（确认，按代码算）。
+- NetProxy 参考行号（确认，逐行核 dfa0788 src/packaging/android/customize.sh）：stop_proxy_if_running :99-111（`PROXY_WAS_RUNNING=true` 在 :106，`if pidof` 在 :105）、restore_live_service :115-128（:116 未停服即返回、:118 resume 条件、:121-127 最多等 30 s daemon.pid.ready）、:278 成功后恢复失败记 service.restore_failed、:321 失败路径恢复；open-questions 写的「:320-321」覆盖 `write_log` + restore 两行，亦准确。
+- 削弱检查（确认）：两分支 diff 无被删的 assert / `#[test]` / 测试函数，无 `#[ignore]`；`git ls-tree` 零 Go。
+- CI（确认）：run 53290589094 head a0147479730c193e957fd3387646d62a3c0d7b10，8 作业全 success；concordd 作业日志 `failed_install_restores_a_core_that_ran_before ... ok`（concordd 单测 159 passed）；build 作业 module upgrade 集成用例 13 条均在（202、409、customize.sh、CONCORD_LOCKED 持锁、backend 重启、MODPATH 清除、面板 e2e「says it is applied」）。
+- 非阻断（推断）：
+  1. 超时 / 失败恢复路径只有注入式单测覆盖 `recover_core`，`start_core` 的真实链路（`CONCORDD_SERVICE_CMD` 替身 + `CONCORD_LOCKED` 借锁）没有 daemon 集成用例；建议 r13 在 tests/daemon.rs 加一条「假 ksud 睡过 `CONCORDD_LIMIT_INSTALL=2` → progress error 含『核心已恢复运行』且替身收到 start、api.lock 未被替身删除」。
+  2. 安装器在 `concordd install` 复制 bin 中途被 kill 时，`start_core` 用的 `self_exe`（bin/concordd）/ bin/concord 可能是新旧混合；若复制是原子替换则无碍，否则启动失败会如实报「核心未能恢复」，不会误报成功。
+  3. customize.sh 自身失败路径若已自行 `restore` 把核心拉起，文案写「核心仍在运行」，字面略不准（实为已恢复），不影响判断。
+- 结论：**通过 @a014747**（确认）。
+
+### B4 fix/wifipolicy-egress @f9cc3fe（wifipolicy.rs +107、open-questions「B4」节）
+- 合并窗口边界（确认，读代码 + 手算）：`settle_wait_ms(first, now)` = min(SETTLE_MS 800, SETTLE_MAX 4 s − 已过)，剩余为 0 即 None；`ms_until` 向上取整到毫秒，不会出现 0 ms 空转；`settle` 每轮先 drain 再等，None 轮只 drain 不等随即结束，所以到 4 s 时已到事件被读完再判定，不会多等一个 800 ms；安静 800 ms 仍提前结束。原「所有 fd < 0 即结束」语义由 `Some(ms) if any(fd >= 0)` 否则 false 保持。事件风暴下外层循环每约 4 s（+ 判定耗时）`pass` 一次，retry_at / `ensure` 检查也随之每轮执行，B4 的「重试被无限推迟」消除。
+- 注入时钟单测有效（确认，逐条手算）：`settle_on` 用 Cell 时钟，round 内推进到下一事件或等满 wait；250 ms 一条持续 1 小时 → 结束于 4000 ms、17 轮（0…3750 共 16 轮 + 4000 的 None 轮）；300 ms → 3900 时等待被截为 100 ms、14 轮、结束 4000 ms；1 ms → 4000 ms；三条事件后安静 → 200+800 ms、3 轮、最长等待 800。若去掉上限（None 分支），这些用例会跑满一小时的虚拟时钟、结束时间 ≠ SETTLE_MAX，断言能发现上限失效。`settle_waits_for_quiet_but_never_past_its_limit` 覆盖 3500→500、3999→1、=4 s 与超出→None 的边界。
+- NetProxy 参考行号（dfa0788 src/netproxyd/internal/worker/network.go，确认）：:15 `networkDebounceInterval = time.Second` 准确；`scheduleEvaluation` 实际是 :137-142（:136 为空行），文档写「:136-142」差 1 行，内容无误；:161-162 `case <-events: scheduleEvaluation(debounceInterval)`、:163-166 `case <-debounce` → `startEvaluation()` 准确。NetProxy 确无总时长上限，4 s 上限为有意不同，文档已写明「用户定案」与理由。
+- 削弱检查（确认）：无被删断言 / 测试，无 `#[ignore]`，零 Go。
+- CI（确认）：run 53290747343 head f9cc3feaa427a2a4959a28c7a6336ff2cb4daea1，8 作业全 success；concordd 作业日志 `settle_waits_for_quiet_but_never_past_its_limit`、`settle_ends_a_burst_that_goes_quiet`、`settle_judges_at_its_limit_while_events_never_stop` 均 `... ok`（concordd 单测 169 passed）。
+- 非阻断（推断）：settle 期间不看唤醒 fd（efd：设置变更 / 关闭策略），最多延后 4 s 才响应；改前是无上限，属改进，不需修。
+- 可选文档微调（非必改）：open-questions「B4」节「:136-142」改「:137-142」。
+- 结论：**通过 @f9cc3fe**（确认）。
+
+### 汇总
+| 分支 | 范围 | 结论 | 必改 |
+|---|---|---|---|
+| wip/panel-upgrade @a014747 | B1 79083b6/e4f85fc/a014747 | 通过（确认） | 无（§269 的 panel-upgrade 文档必改仍待 R5 落地） |
+| fix/wifipolicy-egress @f9cc3fe | B4 acfd46b/f9cc3fe | 通过（确认） | 无（§269 的 wifipolicy 文档必改仍待 R5；可顺带改 :136→:137） |
+
+R5 合 integrate 时用这两个新头替换 r12a 里的 152b480 / 101e3d7；open-questions 末尾「B1」「B4」两节与其他分支的追加节按 R3 并集法处理。
