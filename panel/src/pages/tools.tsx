@@ -13,6 +13,8 @@ import { Requests, RulesView } from './requests';
 import { Resources } from './resources';
 // (own line, away from the '../api' import above so edits of that line on other branches merge)
 import { applyFailed, runLimitFor } from '../api';
+// (own line, r14 f4: the settings rows' busy check)
+import { getState } from '../store';
 
 // ---------------------------------------------------------------- tools list (FlClash's ToolsView)
 export function Tools() {
@@ -53,6 +55,13 @@ export function Tools() {
 }
 
 // ---------------------------------------------------------------- setting rows
+/** r14 A4-4: a settings or options save is running now (the dialog may have been open before it) */
+const busySaving = () => {
+  const p = getState().pending;
+  const b = p.includes('正在保存设置') || p.includes('正在保存覆写');
+  if (b) toast('正在保存其他设置，请稍后再试', 'error');
+  return b;
+};
 function useBool(k: string) {
   const { get, save, s } = useSettings();
   return { value: get(k) === '1', set: (v: boolean) => save(k, v ? '1' : '0'), ready: !!s };
@@ -66,14 +75,16 @@ function Bool(props: { k: string; title: string; sub?: string; icon?: string; di
 
 function TextSetting(props: { k: string; title: string; icon?: string; sub?: string; hint?: string; validate?: (v: string) => string; mono?: boolean; multiline?: boolean; keepSpaces?: boolean }) {
   const { get, save, s } = useSettings();
+  // r14 A4-4: no second settings save while one runs (its POST waited 20 s for the lock, then 409)
+  const saving = usePending().includes('正在保存设置');
   const v = get(props.k);
   const edit = async () => {
     const n = await inputDialog({ title: props.title, label: props.k, value: v, hint: props.hint, validate: props.validate, mono: props.mono, multiline: props.multiline });
-    if (n === undefined || n.trim() === v) return;
+    if (n === undefined || n.trim() === v || busySaving()) return;
     // keepSpaces: the spaces inside a quoted value are part of it (Wi-Fi names)
     save(props.k, props.keepSpaces ? n.trim() : n.trim().replace(/\s+/g, ' '));
   };
-  return <ListItem icon={props.icon} title={props.title} subtitle={props.sub ?? (v || '（空）')} chevron disabled={!s} onClick={edit} />;
+  return <ListItem icon={props.icon} title={props.title} subtitle={props.sub ?? (v || '（空）')} chevron disabled={!s || saving} onClick={edit} />;
 }
 
 // DNS_UPSTREAMS (P1, docs/interface-sweep.md): empty allowed, as concordd (settings.rs Ipv4List,
@@ -340,7 +351,9 @@ function DnsPage() {
 // ---------------------------------------------------------------- override (core options + profile tuning)
 function OverridePage() {
   const o = useOptions();
-  const savingOpt = usePending().includes('正在保存覆写');
+  // r14 A4-4: a settings save holds the same lock, so it blocks these too
+  const pend = usePending();
+  const savingOpt = pend.includes('正在保存覆写') || pend.includes('正在保存设置');
   const v6Forced = o?.IPV6_BY_EBPF === '1';
   const levels = ['silent', 'error', 'warning', 'info', 'debug'];
   const pickLevel = async () => {
@@ -350,7 +363,7 @@ function OverridePage() {
   return (
     <Page title="覆写" sub>
       <Section title="常规" icon="settings">
-        <ListItem title="日志等级" value={o?.LOG_LEVEL || 'info'} chevron disabled={!o} onClick={pickLevel} />
+        <ListItem title="日志等级" value={o?.LOG_LEVEL || 'info'} chevron disabled={!o || savingOpt} onClick={pickLevel} />
         {/* the backend says what the core really gets: an eBPF path with IPv6 forces it on (api.rs options) */}
         <SwitchItem
           title="IPv6"
