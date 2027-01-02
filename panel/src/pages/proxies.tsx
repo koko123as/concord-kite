@@ -193,6 +193,9 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
           </span>
         </span>
       </button>
+      {/* r14 A5R-9: an open group without members says so (NetProxy PolicyScreen.kt:234-242,
+          strings.xml:130 node_group_empty) */}
+      {props.open && !(g.all || []).length && <p class="section-footer">该分组暂时没有节点</p>}
       {props.open && (
         <div class="proxy-grid">
           {members.map((n) => {
