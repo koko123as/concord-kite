@@ -696,6 +696,11 @@ def main():
                 appicon_answers.append((m.group(1), r.status))
 
         page.on("response", on_appicon)
+        # (what the panel asked, and what never got an answer: tells a panel that did not ask from
+        # a module that did not answer)
+        appicon_asked, appicon_failed = [], []
+        page.on("request", lambda r: "a=appicon" in r.url and appicon_asked.append(r.url.split("?", 1)[-1]))
+        page.on("requestfailed", lambda r: "a=appicon" in r.url and appicon_failed.append(f"{r.url.split('?', 1)[-1]}: {r.failure}"))
         open_tool("访问控制")
         page.wait_for_selector(".row >> text=com.example.chat")
         page.locator(".seg", has_text="白名单模式").click()
@@ -716,8 +721,11 @@ def main():
         check(wait_for(lambda: page.evaluate(icon_ok, "com.example.chat") and page.evaluate(icon_ok, "com.example.video")), "access: app icons from the APKs (a=appicon: chat PNG, video adaptive WebP)")
         row("显示系统应用").click()
         # an app without a bitmap icon (settings: framework icon): 404 "no icon" -> the placeholder
-        check(wait_for(lambda: ("com.android.settings", 404) in appicon_answers and page.evaluate("""() => { const i = document.querySelector('img.app-icon[data-pkg="com.android.settings"]');
-            return !!i && i.src.startsWith('data:image/svg') }""")), "access: app without an icon -> 404 -> placeholder " + str(appicon_answers))
+        settings_ok = wait_for(lambda: ("com.android.settings", 404) in appicon_answers and page.evaluate("""() => { const i = document.querySelector('img.app-icon[data-pkg="com.android.settings"]');
+            return !!i && i.src.startsWith('data:image/svg') }"""), 25)
+        settings_img = page.evaluate("""() => { const i = document.querySelector('img.app-icon[data-pkg="com.android.settings"]');
+            return i ? i.getAttribute('src').slice(0, 40) + ' ' + JSON.stringify(i.getBoundingClientRect()) : 'no img' }""")
+        check(settings_ok, f"access: app without an icon -> 404 -> placeholder (answers {appicon_answers}, asked {appicon_asked}, failed {appicon_failed}, img {settings_img})")
         # one request per app (dedupe + the session cache), none refused as busy (two at once at most)
         per_pkg = {}
         for pkg, _ in appicon_answers:

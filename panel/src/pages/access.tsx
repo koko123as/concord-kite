@@ -41,17 +41,24 @@ function AppIcon(props: { pkg: string }) {
       setSrc(k || PLACEHOLDER);
       return;
     }
-    const el = ref.current;
-    if (!el) return;
     let live = true;
-    const stop = whenVisible(el, () => {
+    const ask = () => {
       if (!live) return;
       if (ksuIcons) {
         setSrc(`ksu://icon/${pkg}`);
         return;
       }
       loadIcon('appicon', pkg, { p: pkg }).then((u) => live && setSrc(u || PLACEHOLDER));
-    });
+    };
+    const el = ref.current;
+    // (no element to place: asked for at once rather than never)
+    if (!el) {
+      ask();
+      return () => {
+        live = false;
+      };
+    }
+    const stop = whenVisible(el, ask);
     return () => {
       live = false;
       stop();
