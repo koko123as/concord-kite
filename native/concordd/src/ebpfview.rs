@@ -1,6 +1,8 @@
 //! The panel's eBPF diagnosis text (`?a=ebpf_diag`, `concordd ebpf status|diag`, `service diag`):
 //! the core's preflight report (`concord tools ebpf status --json`, parsed by core-ebpf-config) read
-//! again by concordd, in Chinese, with a definite conclusion: 可用 / 可用但有注意事项 / 不可用.
+//! again by concordd, in Chinese, with a definite conclusion: 可用 / 可用但有注意事项 / 无法确认 /
+//! 不可用. 无法确认 names the required checks that could not be decided and, as NetProxy
+//! host/ebpf.go:53-55, is not a pass (422 ebpf.unsupported).
 //!
 //! What this layer adds to core-ebpf-config's FormatProbeOutput (NetProxy diagnostic.go), and why
 //! (docs/open-questions.md「eBPF 诊断结论」):
@@ -194,11 +196,15 @@ pub struct Item {
     pub adjusted: bool,
 }
 
-/// The conclusion's three answers.
+/// The conclusion's answers. `Inconclusive`: no required check failed, but a required check could
+/// not be decided (or the command failed for a reason the report does not explain); like
+/// NetProxy host/ebpf.go:53-55 it is not a pass (422 ebpf.unsupported), and the text names what
+/// could not be decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Usable,
     UsableWithNotes,
+    Inconclusive,
     Unusable,
 }
 
@@ -207,8 +213,9 @@ pub enum Verdict {
 pub struct View {
     pub items: Vec<Item>,
     pub verdict: Verdict,
-    /// the API's ok (else 422 ebpf.unsupported): no required check failed and the command's own
-    /// error, if any, is only the required issues concordd has settled
+    /// the API's ok (else 422 ebpf.unsupported): no required check failed, none is left
+    /// undecided (NetProxy host/ebpf.go:53-55), and the command's own error, if any, is only the
+    /// required issues concordd has settled; true exactly for `Usable` / `UsableWithNotes`
     pub passed: bool,
     pub text: String,
 }
@@ -692,7 +699,10 @@ pub fn view(
     };
     let verdict = if req_fail > 0 {
         Verdict::Unusable
-    } else if req_unknown > 0 || warn > 0 || unknown > 0 || !err_explained || !fake6_notes.is_empty() {
+    } else if req_unknown > 0 || !err_explained {
+        // NetProxy host/ebpf.go:53-55: an inconclusive report or a failed command is not a pass
+        Verdict::Inconclusive
+    } else if warn > 0 || unknown > 0 || !fake6_notes.is_empty() {
         Verdict::UsableWithNotes
     } else {
         Verdict::Usable
@@ -700,14 +710,28 @@ pub fn view(
     let conclusion = match verdict {
         Verdict::Unusable => "不可用（当前检测范围缺少必要的 eBPF 能力，见「失败」项）".to_string(),
         Verdict::Usable => "可用（eBPF 能力预检通过）".to_string(),
-        Verdict::UsableWithNotes => {
+        Verdict::Inconclusive => {
             let mut why = Vec::new();
             if req_unknown > 0 {
-                why.push(format!("{req_unknown} 项必要检查无法在预检实测，见「未确认」项，启动后以核心日志为准"));
+                let open: Vec<String> = items
+                    .iter()
+                    .filter(|i| i.required && i.st == St::Unknown)
+                    .map(|i| format!("「{}」", i.title))
+                    .collect();
+                if open.is_empty() {
+                    // the core's summary / result says so without naming the check
+                    why.push(format!("{req_unknown} 项必要检查查不出（核心报告未列出是哪项，见核心原始报告）"));
+                } else {
+                    why.push(format!("必要检查{}查不出，见「未确认」项", open.join("")));
+                }
             }
             if !err_explained {
-                why.push("诊断命令报错".to_string());
+                why.push("诊断命令未正常完成，见文末「诊断命令错误」".to_string());
             }
+            format!("无法确认：{}；eBPF 能力检查未通过", why.join("；"))
+        }
+        Verdict::UsableWithNotes => {
+            let mut why = Vec::new();
             if warn > 0 {
                 why.push(format!("{warn} 项警告"));
             }
@@ -802,7 +826,9 @@ pub fn view(
         line("本次已实测内核能力（最小程序加载、套接字选项、内核配置与权限），完整程序加载、实际挂载与网络接管在服务启动时验证。".into());
     }
     let text = b.trim().to_string();
-    View { items, verdict, passed: req_fail == 0 && err_explained, text }
+    let passed = req_fail == 0 && req_unknown == 0 && err_explained;
+    debug_assert_eq!(passed, matches!(verdict, Verdict::Usable | Verdict::UsableWithNotes));
+    View { items, verdict, passed, text }
 }
 
 /// The core's effective IPv6 (settings::core_ipv6) as a line after the report's `IPv6:` line.
@@ -942,10 +968,14 @@ mod tests {
             None,
             "/data/adb/concord/bin/concord tools ebpf status",
         );
-        assert_eq!(v.verdict, Verdict::UsableWithNotes, "{}", v.text);
-        assert!(v.passed);
+        // NetProxy host/ebpf.go:53-55: not a pass (422); the text says which check is open
+        assert_eq!(v.verdict, Verdict::Inconclusive, "{}", v.text);
+        assert!(!v.passed);
         let t = &v.text;
-        assert!(t.starts_with("结论: 可用但有注意事项（1 项必要检查无法在预检实测"), "{t}");
+        assert!(
+            t.starts_with("结论: 无法确认：必要检查「IPv6 原始目的地址（IPV6_RECVORIGDSTADDR）」查不出，见「未确认」项；eBPF 能力检查未通过\n"),
+            "{t}"
+        );
         assert!(t.contains("未确认 · 基础能力 · 必要能力\nIPv6 原始目的地址（IPV6_RECVORIGDSTADDR）\n取得被接管 IPv6 UDP 包的原始目的地址。\n检测未得出结论，系统返回：setsockopt: permission denied\n自查：MT 终端先 su，再执行 /data/adb/concord/bin/concord tools ebpf status"), "{t}");
         assert!(!t.contains("尚不能判断"), "{t}");
     }
@@ -1062,5 +1092,55 @@ mod tests {
         assert_eq!(HostFacts::default().kc("CONFIG_VETH"), Kc::Unknown);
         assert_eq!(parse_cap_eff("Name:\tx\nCapEff:\t0000003fffffffff\n"), Some(0x3f_ffff_ffff));
         assert!(is_ula("fd00:c0c0::1") && is_ula("fc00::1") && !is_ula("2001:db8:c0c0::1"));
+    }
+
+    /// Review diag-1/2 (NetProxy host/ebpf.go:53-55): a required check left open, or a command
+    /// error the report does not explain, is not a pass; and the conclusion never reads 可用 when
+    /// the API answers 422: passed ⇔ the conclusion starts with 可用.
+    #[test]
+    fn inconclusive_is_not_a_pass_and_never_reads_usable() {
+        let open = finding("UNKNOWN", "common", "required", "IPv6 original destination", "Probe was inconclusive: x");
+        let opt = finding("UNKNOWN", "tc", "performance", "BPF JIT", "Probe was inconclusive: y");
+        let fail = finding("FAIL", "common", "required", "BPF map type Hash", "Load failed: z");
+        let mut no_caps = facts_ok();
+        no_caps.cap_eff = Some(0);
+        // (report, probe error, facts, expected verdict)
+        let cases: Vec<(ProbeReport, Option<&str>, HostFacts, Verdict)> = vec![
+            (device_report(""), Some(CORE_ERR), facts_ok(), Verdict::Usable),
+            (device_report(&opt), Some(CORE_ERR), facts_ok(), Verdict::UsableWithNotes),
+            (device_report(&open), Some(CORE_ERR), facts_ok(), Verdict::Inconclusive),
+            (device_report(&open), None, facts_ok(), Verdict::Inconclusive),
+            (device_report(&fail), Some(CORE_ERR), facts_ok(), Verdict::Unusable),
+            (device_report(""), Some(CORE_ERR), no_caps, Verdict::Unusable),
+        ];
+        for (r, err, facts, want) in cases {
+            let v = view(&r, err, &facts, None, "c");
+            assert_eq!(v.verdict, want, "{}", v.text);
+            let head = v.text.lines().next().unwrap();
+            assert_eq!(v.passed, head.starts_with("结论: 可用"), "{head}");
+            assert_eq!(v.passed, matches!(want, Verdict::Usable | Verdict::UsableWithNotes), "{head}");
+            if want == Verdict::Inconclusive {
+                assert!(
+                    head.starts_with("结论: 无法确认：必要检查「IPv6 原始目的地址（IPV6_RECVORIGDSTADDR）」查不出"),
+                    "{head}"
+                );
+                assert!(!head.contains("可用"), "{head}");
+            }
+        }
+        // the core's own `inconclusive` with no finding named: still not a pass, and says so
+        let r = parse_probe_report(&crate::ebpfdiag::tests::go_report("inconclusive")).unwrap();
+        let v = view(&r, Some("exit status 1"), &HostFacts::default(), None, "c");
+        assert_eq!((v.verdict, v.passed), (Verdict::Inconclusive, false), "{}", v.text);
+        assert!(v.text.starts_with("结论: 无法确认：1 项必要检查查不出（核心报告未列出是哪项"), "{}", v.text);
+        // a passed report with a command error it does not explain (NetProxy :53 probeErr != nil)
+        let r = parse_probe_report(&crate::ebpfdiag::tests::go_report("preflight_passed")).unwrap();
+        let v = view(&r, Some("exit status 2: boom"), &HostFacts::default(), None, "c");
+        assert_eq!((v.verdict, v.passed), (Verdict::Inconclusive, false), "{}", v.text);
+        assert!(
+            v.text.starts_with("结论: 无法确认：诊断命令未正常完成，见文末「诊断命令错误」；eBPF 能力检查未通过"),
+            "{}",
+            v.text
+        );
+        assert!(v.text.contains("诊断命令错误: exit status 2: boom"), "{}", v.text);
     }
 }

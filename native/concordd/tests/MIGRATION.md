@@ -845,12 +845,12 @@ settings.def 的两张表不改。参考：NetProxy dfa0788 `src/defaults/inboun
 
 | 原测试 | 现测试 | 变化 |
 |---|---|---|
-| `src/ebpfdiag.rs::ebpf_diag_parse_and_format` | 同名 | 改断言 concordd 文本（结论三选一：可用 / 可用但有注意事项 / 不可用）；必要项未确认的报告不再是「尚不能判断」 |
+| `src/ebpfdiag.rs::ebpf_diag_parse_and_format` | 同名 | 改断言 concordd 文本（结论四选一：可用 / 可用但有注意事项 / 无法确认 / 不可用）；必要项未确认的报告不再是「尚不能判断」，而是「无法确认：… 查不出」，结论行不含「可用」 |
 | `src/ebpfdiag.rs::ebpf_diag_text_unchanged_for_the_stub_report` | 同名 | 期望全文换成新文本（新增「必要检查」统计与已通过清单） |
-| `src/ebpfdiag.rs::probe_report_inconclusive`（NetProxy host/ebpf_test.go:52） | 同名 | 期望由 `ebpf.unsupported` 改为通过（无必要项失败即「可用但有注意事项」并 ok），偏离 NetProxy，理由见 open-questions |
+| `src/ebpfdiag.rs::probe_report_inconclusive`（NetProxy host/ebpf_test.go:52） | 同名 | 期望与 NetProxy 相同：`ebpf.unsupported`（host/ebpf.go:53-55）；已按 NetProxy 对齐（曾短暂改为通过，审查后撤销） |
 | `src/ebpfdiag.rs::probe_case` | 同名 | 期望内容由 `format_probe_output` 改为 `ebpfview::view` + 核心 IPv6 行 |
-| `src/api.rs::ebpf_diag_answers` | 同名 | 结论文字改为「可用（eBPF 能力预检通过）」 |
+| `src/api.rs::ebpf_diag_answers` | 同名 | 结论文字改为「可用（eBPF 能力预检通过）」；加一段 inconclusive 报告回 422 `ebpf.unsupported`、文本「无法确认：… 查不出」、不含「结论: 可用」 |
 | `tests/api/golden/options*.body` | 同名 | 新增 `IPV6_EFFECTIVE` / `IPV6_BY_EBPF` |
 | `tests/panel/e2e.py`「覆写 / IPv6」 | 同名 | 先断言 eBPF IPv6 强制开启时开关为开且锁定、点击不写；再关掉两路 IPv6 后点开关写 IPV6=1 |
 
-新增：`src/ebpfview.rs` 的 `device_report_is_usable_with_socket_assign`、`socket_assign_tc_items_do_not_change_the_conclusion`、`missing_veth_is_unusable`、`real_required_unknown_says_what_why_and_how`、`fake6_prefer_ipv4_warns`、`fake6_prefer_ipv6_has_no_warning`、`fake6_not_projected_reasons`、`every_core_sentence_and_feature_is_translated`、`core_ipv6_line`、`host_fact_parsers`；`src/settings.rs::core_ipv6_follows_the_ebpf_paths`；`src/fake6.rs::projected_needs_the_local_path` 加 EBPF_LOCAL_IPV6=0 一例。
+新增：`src/ebpfview.rs` 的 `device_report_is_usable_with_socket_assign`、`socket_assign_tc_items_do_not_change_the_conclusion`、`missing_veth_is_unusable`、`real_required_unknown_says_what_why_and_how`（必要项未确认为「无法确认」且不通过）、`inconclusive_is_not_a_pass_and_never_reads_usable`（passed ⇔ 结论以「可用」开头；核心 inconclusive 未列项、无法解释的命令错误同样不通过）、`fake6_prefer_ipv4_warns`、`fake6_prefer_ipv6_has_no_warning`、`fake6_not_projected_reasons`、`every_core_sentence_and_feature_is_translated`、`core_ipv6_line`、`host_fact_parsers`；`src/settings.rs::core_ipv6_follows_the_ebpf_paths`；`src/fake6.rs::projected_needs_the_local_path` 加 EBPF_LOCAL_IPV6=0 一例。

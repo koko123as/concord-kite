@@ -1301,6 +1301,14 @@ mod tests {
             "{b}"
         );
         assert!(b.contains(&format!("\"content\":{}", json_str(&report))), "{b}");
+        // review diag-1/2, host/ebpf.go:53-55: an inconclusive report is 422 ebpf.unsupported, and
+        // its text says 无法确认, never 可用
+        let report = go_report("inconclusive");
+        let p = stub_core(&report, "x\n", 1);
+        let (st, b) = call(&p, "a=ebpf_diag");
+        assert!(st.starts_with("422") && b.contains("\"code\":\"ebpf.unsupported\""), "{st} {b}");
+        assert!(b.contains("\"text\":\"结论: 无法确认：1 项必要检查查不出"), "{b}");
+        assert!(!b.contains("结论: 可用"), "{b}");
         // response.go:34-35, contract/result.go:40-41: a run past the time limit is 504 api.timeout
         let r = match ebpf_diag_answer(Err(crate::ebpfdiag::DiagError::Aborted("操作超时".into()))) {
             Ok(r) | Err(r) => r,

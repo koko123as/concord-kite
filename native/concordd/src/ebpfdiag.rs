@@ -8,9 +8,9 @@
 //! in core-ebpf-config `diagnostic.rs`; concordd reads the options from settings.ini instead of a
 //! parsed listener (settings → listener is gen.rs's projection, same defaults). The report is parsed by
 //! core-ebpf-config (`parse_probe_report`, ParseProbeReport); the readable text and the verdict are
-//! concordd's reading of it (ebpfview.rs: 可用 / 可用但有注意事项 / 不可用, Chinese findings, the checks
-//! concordd measures itself, fake IPv6; docs/open-questions.md「eBPF 诊断结论」). This file keeps the
-//! options, the command and `--json`.
+//! concordd's reading of it (ebpfview.rs: 可用 / 可用但有注意事项 / 无法确认 / 不可用, Chinese
+//! findings, the checks concordd measures itself, fake IPv6; docs/open-questions.md「eBPF 诊断结论」).
+//! This file keeps the options, the command and `--json`.
 use std::time::Duration;
 
 use core_ebpf_config::diagnostic::{parse_probe_report, ProbeReport};
@@ -269,7 +269,7 @@ pub fn run(p: &Paths, ini: &Ini, requested: &str, raw: bool) -> Result<ProbeData
         }
     };
     // the readable text and the verdict are concordd's reading of the report (ebpfview.rs:
-    // 可用 / 可用但有注意事项 / 不可用, the checks concordd settles, Chinese findings, fake IPv6);
+    // 可用 / 可用但有注意事项 / 无法确认 / 不可用, the checks concordd settles, Chinese findings, fake IPv6);
     // the core's report itself is answered unchanged with `raw`
     let facts = if crate::ebpfview::needs_facts(&report, ini) {
         crate::ebpfview::HostFacts::read()
@@ -336,13 +336,14 @@ pub(crate) mod tests {
             assert!(parse_probe_report(&OK.replace(from, to)).is_err(), "{to}");
         }
         assert!(parse_probe_report("").is_err() && parse_probe_report("not json").is_err());
-        // a required check the core could not decide: a definite answer now, never 「尚不能判断」
+        // a required check the core could not decide: 无法确认 (not a pass, NetProxy
+        // host/ebpf.go:53-55), never 「尚不能判断」 and never 可用 (review diag-1/2)
         let r =
             parse_probe_report(&OK.replace(r#""summary":{"pass":1,"warn":1}"#, r#""summary":{"required_unknowns":1}"#))
                 .unwrap();
         let t = text(&r, Some("e"));
-        assert!(t.starts_with("结论: 可用但有注意事项（1 项必要检查无法在预检实测"), "{t}");
-        assert!(!t.contains("尚不能判断"), "{t}");
+        assert!(t.starts_with("结论: 无法确认：1 项必要检查查不出"), "{t}");
+        assert!(!t.contains("尚不能判断") && !t.lines().next().unwrap().contains("可用"), "{t}");
     }
 
     #[test]
@@ -529,12 +530,11 @@ pub(crate) mod tests {
     fn probe_report_unsupported() {
         probe_case("ebpf", "unsupported", "ebpf.unsupported", false, true); // :51
     }
-    /// :52 expects ebpf.unsupported; concordd answers an inconclusive report (no required check
-    /// failed) as 可用但有注意事项 with ok (docs/open-questions.md「eBPF 诊断结论」): the text lists
-    /// what was not confirmed and how to check it.
+    /// :52: an inconclusive report is ebpf.unsupported (host/ebpf.go:53-55), as NetProxy; the
+    /// text says 无法确认 and which required check is open (review diag-1).
     #[test]
     fn probe_report_inconclusive() {
-        probe_case("tun", "inconclusive", "", false, false);
+        probe_case("tun", "inconclusive", "ebpf.unsupported", false, false);
     }
     #[test]
     fn probe_report_nonzero() {
