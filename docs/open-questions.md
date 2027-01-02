@@ -504,3 +504,6 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - 决定（r12 审查，静态页 HEAD）：非 /cgi-bin/api 的静态路径允许 GET 与 HEAD，HEAD 返回与 GET 相同的状态与全部头（含同一 Content-Length）、不带正文；其他方法 405（Allow: GET, HEAD）；HEAD 带正文同 GET 一样 413/411/400。/cgi-bin/api 的 HEAD 保持不变：先 Host/Origin、再 token（错 401），通过后 405（Allow: GET, POST），不进任何动作；凡回应 HEAD 的拒绝（405/401/413…）也一律不带正文。
 - 引用：NetProxy httpapi/server.go:316-318（GET/HEAD 且非 /api/ 走 servePanel，无需 secret）、panel.go:56（http.ServeContent：HEAD 得 GET 的头、无正文）、server.go:320-324（先验 secret）与 :326-329（随后 HEAD→unmatched 405，:119-135 按路由给 Allow）、server_test.go:274 TestHeadNeverEntersResourcesOrEvents。
 - 理由：静态文件无副作用，HEAD 只是无正文的 GET，按 NetProxy 放行；API 的 GET 会跑动作（更新检查、eBPF 探测），HEAD 仍拒绝；Go net/http 从不给 HEAD 写正文，拒绝也一样。单测 api.rs static_files_get_only_refused_on_the_headers / head_on_the_api_refused_before_any_action，http.rs head_on_static_files_is_get_without_the_body。
+- 决定（r12 bughunt B3，APK 读取上限）：`Zip::read` 先按中央目录声明的大小判断再分配：stored 条目要求压缩前后大小相同且 ≤ 上限，deflate 条目压缩后与解压后都 ≤ 上限（原来放行到 4×上限+1 KiB）；resources.arsc 上限 64 MiB→16 MiB（`apk::ARSC_MAX`），超出即无图标（写 `.none`，面板显示占位）。单测 apk.rs entry_sizes_bounded_before_reading / oversized_resource_table_means_no_icon。
+- 引用：NetProxy 不解析 APK，由 PackageManager 出图，daemon 只收 ≤256 KiB 的图标（httpapi/apps.go:93-137 readAppIcon，:109）。
+- 理由：两个 APP_ICONS 槽同时读大 APK 时，原上限可分配数百 MiB，concordd 受 OOM 保护，内存压力转给前台应用；16 MiB 覆盖常见应用，超出者退化为占位（有意与 NetProxy 不同：NetProxy 没有这一步）。

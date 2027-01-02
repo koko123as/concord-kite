@@ -946,7 +946,7 @@ impl Slots {
 
 /// downloads of proxy-group icons (network bound, each at most Limit::Icon)
 static GROUP_ICONS: Slots = Slots::new(4);
-/// APK icon reads (CPU and memory: resources.arsc is read whole, up to 64 MiB)
+/// APK icon reads (CPU and memory: resources.arsc is read whole, up to apk::ARSC_MAX = 16 MiB)
 static APP_ICONS: Slots = Slots::new(2);
 
 /// 404 "busy" with Retry-After: the panel asks again a little later (groupicon.tsx, access.tsx);
