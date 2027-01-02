@@ -16,7 +16,7 @@ import {
 } from '../data';
 import { bytes, bytesParts, daysLeft, speedParts } from '../fmt';
 import { go, switchTab } from '../router';
-import { run, runOr, toast, usePending, useStore } from '../store';
+import { getState, run, runOr, toast, usePending, useStore } from '../store';
 import { Icon } from '../ui/icons';
 import { GroupIcon } from '../ui/groupicon';
 import { Card, Chip, IconButton, InfoHeader, Page, Progress, Segmented, Spinner } from '../ui/kit';
@@ -94,6 +94,8 @@ const BLOB = cookiePath(48, 5, 0.12);
 
 /** the module actions that start / stop the core (one at a time) */
 const CORE_OPS = ['正在启动', '正在停止', '正在重启核心'];
+/** A1-6: the busy marker of an outbound mode switch (store.ts run / runOr) */
+const MODE_OP = '正在切换模式';
 
 function StatusCard() {
   const st = useStore((s) => s.status);
@@ -263,15 +265,20 @@ function ModeCard() {
   const { mode: cur, error } = useMode();
   const mode = cur || 'rule';
   const note = modeSource(mode, useStore((s) => s.status?.wifiPolicy));
+  const pending = usePending();
   const change = async (m: string) => {
     // A1-1: a click on the highlighted mode is no change (Segmented fires on it too): it would
     // save that mode as the default one (a=mode POST saves the default, NetProxy
     // host/mode.go::ApplyMode), e.g. 直连 shown while the Wi-Fi policy keeps the core direct
     if (m === mode) return;
+    // A1-6: one switch at a time, not while the core starts / stops (the daemon's state lock
+    // would answer the second one 409 after 20 s and put the highlight back to a stale value)
+    if (getState().pending.some((p) => p === MODE_OP || CORE_OPS.includes(p))) return;
     const prev = mode;
     setCoreModeLocal(m);
-    try {
-      const r = await setMode(m);
+    const res = await runOr(MODE_OP, () => setMode(m), runLimitFor('mode', { mode: m }, true, 1));
+    if (res.ok) {
+      const r = res.value;
       // A1-1: the POST saves the default mode; the core is brought to the actual one, which the
       // Wi-Fi policy keeps direct on a network it bypasses (mode.rs actual_for; NetProxy
       // ApplyMode answers the runtime_mode beside the saved mode). Say so instead of letting the
@@ -279,18 +286,20 @@ function ModeCard() {
       const actual = r?.actualMode || '';
       if (actual && actual !== m) toast(`已把默认模式设为「${MODE_NAMES[m] || m}」；当前网络由 Wi-Fi 自动切换保持「${MODE_NAMES[actual] || actual}」，离开后生效`, 'info');
       else toast('出站模式已切换', 'success');
-    } catch (e) {
+    } else {
       setCoreModeLocal(prev);
-      toast(`切换出站模式失败：${e instanceof Error ? e.message : String(e)}`, 'error');
+      toast(`切换出站模式失败：${res.error}`, 'error');
     }
-    refreshMode();
+    await refreshMode();
   };
+  const busy = pending.includes(MODE_OP);
+  const locked = busy || pending.some((p) => CORE_OPS.includes(p));
   return (
     <Card class="mode-card span2">
-      <InfoHeader icon="outbound" title="出站模式" />
+      <InfoHeader icon="outbound" title="出站模式" badge={busy ? <Spinner size={18} /> : undefined} />
       <Segmented
         stacked
-        disabled={!running}
+        disabled={!running || locked}
         value={mode}
         onChange={change}
         options={[

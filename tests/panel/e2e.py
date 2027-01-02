@@ -216,6 +216,18 @@ def main():
         check(wait_for(lambda: '"saved":"global"' in read(os.path.join(DATA, "run/mode.json")).replace(" ", "")), "mode: default mode saved by concordd (run/mode.json)")
         page.locator(".seg", has_text="规则").click()
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PATCH" and (c.get("b") or {}).get("mode") == "rule")), "mode: back to rule")
+        # r14 A1-6: a second choice while a switch runs is not sent (it would wait on the state lock
+        # and come back 409): two clicks in the same tick make one switch
+        idle()
+        n_direct = sum(1 for l in read(CTL_CALLS).splitlines() if '"PATCH"' in l and '"mode":"direct"' in l.replace(" ", ""))
+        page.evaluate("() => { const s = [...document.querySelectorAll('.mode-card .seg')]; s.find((e) => e.textContent.includes('全局')).click(); s.find((e) => e.textContent.includes('直连')).click(); }")
+        check(wait_for(lambda: '"saved":"global"' in read(os.path.join(DATA, "run/mode.json")).replace(" ", "")), "mode: the first of two quick choices is switched (A1-6)")
+        idle()
+        page.wait_for_timeout(1000)
+        check(sum(1 for l in read(CTL_CALLS).splitlines() if '"PATCH"' in l and '"mode":"direct"' in l.replace(" ", "")) == n_direct and '"saved":"global"' in read(os.path.join(DATA, "run/mode.json")).replace(" ", ""), "mode: the second choice during a switch is not sent (A1-6)")
+        page.locator(".mode-card .seg", has_text="规则").click()
+        check(wait_for(lambda: '"saved":"rule"' in read(os.path.join(DATA, "run/mode.json")).replace(" ", "")), "mode: back to rule (A1-6)")
+        idle()
 
         # (the strict CN direct / global-mode checks went with cngate.rs and status cnDirect in b3:
         # kite-cn is a plain bypass rule set of each path, MIGRATION.md; its switches are below)
