@@ -808,3 +808,28 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - 决定（r12 bughunt B3，APK 读取上限）：`Zip::read` 先按中央目录声明的大小判断再分配：stored 条目要求压缩前后大小相同且 ≤ 上限，deflate 条目压缩后与解压后都 ≤ 上限（原来放行到 4×上限+1 KiB）；resources.arsc 上限 64 MiB→16 MiB（`apk::ARSC_MAX`），超出即无图标（写 `.none`，面板显示占位）。单测 apk.rs entry_sizes_bounded_before_reading / oversized_resource_table_means_no_icon。
 - 引用：NetProxy 不解析 APK，由 PackageManager 出图，daemon 只收 ≤256 KiB 的图标（httpapi/apps.go:93-137 readAppIcon，:109）。
 - 理由：两个 APP_ICONS 槽同时读大 APK 时，原上限可分配数百 MiB，concordd 受 OOM 保护，内存压力转给前台应用；16 MiB 覆盖常见应用，超出者退化为占位（有意与 NetProxy 不同：NetProxy 没有这一步）。
+
+## r13 接口修复
+
+### fix/r13-profile-txn：配置增删改切换的事务、订阅下载出锁、update-all、profile_set 校验（api 审查 #1 #3 #4 #6 #10 #11）
+
+- #1 决定：profile_add（成为当前配置时）、profile_update（单个 / 全部里的当前配置）、profile_delete（删当前配置）、profile_select、profile_set 改 mode（当前配置）都进 apply 事务：写之前快照要改的文件（profiles/current、profiles/order、profile 的 meta / url，或整个 profile 目录：新建的目录记为「创建」，回滚时删掉），复用 `Txn::finish` 的磁盘先还原、再按 runtime_fix 恢复核心。apply 没留下改动（REJECTED / ERROR / 超时前核心未接受）时返回 **500、ok:false**，error 为还原说明，detail 为 apply 原文，另带 restored / runtime / runtime_error / apply；写到一半失败同样先还原再回原错误。
+  参考：NetProxy host/config.go:254-257（先 beginConfigApply 再写）、:325-326（apply 出错 → rollbackConfigApply，返回的是错误）、config_transaction.go:337-359 / :361-400（先磁盘后 runtime）、httpapi/response.go:15-18 与 :44-48（未分类错误 500、ok:false）。
+  理由：NetProxy 应用失败即还原且请求算失败；此前这几处仍 200 ok:true，面板提示「已切换 / 已删除」而实际未生效甚至文件已改。选非 2xx 而非「200 + 失败字段」：面板 run()/runOr() 把非 2xx 当错误，旧面板缓存也不会误报成功。
+  未改：yaml / rules / script 编辑（post_then_apply）撤销时仍是 200 + restored（属 #5 范围，留给负责 #5 的分支统一）。
+- #3 决定：API 的 profile_add（URL）与 profile_update（单个 / 全部）先在状态锁外下载（`profile::fetch_new` / `fetch_update` / `fetch_all`），下载完再拿锁写盘（commit_new / commit_update，后者仍校验下载期间地址未改、配置未删）并应用。
+  参考：updater.rs run_profile（BUG-8，锁外下载、COMMIT_WAIT 内拿锁写）；NetProxy subscription/update.go:184（fetchSubscription 在提交锁之外）与 :258-262（下载完才 AcquireRoot 提交）。
+  理由：下载最长 180 s / 300 s，期间占着状态锁会让其它面板操作全部 409。代价：update-all 先把各订阅下载结果放在内存（每个 ≤ 20 MiB）再一次性写盘。
+- #4 决定：update-all 每个订阅独立：下载或写入失败只记这一条（写到一半会还原该目录），其余照常写盘；当前配置写盘成功就应用（在事务里，失败只还原当前配置）。答复带 `results`（每个订阅 id / name / ok / error）与 apply；全部成功 200，有任一失败 500 ok:false，error「订阅更新：成功 N 个，失败 M 个」（后接当前配置已应用 / 已还原），detail 列出失败项。当前配置没有写新内容时不再 apply（以前无论如何都 apply）。
+  参考：NetProxy host/subscriptions.go:248-260（逐个 UpdateGroup，各自持久化，失败收集）、:261-279（汇总为错误，Data 带 updated / failed）。
+  理由：以前任一失败就 400 且不 apply，已写盘的当前配置不生效。
+- #6 决定：profile_set 先用 `profile::check_set`（name / mode / interval）与 `check_url` 校验所有字段，再在事务（meta、url 快照）里逐项写；任何写失败或 mode 应用失败都还原。check_url 统一规则：小写 http:// 或 https:// 开头，不含空白、控制字符、`"`、反引号、`$`、`\`；面板 `URL_RE`（panel/src/api.ts）与之一致，添加 / 编辑 / 脚本三处 URL 输入都用它（以前面板允许大写 scheme 和 `"$\``）。
+  参考：NetProxy subscription/edit.go:75-221（Edit 先校验全部字段与 ValidateSettings）、:234（只在最后一次性保存 metadata）、:307-312（validateEditText 拒绝制表符 / 换行）。
+  理由：以前 name 先写、interval 再失败时名字已改但请求 400。
+- #10 决定：更新间隔必须整串是 ASCII 数字、0～8760（存储去前导零），否则 400「间隔必须是 0 到 8760 的整数小时」；超过上限仍是「间隔最多 8760 小时」。CLI `profile set ID interval` 同一规则。订阅响应头 profile-update-interval 的解析不变。
+  参考：NetProxy httpapi/catalog.go:44（update_interval_seconds 是 *int64，JSON 严格解码，非整数即请求无效）、httpapi/response.go:28-29（api.invalid_request → 400）、subscription/edit.go:59-73（范围外拒绝）。
+  理由：以前 digits() 从任意字符串挑数字，「12h」「-1」被当成 12、1。
+- #11 决定：put-script 的远程地址走 check_url（以前只看 scheme）；地址与非空白代码同时给时 400「远程脚本地址和脚本代码只能给一个」（以前静默丢弃代码）。面板脚本页填了地址时不再发送代码（代码框显示的是已下载的远程脚本，并提示不会保存）。
+  参考：NetProxy httpapi/configs.go:79-80（content 与 reset 只能指定一个，否则 invalid 400）。
+  理由：两者互斥时明确报错，避免用户以为代码已保存。
+- 单测：src/api.rs profile_dir_snapshot_restored、undone_profile_change_is_an_error、panel_waits_at_least_the_daemons_worst_case（profile_add / update / update_all 加上 Recover）；src/profile.rs interval_whole_digits_only、names_urls_rules；tests/api.rs 新用例 profile-select-rejected、profile-set-mode-rejected、profile-delete-current-rejected、profile-set-half、profile-set-badurl、script-url-and-code、script-url-bad；tests/profile/golden.txt 按新行为重录（见 MIGRATION.md）。
