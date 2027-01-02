@@ -50,8 +50,10 @@ export function Delay(props: { name: string; proxy?: Proxy; onTest?: () => void;
   let text: string | preact.JSX.Element = <Icon name="bolt" size={16} />;
   if (d !== undefined) {
     if (d <= 0) {
+      // r14 A5R-4: tested without a delay (timed out, failed, or not answered in a group test)
+      // is 失败 (NetProxy PolicyViewModel.kt:63-69 "failed", PolicyNodeCard.kt:165, strings.xml:101)
       cls = 'bad';
-      text = '超时';
+      text = '失败';
     } else {
       cls = d < 600 ? 'good' : 'slow';
       text = `${d} ms`;
