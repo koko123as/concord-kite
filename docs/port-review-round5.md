@@ -5024,3 +5024,58 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - build 作业：bins 168 passed、tests/api.rs 通过、panel-e2e 209 passed 0 failed（含「覆写 / IPv6 on and locked while eBPF IPv6 forces it」三条）；cgi 对比步 `16 check(s) failed` 正好等于登记的 16 项已知漂移（仅对比、不计）。
 - 非阻断（推断）：核心因无内置对象必然 inconclusive 时，若其余必要项均通过，concordd 把「selected … eBPF object」改判「需启动验证」后仍回 200「可用…」——这是 open-questions 第 2 条明示的有意差别，不属本修复回退；待 core-ebpf-tools 接上 AyaTcLoader 后应自然消失。
 - 结论：**通过 @fa667e6**，可进 r12 合并。
+
+## §269 审查：r12a 中缺 § 的 4 个分支补审（origin/fix/fake6-core-route @f02c1e9、origin/fix/supervisor-adopt @2812e6b、origin/fix/wifipolicy-egress @101e3d7、origin/wip/panel-upgrade @152b480，均基于 integrate/ebpf 6500aa8）（非作者审，r12 R3b）
+
+审法：逐分支 `git diff 6500aa8 <分支>` 与提交信息、对照 NetProxy dfa0788 源码行号、查被删断言 / `#[ignore]` / 被删测试函数、零 Go（4 分支与 r12a@147f0ce `git ls-files` 均无 .go / go.mod / go.sum，确认）；CI 读各分支最新 dispatch run 与 r12a 的 run 53287785355（8 作业全 success）日志逐条找测试名。未本地编译。
+
+### supervisor-adopt @2812e6b（fix14-2 #7，1 提交，只改 supervisor.rs）
+- 决定 + 参考 + 理由齐全（确认）：pidfd_open 失败时 `adopt_by_proc` 仍记 pid，线程每 1 s 看 /proc（消失 / 僵尸 / starttime 字段 22 变 = pid 复用）后发 `Ev::Exited`；`stop_core` 只在 `self.pid != 0` 时删 concord.pid。NetProxy 无接管子进程的监视器，StopService 每次按状态 pid 在 /proc 找并先终止再清运行文件（host/lifecycle.go:293-304、service/control.go:343-370/:376-379、host/lifecycle_process.go:159-172），1 s 间隔标「推断」为自定，合理。
+- 正确性（确认，读全文件）：`adopt_by_proc` 与 pidfd 路径一样 `gen += 1`，过期 `Exited` 被 `gen == self.gen` 过滤；`stop_core` 不改 gen、`stopping=true`，其后到达的 Exited 走 `on_exit` 的 stopping 早退；新 Start 先 `spawn_core` 使 gen 自增，旧监视线程的事件作废。`proc_start_time` 取 `)` 之后第 20 个字段 = 字段 22，正确。
+- 单测：`adopt_by_proc_keeps_the_pid_and_sees_the_exit`、`stop_without_a_pid_keeps_the_pid_file` 新增；无删断言（确认）。run 53282136460 全绿；r12a run 53287785355 concordd 作业日志见两条 `supervisor::tests::… ok`（确认）。
+- 非阻断（推断）：starttime 在接管时读取而非与 pid 文件写入时比对，接管前已复用的 pid 仍靠 `core_alive` 的可执行文件 / boot 戳判断（BUG-3 §267 已有），不属本改动回退。
+- 结论：**通过 @2812e6b**（确认）。
+
+### wifipolicy-egress @101e3d7（DP-3、API-4、fix14 #6、bughunt2 #3，3 提交，只改 wifipolicy.rs + 文档）
+- 8a4d03c DP-3 / API-4：open-questions「DP-3 / API-4」节决定 + NetProxy worker/network_route_unix.go:36-88、worker/worker.go:25-26/:297-350 + 理由齐全；单测 `uplink_464xlat_wifi_is_wlan0`、`uplink_skips_unusable_links_and_sorts_routes`、`uplink_tables_in_rule_order`、`rtnl_link_and_route_parse`、`retry_backoff_like_netproxy`（确认）。
+- 3014b89 fix14 #6：`evaluate` 返回 `Outcome{Settled,LockBusy,SwitchFailed}`，`Pending::switch` 只由 SwitchFailed 置、只由 Settled 清；锁忙只重判不切换。对照 NetProxy host/network.go:35-41（`EvaluateNetwork` 先 `lockManagedConfig`，锁错直接返回，未应用任何东西）与 worker/network.go:176-189，一致（确认，读源码）。
+- 101e3d7 bughunt2 #3：`Sub`/`Resub` 常驻订阅，先订阅再判定；失败 / 断开 1 s 翻倍封顶 30 s，存活满 30 s 归 1 s；新订阅成功补一次判定。对照 NetProxy worker/network.go:16（30 s）、:194-219 `runNetworkEventSource`（`time.Since(started) >= 30s` 归 1 s、`retry*2` 封顶）、worker/network_events_unix.go:89-101（订阅后 `notify()`），一致（确认，逐行读）。`drain` 区分 EAGAIN/ENOBUFS/EINTR 与真错误；策略关闭时 `reset` 关 fd（确认）。
+- 削弱检查：删掉的断言只有 `assert!(evaluate(..))` / `p.done(bool)` → `assert_eq!(.., Outcome::Settled)` / `p.done(Outcome::…)` 的等价改写，`evaluate_retry_settles_and_clears_the_failure_note` 三处断言保留；无 `#[ignore]`、无删测试（确认）。新增 `lock_busy_retries_the_judgment_not_the_switch`、`lock_busy_pass_is_lock_busy`、`subscription_backoff_like_netproxy`、`subscribe_before_judging_and_retry_a_failed_subscription`。
+- CI：run 53281908917 全绿；r12a run 53287785355 concordd 作业见 `wifipolicy::tests::` 18 条全 ok（含上述 4 条新测，确认）。
+- 必改（文档，确认；不动代码，单独无需重跑 CI）：
+  1. `docs/open-questions.md`（分支行号 513-514；r12a@147f0ce 行号 607-608）API-4 段「重试时即使判定未变也再调一次 `mode::switch`（它只在核心模式与目标不同时动作，幂等）」已被 3014b89 推翻。改为：「状态锁忙（`Outcome::LockBusy`）的重试只重新判定、判定变了才切换；只有 `mode::switch` 失败（`Outcome::SwitchFailed`，`Pending::switch`）才在判定未变时再调一次切换，`Settled` 才清除（fix14 #6，NetProxy host/network.go:35-41、worker/network.go:176-189）」，单测行补 `lock_busy_retries_the_judgment_not_the_switch`、`lock_busy_pass_is_lock_busy`。
+  2. 同节末尾补一条「bughunt2 #3（订阅先于判定、失败订阅退避重试）」：决定 / 参考（worker/network.go:16、:103-107、:154、:194-219，network_events_unix.go:100）/ 理由 / 单测，内容照 101e3d7 提交信息即可。
+  3. `CHANGELOG.md`（分支第 7 行后；r12a 第 11 行后）「Wi-Fi 策略」补一条：「网络事件订阅失败或中断时按 1 秒起、最长 30 秒退避重新订阅，订阅先于判定，订阅恢复后补判定一次；状态锁忙时只重新判定、不再无谓执行切换」。
+- 结论：**有条件通过 @101e3d7**：代码与测试通过（确认）；上面 3 处纯文档必改，可在 R5 合 integrate 时随并集修正，或由作者在分支追加一个 `docs(wifipolicy): …` 提交。
+
+### fake6-core-route @f02c1e9（F1d、DP-2/4/5、问题 4/7/13/14，8 提交）
+- 决定 + 参考 + 理由（确认）：F1d（专用表 0xc0c6 + `not fwmark <核心 mark>/<核心 mark>` 规则放在最后一条 unreachable 之前）、F1e（DP-2 自带 NetworkUpdateMonitor、DP-4 `closed`、DP-5 `link_needs_ensure`）、问题 7/13/14 均在 open-questions 有完整节；NetProxy 无 fake6 的事实与替代参照（host/config_validation.go:94-110、google_firewall.go:232-275「unfamiliar rule shapes must remain untouched」、worker/network_events_unix.go:89-101、worker/network.go:144-155）写明。f02c1e9 问题 4（先订阅后建 concord6、建在 state 锁下、失败走 Resource::close）在提交信息里写足。问题 14 延后合理：dp1（`StartState::listener_network()`）不在 6500aa8（git grep 确认），待 dp1 合入后改。
+- **settings 哈希改 kv: 不是削弱（确认）**：b62b891 只对 `./settings.ini`、`./settings.ini.new`、`./scripts/settings.def` 三个路径改为去掉 `#` 注释行与空行后再 sha256（`kv:` 前缀），其它文件仍全文哈希；94b610b 重录的 19 行全部是这三个路径的哈希列，模式列与其它行未动（逐行比对 diff）。注释逐字仍有两处覆盖：`native/concordd/tests/settings.rs:24-30`「files/settings.ini is generated from settings.def」（整文件相等）与 `:252-275` 迁移样本 `tests/settings/*.ini` 迁移后逐字节等于 `*.out`（本分支同步改了 6 个 `.out`）。任何键 / 值变化仍改 kv 哈希。残余（推断，低）：entries 安装流程里「值不变、只有注释没刷新」的情况不再被 entries 金样发现，但该流程调用的是同一个 `concordd settings migrate`，已由 settings.rs 逐字节覆盖。
+- 削弱检查：被删断言集中在 `fake6_runtime_tests.rs` 旧设计「假路由进各网络表 1020/1030」（`route_add 1020`、`present_tables == [1020]`、`route_del 1020` 等 ~10 处），均由新设计的 F2b / F4 / F5b / F6 / F9 断言替代（路由只进专用表、规则先删等），属行为有意改变；48dd3ca F8 把 `default via 2001:4860::1 table 1020` 改为无网关 `default dev up0 table 1020`，理由（on-link /64 在 main，表内网关不可达即 EHOSTUNREACH）成立，断言「真实 IPv6 对核心 / 非核心都优先」未放松；FakeKernel `rule_del` 改为按整条规则删，更贴近内核（更严）。无 `#[ignore]`、无删测试函数（确认）。
+- CI：run 53283342071 全绿；r12a run 53287785355：core-ebpf 作业 `fake6_runtime::tests::` f1–f9 含 `f2b_rule_priority_after_netd`、`f6_p7_*` 两条、`f6b_p13_rule_dump_header_is_a_fib_rule_hdr`、`f9_reconcile_repairs_concord6` 全 ok；core-ebpf-privileged-tc 作业 `f8_system_kernel_in_netns ... ok`（非特权作业里为 ignored，符合特权用例约定）；core-ebpf-ext 作业 `fake6::tests::subscribe_then_build_replans_an_update_during_the_build`、`update_waiting_on_close_does_nothing`、`network_update_after_close_does_nothing` ok；config `inbound::tests::fake6_rules` ok；build 作业 entries 三次均 ok（确认）。
+- 必改（确认）：
+  1. 提交里不写本机路径：`docs/open-questions.md:500`「调查 /workspace/work/ck33-fake6-eperm.md」与 `:545`「审计 /workspace/work/ck33-audit-dp.md」（分支与 r12a@147f0ce 行号相同）去掉路径，改为「（确认，按代码；ck33 调查）」「（确认，按代码；ck33 数据面审计）」。
+  2. `native/concordd/tests/MIGRATION.md` 末尾补「fake6-core-route（2027-01-02）」一节，表格登记：① `tests/entries.sh` tree 对 settings.ini / settings.ini.new / settings.def 改为 `kv:` 哈希（注释由 tests/settings.rs:24-30、:252-275 逐字覆盖），golden 19 行重录；② `fake6_runtime_tests.rs` 旧「各网络表 1020/1030 假路由」断言 → F2b/F4/F6 专用表断言；③ F8 改无网关默认路由及原因；④ FakeKernel `rule_del` 按整条规则删。
+- 结论：**有条件通过 @f02c1e9**：代码、测试、CI 通过（确认）；上面 2 处纯文档必改。
+
+### panel-upgrade @152b480（N-1、BUG-8、API-7、问题 2/3/4，5 提交）
+- ab6b1e7 问题 2/4、e94cae9 问题 3：决定 + NetProxy 参考 + 理由齐全且行号核对无误（worker/update.go:46-87 applyRuntimeSync 的持久化 pending；customize.sh apply_hot_update :264-279、commit_hot_update :238-256、flock :177-203）（确认）。问题 3 的持锁链：job 进程（setsid 的 `update module-job`）在校验 zip 后 `cli_lock` 取锁、`CONCORD_LOCKED=<pid>` 传给安装器，`web restart` 不结束它，锁在安装器返回后、写结果前释放；进程被杀时 api.lock pid 失活视为陈旧（确认，读 update.rs / web.rs）。
+- **42ced45（N-1 / BUG-8 / API-7 主体）提交信息为空且标 `[wip]`**：决定只散在代码注释（update.rs 模块注释引 NetProxy customize.sh schedule_hot_update / apply_hot_update；api.rs、updater.rs、profile.rs 注释写了 BUG-8 但无 NetProxy 行号），open-questions 无节、CHANGELOG 无条目、API-7 只在 api.rs 一处注释出现。接口有外部可见变化：POST `a=update&op=module` 200 → 202 `{"ok":true,"state":"running"}`、新增 GET `op=progress`、结果文案「重启手机后生效」→「并已生效…」。
+- 削弱检查（确认）：tests/daemon.rs 两条失败用例由「500 + 文案」改为「202 + progress 的 state=error 且 message 以同一文案开头」，信息量等价；新增 N-1 端到端用例（真实 customize.sh、假 ksud、持锁者 = job 且 ≠ 面板后台、后台被重启、MODPATH/files 删除、锁释放）与 BUG-8「下载期间 apply 立即 200」；e2e.py 一条断言换成新文案；golden `update-module.meta/.body` 随接口改。e94cae9 去掉的「升级期间 apply 立即 200」是 42ced45 本分支内新增又去掉的，不是相对基线删除。无 `#[ignore]`、无删测试函数。
+- CI：run 53280716567 全绿；r12a run 53287785355：concordd 作业 `kitecn::tests::reload_marker_compare_and_clear`、`one_download_at_a_time`、`updater::tests::plan_from_files` ok；build 作业 daemon 95/0（含「kite-cn download holds no state lock … (27 ms)」及 module upgrade 10 条 ok，含「installer runs under the state lock held by the job (CONCORD_LOCKED)」）、kitecn 59/0（owed reload 各条 ok）、panel-e2e 209/0（「module upgrade (background job) says it is applied」ok）；cgi 对比仍 16 失败，`update-module` 本就在 MIGRATION.md:652 已知漂移表内，数量不变（确认）。
+- 必改（确认，纯文档）：
+  1. `docs/open-questions.md` 末尾补「N-1 / BUG-8 / API-7：面板模块升级改后台任务、自动更新下载不持锁」一节：决定（202 + op=progress + run/upgrade.json、setsid 的 module-job、下载 / 校验不持锁、BUG-8 profile `fetch_update`/`commit_update` 拆分且写入时校验 URL 未变）、参考（NetProxy src/packaging/android/customize.sh schedule_hot_update :283 起 / apply_hot_update :264-279；BUG-8 参考 worker/update.go:25-87 UpdateGroup 先下载持久化再 applyRuntimeSync——这一参照为审查者推断，请作者核对后写定）、理由（面板后台持锁时安装器 `service stop` 等锁 120 s 被杀，即 N-1 自锁）、单测（tests/daemon.rs N-1 用例与 BUG-8 用例、golden update-module）。
+  2. `native/concordd/tests/MIGRATION.md` 补一节登记断言变化：golden `tests/api/golden/update-module.{meta,body}` 200 → 202；tests/daemon.rs 「module upgrade: the reason with host…」「DNS failure in words」由同步 500 改为后台任务 progress 的 error；tests/panel/e2e.py「重启手机后生效」→「并已生效」。
+  3. CHANGELOG 条目按 R3 日志草案由 R6 补（已记录，不在本分支强制）。
+- 非阻断（推断）：`job_status` 对 pid 0 给 15 s 启动宽限，若 fork 后 15 s 内子进程未写第一步会被判「意外结束」，实际子进程立即写 `check`，风险低。
+- 结论：**有条件通过 @152b480**：代码、测试、CI 通过（确认）；42ced45 的决定/参考/理由缺文档落地，按上面 1、2 补一个文档提交（禁改写历史）。
+
+### 汇总
+| 分支 | 结论 | 必改 |
+|---|---|---|
+| fix/supervisor-adopt @2812e6b | 通过（确认） | 无 |
+| fix/wifipolicy-egress @101e3d7 | 有条件通过（确认） | open-questions API-4 过时句 + 补 bughunt2 #3 节；CHANGELOG 补一条 |
+| fix/fake6-core-route @f02c1e9 | 有条件通过（确认） | open-questions :500/:545 去本机路径；MIGRATION 登记 |
+| wip/panel-upgrade @152b480 | 有条件通过（确认） | open-questions 补 N-1/BUG-8/API-7 节；MIGRATION 登记 |
+
+必改全是文档，不影响 r12a@147f0ce 的代码与 run 53287785355 结论；可在 R5 合 integrate 时以一个 `docs: …` 提交一并落地（三处 open-questions / MIGRATION 都是追加或行内替换，与 R3 的并集解法不冲突），落地后跑一次 jobs 含 build 的 run 作为 r12 候选即可。
