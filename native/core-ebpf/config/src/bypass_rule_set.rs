@@ -313,6 +313,11 @@ struct Shared<H> {
     worker: Mutex<Option<(u64, JoinHandle<()>)>>,
 }
 
+/// r13 ②: how [`BypassRuleSets`] spawns its worker thread (`std::thread::Builder::spawn` in
+/// production): the thread's name and its body.
+pub(crate) type SpawnWorker<'a> =
+    dyn Fn(&str, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<JoinHandle<()>> + 'a;
+
 /// The scopes, their host and the rule-set worker (inbound_policy.go:78-193).
 pub struct BypassRuleSets<H: BypassRuleSetHost + Send + 'static> {
     shared: Arc<Shared<H>>,
@@ -344,27 +349,44 @@ impl<H: BypassRuleSetHost + Send + 'static> BypassRuleSets<H> {
 
     /// inbound_policy.go:78-99 `startBypassRuleSets`, then `startBypassRuleSetWorkerLocked`.
     pub fn start(&self) -> crate::Result<()> {
+        self.start_with(&|name, work| std::thread::Builder::new().name(name.into()).spawn(work))
+    }
+
+    /// r13 ②: [`Self::start`] with the worker thread's spawner (tests make it fail).
+    ///
+    /// Decision: a worker that cannot be spawned (EAGAIN / ENOMEM from `pthread_create`) is a
+    /// start error, not a panic: the scopes just started are stopped again (their rule-set
+    /// subscriptions released) and the error goes back to the listener, whose start then rolls
+    /// back as for any other step. Reference: sing-box e04d310 inbound_policy.go:89-93 (a failed
+    /// startup refresh `stopBypassRuleSetsLocked()` and returns the error); Go's `go` statement
+    /// (:118) cannot fail, and NetProxy dfa0788 has no bypass rule-set worker (no counterpart), so
+    /// the spawn failure takes the refresh failure's path. Reason: the `expect` panicked inside
+    /// the listener's start, with no `catch_unwind`, so nothing rolled the start back and the
+    /// self-bypass slot could stay claimed.
+    pub(crate) fn start_with(&self, spawn: &SpawnWorker<'_>) -> crate::Result<()> {
         let mut guard = self.lock();
         let (scopes, host) = &mut *guard;
         scopes.start(host)?;
         let has_rule_sets = scopes.has_rule_sets();
-        self.start_worker_locked(has_rule_sets);
+        if let Err(err) = self.start_worker_locked(has_rule_sets, spawn) {
+            scopes.stop(host);
+            return Err(err);
+        }
         Ok(())
     }
 
     /// inbound_policy.go:108-119: one worker at a time, none without rule sets.
-    fn start_worker_locked(&self, has_rule_sets: bool) {
+    fn start_worker_locked(&self, has_rule_sets: bool, spawn: &SpawnWorker<'_>) -> crate::Result<()> {
         let mut worker = self.shared.worker.lock().unwrap_or_else(|e| e.into_inner());
         if worker.is_some() || !has_rule_sets {
-            return;
+            return Ok(());
         }
         let epoch = self.shared.signal.lock().unwrap_or_else(|e| e.into_inner()).epoch;
         let shared = self.shared.clone();
-        let handle = std::thread::Builder::new()
-            .name("ebpf-bypass-rule-set".into())
-            .spawn(move || Self::worker(shared, epoch))
-            .expect("spawn bypass rule-set worker");
+        let handle = spawn("ebpf-bypass-rule-set", Box::new(move || Self::worker(shared, epoch)))
+            .map_err(|e| crate::Error::new(format!("start bypass rule-set worker: {e}")))?;
         *worker = Some((epoch, handle));
+        Ok(())
     }
 
     /// inbound_policy.go:135-145 `bypassRuleSetWorker`.
