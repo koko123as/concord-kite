@@ -93,3 +93,42 @@ export function dropIcon(kind: IconKind, key: string) {
   if (u) URL.revokeObjectURL(u);
   cache.set(k, '');
 }
+
+// ---------------------------------------------------------------- on screen
+// Rows ask for their icon only once they are on screen (or within MARGIN of it). Checked by
+// position on a short timer while any row waits, not with IntersectionObserver: with it, a row
+// added to a list already shown (显示系统应用) never asked for its icon in panel_e2e (headless
+// Chromium; the observer not firing for it is the likely cause, not pinned down), and rows also
+// move without a scroll when the list is filtered, which a position check sees as well.
+const MARGIN = 200;
+const watched = new Map<Element, () => void>();
+let timer: ReturnType<typeof setInterval> | undefined;
+
+function sweep() {
+  const h = window.innerHeight + MARGIN;
+  for (const [el, cb] of [...watched]) {
+    if (!el.isConnected) {
+      watched.delete(el);
+      continue;
+    }
+    const r = el.getBoundingClientRect();
+    if (r.bottom >= -MARGIN && r.top <= h) {
+      watched.delete(el);
+      cb();
+    }
+  }
+  if (!watched.size && timer !== undefined) {
+    clearInterval(timer);
+    timer = undefined;
+  }
+}
+
+/** `cb` once `el` is on screen; the returned function stops watching */
+export function whenVisible(el: Element, cb: () => void): () => void {
+  watched.set(el, cb);
+  setTimeout(sweep, 0);
+  if (timer === undefined) timer = setInterval(sweep, 300);
+  return () => {
+    watched.delete(el);
+  };
+}

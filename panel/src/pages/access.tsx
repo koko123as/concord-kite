@@ -6,7 +6,7 @@ import { getJson, type AppEntry } from '../api';
 import { back } from '../router';
 import { saveSettings, useSettings } from '../settings';
 import { toast, usePending } from '../store';
-import { dropIcon, knownIcon, loadIcon } from '../ui/iconload';
+import { dropIcon, knownIcon, loadIcon, whenVisible } from '../ui/iconload';
 import { Icon } from '../ui/icons';
 import { Button, Empty, ListItem, optionsSheet, Page, SearchField, Section, Segmented, Spinner, Switch } from '../ui/kit';
 
@@ -34,43 +34,29 @@ function AppIcon(props: { pkg: string }) {
   const { pkg } = props;
   const ref = useRef<HTMLImageElement>(null);
   const [src, setSrc] = useState<string>(() => knownIcon('appicon', pkg) || PLACEHOLDER);
-  const [seen, setSeen] = useState(false);
-  // on screen (or near it): only then is the icon asked for
+  // asked for once the row is on screen (iconload.ts whenVisible)
   useEffect(() => {
-    const el = ref.current;
-    if (!el || seen) return;
-    if (typeof IntersectionObserver !== 'function') {
-      setSeen(true);
-      return;
-    }
-    const io = new IntersectionObserver(
-      (es) => {
-        if (!es.some((e) => e.isIntersecting)) return;
-        setSeen(true);
-        io.disconnect();
-      },
-      { rootMargin: '200px' },
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  }, [seen]);
-  useEffect(() => {
-    if (!seen) return;
     const k = knownIcon('appicon', pkg);
     if (k !== undefined) {
       setSrc(k || PLACEHOLDER);
       return;
     }
-    if (ksuIcons) {
-      setSrc(`ksu://icon/${pkg}`);
-      return;
-    }
+    const el = ref.current;
+    if (!el) return;
     let live = true;
-    loadIcon('appicon', pkg, { p: pkg }).then((u) => live && setSrc(u || PLACEHOLDER));
+    const stop = whenVisible(el, () => {
+      if (!live) return;
+      if (ksuIcons) {
+        setSrc(`ksu://icon/${pkg}`);
+        return;
+      }
+      loadIcon('appicon', pkg, { p: pkg }).then((u) => live && setSrc(u || PLACEHOLDER));
+    });
     return () => {
       live = false;
+      stop();
     };
-  }, [seen, pkg]);
+  }, [pkg]);
   const failed = () => {
     if (src.startsWith('ksu:')) {
       // the manager has no ksu://icon: the module's APK reader from now on
