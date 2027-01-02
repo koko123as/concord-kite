@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { applyFailed, getJson, getText, post, type Profile, type Revision } from '../api';
+import { applyFailed, applyResultText, getJson, getText, post, type OkResult, type Profile, type Revision } from '../api';
 import { refreshProfiles, refreshProxies, refreshStatus, useProfiles } from '../data';
 import { ago, bytes, dateTime, daysLeft } from '../fmt';
 import { back, go } from '../router';
@@ -24,10 +24,11 @@ import {
   Spinner,
 } from '../ui/kit';
 
-function applyToast(r?: { apply?: { state: string; message: string }; message?: string }, ok = '已保存') {
+function applyToast(r?: Partial<OkResult>, ok = '已保存') {
   if (!r) return;
   const a = r.apply;
-  if (applyFailed(a)) toast(a?.message || '应用失败', 'error');
+  // N-5: an edit of the current profile that was undone says the files and the core apart
+  if (applyFailed(a)) toast(applyResultText({ ok: true, ...r, message: undefined }, '应用失败'), 'error');
   else toast(a?.message || r.message || ok, 'success');
 }
 

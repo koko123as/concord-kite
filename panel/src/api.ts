@@ -84,8 +84,9 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
     case 'groupicon':
       return s(20);
     default:
-      // profile_set / select / delete / yaml / rules / script / apply / revisions
-      return post ? s(APPLY_LIMIT_SECS) : 20000;
+      // profile_set / select / delete / yaml / rules / script / apply / revisions (a profile edit
+      // of the current profile is a transaction too: its recovery after the apply)
+      return post ? s(APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS) : 20000;
   }
 }
 
@@ -185,6 +186,8 @@ export interface ApplyInfo {
   state: string;
   message: string;
 }
+/** N-5: how the core is after an apply that did not keep the change (api.rs Undo.runtime) */
+export type RuntimeState = 'unchanged' | 'restored' | 'failed' | 'unknown';
 export interface OkResult {
   ok: boolean;
   message?: string;
@@ -192,6 +195,11 @@ export interface OkResult {
   apply?: ApplyInfo;
   id?: string;
   changed?: string;
+  /** N-5: the files were put back (api.rs Undo; only when the apply did not keep the change) */
+  restored?: boolean;
+  /** N-5: the core's runtime after the put-back, apart from the files */
+  runtime?: RuntimeState;
+  runtime_error?: string;
 }
 export interface Status {
   running: boolean;
@@ -323,6 +331,34 @@ export interface UpdateCheck {
  *  (host/config.go:325-326 → rollbackConfigApply). BUG-2: it used to count as success. */
 export function applyFailed(a?: ApplyInfo): boolean {
   return !!a && !/^(OK|SAVED)$/.test(a.state);
+}
+
+const RUNTIME_ZH: Record<RuntimeState, string> = {
+  unchanged: '未受影响',
+  restored: '已按原设置恢复',
+  failed: '恢复失败',
+  unknown: '状态未知',
+};
+
+/** N-5: an apply that did not keep the change answers the files (`restored`) and the core's
+ *  runtime (`runtime`, `runtime_error`) apart (api.rs Txn::finish, NetProxy config_transaction.go
+ *  :361-400: 磁盘恢复 and 旧 runtime 恢复 each reported on its own). Shown as two parts, the files
+ *  first; '' for an answer without them (the change was kept). */
+export function undoSummary(r?: Pick<OkResult, 'restored' | 'runtime' | 'runtime_error'> | null): string {
+  if (!r || r.restored === undefined) return '';
+  const files = `设置文件：${r.restored ? '已还原' : '未能还原'}`;
+  if (!r.runtime) return files;
+  const rt = RUNTIME_ZH[r.runtime] || r.runtime;
+  const err = r.runtime_error && r.runtime !== 'unchanged' && r.runtime !== 'restored' ? `：${r.runtime_error}` : '';
+  return `${files} · 核心运行：${rt}${err}`;
+}
+
+/** The toast of a settings / options / profile-edit answer: the apply's message, and for an apply
+ *  that was undone the files and the runtime apart (N-5) */
+export function applyResultText(r: OkResult, fallback = ''): string {
+  const undo = undoSummary(r);
+  const main = r.apply?.message || r.message || fallback;
+  return undo ? `${main}（${undo}）` : main;
 }
 
 // ---------------------------------------------------------------- concordd (contract §11 / §12.3)

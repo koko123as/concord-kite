@@ -535,3 +535,25 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   NetProxy 给回滚一个固定的有界预算，超时就是失败，不会再追加一次启动。
 - 单测：`util.rs` `recover_limit_is_netproxys_rollback_budget`、`panel_waits_for_the_apply_and_recover_limits`；`api.rs`
   `recovery_timeout_is_said_with_its_limit`。
+
+## N-5：面板把「文件已还原」和「核心运行状态」分开显示：已定（72cffc9 的 docs pending 补齐）
+
+- 接口约定（concordd `api.rs`）：`a=settings` / `a=options` / 当前配置的 yaml / rules / script 编辑走应用事务；应用没留下新设置时应答
+  200，除 `apply{state,message}` 外带 `restored:true`（文件已放回快照）与 `runtime`：`unchanged`（核心没被动过或之前没在跑）、
+  `restored`（已按原设置恢复运行）、`failed`（恢复失败，原因在 `runtime_error`；含 R1 强制终止后「自动恢复运行已暂停」与 R1-3 恢复超时）、
+  `unknown`（控制器无应答且没有时间重启，核心原样留着，`runtime_error` 说明）。文件放不回去时是 500，`error` 写「磁盘恢复失败」，
+  核心不动。写入本身失败（`Txn::write_failed`）是 500，`restored` 表示文件是否已放回。
+- last_error 前缀（`service.rs` `stopped_error`）：回退的配置也起不来监听器而把核心停掉时，`run/last_error` 以
+  `<what>失败，核心已停止：` 开头（what = 应用 / 回滚 / 重载），后接监听器错误，强制终止时再接一行强制终止文案。
+- 面板（`panel/src`）：
+  - `api.ts` `undoSummary` / `applyResultText`：提示条写「设置文件：已还原 · 核心运行：恢复失败：…」，文件与运行分两段；
+    `settings.ts`（设置、覆写）和 `pages/profiles.tsx` `applyToast`（配置编辑）都用它。
+  - `pages/dashboard.tsx` `errorTitle`：错误卡标题先看 last_error 前缀（「应用失败，核心已停止」等），再看强制终止（核心未运行时
+    「核心已强制终止」），再看监听器故障（「启动失败」），否则「上次错误」；`stoppedBadge`：核心未运行且是上述前缀或强制终止时状态徽章为
+    「已停止」，不再一律「启动失败」。
+- NetProxy 引用：dfa0788 `src/netproxyd/internal/host/config_transaction.go`:361-400 `restoreConfigApply`（磁盘恢复与旧 runtime
+  恢复分别失败、分别报告：「磁盘恢复失败」/「旧 runtime 恢复失败」），:341-349（强制终止：`partial`，`config.unsafe_recovery`）。
+- 理由：原面板只看 `apply.message`，文件已还原但核心没起来时和「什么都没改」看起来一样；错误卡把应用引起的停止叫「启动失败」，
+  用户会去查启动问题。
+- 单测：`api.rs` `undo_answer_keys`、`forced_kill_is_never_started_again`；`service.rs` `stopped_error_names_the_cause`；
+  面板 e2e（`tests/panel/e2e.py`）：last_error 前缀 → 错误卡标题「应用失败，核心已停止」；覆写应答 restored/runtime → 提示条两段。

@@ -258,6 +258,14 @@ def main():
         shot("02d-dashboard-narrow-error-open", full=True)
         os.remove(os.path.join(DATA, "run/last_error"))
         check(wait_for(lambda: page.locator(".error-card").count() == 0 and page.locator(".status-card .chip", has_text="运行中").count() > 0), "narrow: error cleared -> card gone, 运行中 again")
+        # N-5: a core stopped by a failed apply / rollback / reload (concordd service.rs stopped_error:
+        # `<what>失败，核心已停止：…`) is named after its cause in the error card's title, not 启动失败 / 上次错误
+        with open(os.path.join(DATA, "run/last_error"), "w", encoding="utf-8") as f:
+            f.write("应用失败，核心已停止：监听器没有启动：listener kite-ebpf is not started: e2e\n")
+        check(wait_for(lambda: page.locator(".error-card", has_text="应用失败，核心已停止").count() > 0), "N-5: error card titled 应用失败，核心已停止 (last_error prefix)")
+        check(page.locator(".error-card", has_text="启动失败").count() == 0, "N-5: a stop caused by an apply is not called 启动失败")
+        os.remove(os.path.join(DATA, "run/last_error"))
+        check(wait_for(lambda: page.locator(".error-card").count() == 0), "N-5: error cleared -> card gone")
         page.set_viewport_size({"width": 390, "height": 844})
 
         # ------------------------------------------------------------ proxies
@@ -651,6 +659,20 @@ def main():
         check(wait_for(lambda: "SNIFFER=0" in read(os.path.join(DATA, "override/options"))), "settings: 覆写 / 域名嗅探 (options SNIFFER)")
         idle()
         check("LOG_LEVEL=debug" in read(os.path.join(DATA, "override/options")), "settings: options keep the other values")
+        # N-5: an options apply that was undone answers the files (restored) and the core's runtime
+        # (runtime, runtime_error) apart (api.rs Txn::finish / Undo); the toast shows both. The
+        # answer is a stand-in: the mock core takes every profile
+        undone = {"ok": True, "message": "应用失败，已恢复原设置（本次修改未保存）；但核心运行恢复失败：e2e-runtime-error，请重启核心",
+                  "restored": True, "runtime": "failed", "runtime_error": "e2e-runtime-error",
+                  "apply": {"state": "REJECTED", "message": "核心已接受配置，但监听器没有启动：e2e"}}
+        opt_route = re.compile(r"/cgi-bin/api\?a=options")
+        page.route(opt_route, lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(undone)) if route.request.method == "POST" else route.continue_())
+        row("域名嗅探").click()
+        check(wait_for(lambda: page.locator(".banner", has_text="设置文件：已还原").count() > 0), "N-5: undone options apply: toast says the files were restored")
+        check(page.locator(".banner", has_text="核心运行：恢复失败：e2e-runtime-error").count() > 0, "N-5: undone options apply: toast says the runtime apart, with its error")
+        page.unroute(opt_route)
+        idle()
+        check("SNIFFER=0" in read(os.path.join(DATA, "override/options")), "N-5: the stand-in answer wrote nothing (options unchanged)")
         # HEALTH_TUNE / HEALTH_MIN_INTERVAL / KEEPALIVE_TUNE / SKIP_BAD_NODES retired in b3 (NetProxy
         # has none, MIGRATION.md): their rows are gone
         check(all(row(t).count() == 0 for t in ["健康检查优化", "最短检查间隔", "保活优化", "跳过无效节点"]), "settings: 覆写 has no retired rows (HEALTH_TUNE, HEALTH_MIN_INTERVAL, KEEPALIVE_TUNE, SKIP_BAD_NODES)")

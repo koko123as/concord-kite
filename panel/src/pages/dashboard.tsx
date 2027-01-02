@@ -44,6 +44,41 @@ export function listenerFault(lastError: string | undefined | null): boolean {
   return /监听器没有启动/.test(e) || /(^|\n|: )listener \S+ is not started: /.test(e) || /(^|\n|: )Start \S+ server error: /.test(e);
 }
 
+/** N-5: run/last_error of a core stopped because the profile put back after a failed apply /
+ * rollback / reload did not start its listeners either: `<what>失败，核心已停止：…` (concordd
+ * service.rs stopped_error, what: 应用 / 回滚 / 重载). The stop is named after what caused it, not
+ * 启动失败: the files were restored, the core's runtime is what stopped. */
+const STOP_CAUSE = /^(应用|回滚|重载)失败，核心已停止：/;
+export function stopCause(lastError: string | undefined | null): string {
+  const m = STOP_CAUSE.exec(lastError || '');
+  return m ? m[1] : '';
+}
+
+/** R1 (r12): the core had to be killed (concordd supervisor::FORCED_TEXT / CLEANUP_PAUSED, NetProxy
+ * ErrForcedTermination): it is not started again until the device reboots */
+export function forcedKill(lastError: string | undefined | null): boolean {
+  return /核心已强制终止|核心在应用配置时被强制终止/.test(lastError || '');
+}
+
+/** The error card's title (N-5): what stopped the core first, then a start that failed on its
+ * listeners, else the last error of a core that runs */
+export function errorTitle(lastError: string, running: boolean, unreachable = false): string {
+  if (unreachable) return '无法连接模块';
+  const what = stopCause(lastError);
+  if (what) return `${what}失败，核心已停止`;
+  if (!running && forcedKill(lastError)) return '核心已强制终止';
+  if (!running && listenerFault(lastError)) return '启动失败';
+  return '上次错误';
+}
+
+/** The status badge of a core that is not running (N-5): 已停止 when an apply / rollback / reload
+ * or a forced kill stopped it (the files are restored, the runtime is what is down), 启动失败 for
+ * any other error, 未运行 without one */
+export function stoppedBadge(lastError: string | undefined | null): '已停止' | '启动失败' | '未运行' {
+  if (!lastError) return '未运行';
+  return stopCause(lastError) || forcedKill(lastError) ? '已停止' : '启动失败';
+}
+
 /** A soft 8-lobed cookie, the shape FlClash's start button takes while running. */
 function cookiePath(r = 50, lobes = 8, depth = 0.08): string {
   const pts: string[] = [];
@@ -96,7 +131,7 @@ function StatusCard() {
             </Chip>
           ) : failed ? (
             <Chip tone="error" dot>
-              启动失败
+              {stoppedBadge(st?.lastError)}
             </Chip>
           ) : (
             <Chip>未运行</Chip>
@@ -416,7 +451,7 @@ function ErrorCard() {
   const msg = se || st?.lastError || '';
   const [open, setOpen] = useState(false);
   if (!msg) return null;
-  const title = se ? '无法连接模块' : !running && listenerFault(msg) ? '启动失败' : '上次错误';
+  const title = errorTitle(msg, running, !!se);
   const folds = errorFolds(msg);
   const copy = async () => {
     try {
