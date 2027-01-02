@@ -334,6 +334,8 @@ function Fake6Status() {
   return (
     <Section title="虚拟 IPv6 状态" icon="activity" footer="假地址随本机 eBPF 接管交给核心（listener 的 local.fake6），改动在重新应用后生效；核心是否接管成功请看「eBPF 诊断」与核心日志。">
       <ListItem title="假地址" subtitle={f.configured || '（无有效地址）'} value={f.prefer === 'ipv6' ? '优先 IPv6' : '优先 IPv4'} />
+      {/* r14 A4-10: status.fake6.projected false = gen wrote no local.fake6 (settings.rs fake6_projected) */}
+      {f.projected === false && <ListItem title="未生效" subtitle="本机接管或本机 IPv6 已关闭，假 IPv6 没有交给核心" />}
     </Section>
   );
 }
