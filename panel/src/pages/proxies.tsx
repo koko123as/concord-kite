@@ -73,7 +73,7 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
     testing.add(g.name);
     rerender();
     try {
-      const r = await groupDelay(g.name, g.testUrl || undefined);
+      const r = await groupDelay(g.name, (g.all || []).length, g.testUrl || undefined);
       for (const n of g.all || []) delays.set(n, r && typeof r[n] === 'number' ? r[n] : 0);
     } catch (e) {
       // no member answered in time: the core says 504 "get delay: all proxies timeout"
