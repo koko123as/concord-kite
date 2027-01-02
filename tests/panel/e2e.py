@@ -61,6 +61,33 @@ def ini(key):
     return m.group(1) if m else None
 
 
+def set_ini(key, value):
+    """writes KEY="value" into the test module's settings.ini (what a hand edit does)"""
+    path = os.path.join(DATA, "settings.ini")
+    text = read(path)
+    line = f'{key}="{value}"'
+    text, n = re.subn(rf"^{key}=.*$", line, text, flags=re.M)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text if n else text.rstrip("\n") + "\n" + line + "\n")
+
+
+# r14 f4: records, while 正在保存设置 runs, whether every element the selector finds (optionally only
+# rows with one of the titles) is disabled; window.__busyRec.ok > 0 once they were seen disabled
+BUSY_REC = """([sel, titles]) => {
+  if (window.__busyObs) window.__busyObs.disconnect();
+  window.__busyRec = { n: 0, ok: 0 };
+  const chk = () => {
+    if (!(document.documentElement.dataset.busy || '').includes('正在保存设置')) return;
+    const r = [...document.querySelectorAll(sel)].filter((x) => !titles || titles.includes((x.querySelector('.row-title') || {}).textContent));
+    if (!r.length) return;
+    window.__busyRec.n++;
+    if (r.every((x) => x.classList.contains('disabled') || x.disabled)) window.__busyRec.ok++;
+  };
+  window.__busyObs = new MutationObserver(chk);
+  window.__busyObs.observe(document.documentElement, { attributes: true, childList: true, subtree: true });
+}"""
+
+
 def calls_has(s):
     return s in read(CALLS)
 
@@ -664,6 +691,13 @@ def main():
             check(wait_for(lambda: page.locator("text=虚拟 IPv6 状态").count() > 0, 10), "fake6: status block shown when 虚拟 IPv6 is on")
             check(page.locator(".row", has_text="假地址").locator("text=fd00:c0c0::1").count() > 0, "fake6: configured fake address shown")
             check(page.locator("text=1020 (wlan0)").count() == 0 and page.locator("text=fake6_drop").count() == 0 and page.locator("text=内核支持 dummy 网卡").count() == 0, "fake6: no kited-era rows (networks, dummy link, counters; r30 c2)")
+            # r14 A4-10: status.fake6.projected false (local IPv6 off: gen gives the core no
+            # local.fake6) is said under the address; projected, nothing is added
+            check(page.locator(".row", has=page.locator(".row-title", has_text=re.compile("^未生效$"))).count() == 0, "fake6: no 未生效 row while projected (A4-10)")
+            toggle("网络", "IPv6", "EBPF_LOCAL_IPV6")
+            check(wait_for(lambda: page.locator(".row", has_text="假 IPv6 没有交给核心").count() > 0, 15), "fake6: 未生效 shown while local IPv6 is off (status fake6.projected false, A4-10)")
+            toggle("网络", "IPv6", "EBPF_LOCAL_IPV6")
+            check(wait_for(lambda: page.locator(".row", has_text="假 IPv6 没有交给核心").count() == 0, 15), "fake6: 未生效 gone with local IPv6 back on (A4-10)")
             n0 = applies()
             row("IPv6 优先级").click()
             page.locator(".sheet .row", has_text="优先 IPv6").first.click()
@@ -709,7 +743,11 @@ def main():
         text_setting("网络", "黑名单", "WIFI_BLACKLIST", "Home 家里")
         check(applies() == n0, "wifi-policy: saving the switch and the list regenerates nothing")
         # findings F2-3: a name with spaces between single quotes, its spaces kept as they are
+        # r14 A4-4: while that save runs, the text setting rows take no second edit (disabled)
+        page.evaluate(BUSY_REC, [".row", ["黑名单", "白名单"]])
         text_setting("网络", "黑名单", "WIFI_BLACKLIST", "Home 'My  Cafe 5G' 家里")
+        rec = page.evaluate("window.__busyObs.disconnect(), window.__busyRec")
+        check(rec["ok"] > 0, f"settings: text setting rows disabled while 正在保存设置 runs (A4-4) {rec}")
         row("黑名单").click()
         page.locator(".dialog input, .dialog textarea").first.fill("Home 'My Cafe")
         check(wait_for(lambda: page.locator(".dialog", has_text="单引号没有闭合").count() > 0, 5) and page.locator(".dialog .btn", has_text="确定").is_disabled(), "wifi-policy: a quote left open is refused")
@@ -912,6 +950,41 @@ def main():
               return i && i.getAttribute('src') && s.visibility !== 'hidden' && s.display !== 'none' && i.complete && i.naturalWidth > 0 }) }""")), "access: every row has a visible icon or the placeholder")
         check(page.locator(".row-title", has_text="聊天").count() == 0 and page.locator(".row-title", has_text=re.compile("^chat$")).count() > 0, "access: the package name shown, no label from the APK (was 聊天)")
         shot("20b-access-icons")
+        # r14 A4-6: the search says what it searches (package names; no labels)
+        check(page.locator(".access-head input[placeholder='搜索包名']").count() == 1, "access: search placeholder 搜索包名 (A4-6)")
+        # r14 A4-5: no warning while the local path is on
+        check(ini("EBPF_LOCAL_ENABLED") == "1" and page.locator(".access-head", has_text="名单不生效").count() == 0, "access: no 名单不生效 note while EBPF_LOCAL_ENABLED=1 (A4-5)")
+        # r14 A4-1: while the save runs every app row takes no edit (disabled)
+        page.evaluate(BUSY_REC, [".access-app .row", None])
+        page.locator(".row", has_text="com.example.chat").click()
+        page.locator(".save-bar .btn", has_text="保存").click()
+        check(wait_for(lambda: ini("BYPASS_PACKAGES") == "com.example.chat com.example.video"), "access: chat added to the blacklist")
+        idle()
+        rec = page.evaluate("window.__busyObs.disconnect(), window.__busyRec")
+        check(rec["ok"] > 0, f"access: app rows disabled while 正在保存设置 runs (A4-1) {rec}")
+        back()
+        # a selected package that is not installed, with capitals, and the local path off (hand edits)
+        set_ini("BYPASS_PACKAGES", "com.example.chat com.example.video com.Example.Gone")
+        set_ini("EBPF_LOCAL_ENABLED", "0")
+        open_tool("访问控制")
+        page.wait_for_selector(".row >> text=com.example.chat")
+        check(wait_for(lambda: page.locator(".access-head", has_text="本机接管已关闭，名单不生效").count() > 0), "access: 名单不生效 note while EBPF_LOCAL_ENABLED=0 (A4-5)")
+        page.locator(".access-head input").fill("example.gone")
+        gone = page.locator(".access-app", has=page.locator(".row-sub", has_text="com.Example.Gone · 未安装"))
+        check(wait_for(lambda: gone.count() == 1), "access: a not-installed selected package is found case-insensitively (A4-7)")
+        page.wait_for_timeout(1500)
+        check(not any("Example.Gone" in u for u in appicon_asked) and gone.locator("img.app-icon").get_attribute("src").startswith("data:image/svg"), f"access: no icon request for a not-installed package, placeholder shown (A4-8) {appicon_asked}")
+        gone.locator(".row").click()
+        page.locator(".save-bar .btn", has_text="保存").click()
+        check(wait_for(lambda: ini("BYPASS_PACKAGES") == "com.example.chat com.example.video"), "access: the not-installed package removed from the search (A4-7)")
+        idle()
+        # back to the earlier state (blacklist: video only; local path on)
+        page.locator(".access-head input").fill("")
+        page.locator(".row", has_text="com.example.chat").click()
+        page.locator(".save-bar .btn", has_text="保存").click()
+        check(wait_for(lambda: ini("BYPASS_PACKAGES") == "com.example.video"), "access: chat removed again")
+        idle()
+        set_ini("EBPF_LOCAL_ENABLED", "1")
         back()
 
         # ------------------------------------------------------------ diag / module logs / about
