@@ -1,6 +1,16 @@
 //! update: the module's own update (was scripts/upgrade.sh).
 //!   check   -> {"module":{installed, latest, available} | {error, detail}}
-//!   module  -> download the newer module zip, check its sha256, install (reboot to apply)
+//!   module  -> download the newer module zip, check its sha256, install it with the root
+//!              manager's installer. On a running system that install takes effect at once:
+//!              customize.sh stops the installed version itself (`service stop`, with the state
+//!              lock it takes itself), `concordd install` copies the programs and the panel and
+//!              restarts the panel backend, the core is started again when it ran before; only
+//!              the module list's version changes with the next reboot (the manager's
+//!              modules_update). The panel runs it as a background job (`update module-job`,
+//!              a process of its own so the backend's restart does not end it) and reads its
+//!              progress from run/upgrade.json (N-1; as NetProxy customize.sh schedule_hot_update
+//!              / apply_hot_update: the switch runs detached from the caller, no state lock held
+//!              by the caller, its result written to a file the panel reads afterwards).
 //! The check follows NetProxy src/netproxyd/internal/httpapi/updates.go::latestRelease: only the
 //! release metadata (update.json: version, versionCode) is read, at most 16 KiB, version 1-64
 //! characters and versionCode >= 1, within 12 seconds. The core has no update of its own (NetProxy
@@ -21,11 +31,20 @@ use crate::util::{self, kv_get, log, read_text, Limit};
 const MAX_UPDATE_JSON: u64 = 16384;
 const DEFAULT_UPDATE_JSON: &str = "https://raw.githubusercontent.com/koko123as/concord-kite/main/update.json";
 
+/// The installed module's module.prop: the one a panel upgrade left in the manager's
+/// modules_update (the version installed, applied to the module list at the next reboot) when it is
+/// there, else the module's own.
 fn prop(lay: &Layout, k: &str) -> String {
-    read_text(&lay.module_prop)
-        .and_then(|t| kv_get(&t, k))
-        .map(|v| v.trim_end_matches('\r').to_string())
-        .unwrap_or_default()
+    let p = pending_prop(lay).filter(|p| p.is_file()).unwrap_or_else(|| lay.module_prop.clone());
+    read_text(&p).and_then(|t| kv_get(&t, k)).map(|v| v.trim_end_matches('\r').to_string()).unwrap_or_default()
+}
+
+/// /data/adb/modules/<id>/module.prop -> /data/adb/modules_update/<id>/module.prop
+fn pending_prop(lay: &Layout) -> Option<PathBuf> {
+    let md = lay.module_prop.parent()?;
+    let id = md.file_name()?;
+    let adb = md.parent()?.parent()?;
+    Some(adb.join("modules_update").join(id).join("module.prop"))
 }
 
 /// the module's own updateJson (module.prop), so a branch move only needs a new module.prop
@@ -241,8 +260,21 @@ fn zip_has(path: &Path, name: &str) -> bool {
     false
 }
 
+/// The installer's time limit: customize.sh's `service stop` may wait up to 120 s for the state
+/// lock (service.rs) and the restore's `service start` for the core to come up, so the 120 s of
+/// before was too short for a busy system (CONCORDD_LIMIT_INSTALL, seconds; default 300).
+pub fn install_limit() -> Duration {
+    Duration::from_secs(std::env::var("CONCORDD_LIMIT_INSTALL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300))
+}
+
 /// Download the newer module, check it, install it with the root manager's own installer.
 pub fn module(lay: &Layout) -> Result<String, String> {
+    module_steps(lay, &mut |_| {})
+}
+
+/// `module`, telling each step as it starts ("download", "verify", "install")
+fn module_steps(lay: &Layout, step: &mut dyn FnMut(&str)) -> Result<String, String> {
+    step("check");
     let o = opts(false);
     let w = Work::new(lay, "module");
     let m = module_info(lay, &w, &o).map_err(|e| format!("读取 update.json 失败：{e}"))?;
@@ -252,6 +284,7 @@ pub fn module(lay: &Layout) -> Result<String, String> {
     if !m.zip.starts_with("https://") {
         return Err("update.json 里的下载地址无效".into());
     }
+    step("download");
     let zip = w.f("m.zip");
     fetch::get(lay, &m.zip, &zip, &o).map_err(|e| format!("下载模块失败：{}", e.why))?;
     let sf = w.f("m.sha256");
@@ -263,6 +296,7 @@ pub fn module(lay: &Layout) -> Result<String, String> {
         .chars()
         .filter(|c| c.is_ascii_digit() || ('a'..='f').contains(c))
         .collect();
+    step("verify");
     if !sha_ok(&want, &zip) {
         return Err("sha256 不匹配，已放弃安装".into());
     }
@@ -285,14 +319,146 @@ pub fn module(lay: &Layout) -> Result<String, String> {
         return Err("找不到 ksud / apd / magisk".into());
     };
     c.arg(&zip);
-    let r = util::run_limited(c, None, Duration::from_secs(120));
+    // N-1: nobody here holds the state lock (the panel's job is a process of its own, the
+    // terminal's `update module` takes none): customize.sh's `service stop` / `service start` take
+    // it themselves, like any other command; no CONCORD_LOCKED is handed down
+    c.env_remove("CONCORD_LOCKED");
+    step("install");
+    let lim = install_limit();
+    let r = util::run_limited(c, None, lim);
     if r.code != 0 {
         let all = format!("{}{}", r.stdout, r.stderr);
         let last = util::redact(all.trim_end().lines().last().unwrap_or(""), &util::token(lay));
+        if r.timed_out {
+            return Err(format!("安装超时（{} 秒）：{last}", lim.as_secs()));
+        }
         return Err(format!("安装失败：{last}"));
     }
-    log(lay, "upgrade", &format!("module {} -> {} installed, reboot to apply", m.installed, m.latest));
-    Ok(format!("已安装 {}，重启手机后生效", m.latest))
+    log(
+        lay,
+        "upgrade",
+        &format!("module {} -> {} installed and applied (module list updates at reboot)", m.installed, m.latest),
+    );
+    Ok(applied_message(&m.latest))
+}
+
+/// What a finished install means on a running system (customize.sh + `concordd install`): the new
+/// programs and panel are in place, the panel backend restarted, the core back as it was before;
+/// the module list shows the new version after the next reboot.
+fn applied_message(latest: &str) -> String {
+    format!("已安装 {latest} 并已生效：面板后台已重启，核心已按升级前的状态恢复；刷新页面以加载新面板（模块列表里的版本号重启手机后更新）")
+}
+
+// ------------------------------------------------------------------ the panel's background job
+
+/// run/upgrade.json: the panel's upgrade job, its step and its result, kept after the job (and
+/// the panel backend's restart) so the panel reads how it ended
+pub fn job_file(lay: &Layout) -> PathBuf {
+    lay.run.join("upgrade.json")
+}
+
+fn job_record(state: &str, step: &str, message: &str, pid: u32, started: u64, finished: u64) -> String {
+    let mut m = Map::new();
+    m.insert("state", Value::str(state));
+    m.insert("step", Value::str(step));
+    m.insert("message", Value::str(message));
+    m.insert("pid", Value::Num(pid as f64));
+    m.insert("started", Value::Num(started as f64));
+    m.insert("finished", Value::Num(finished as f64));
+    json::compact(&Value::Obj(m))
+}
+
+fn job_write(lay: &Layout, rec: &str) {
+    let _ = fs::create_dir_all(&lay.run);
+    let _ = util::write_atomic(&job_file(lay), format!("{rec}\n").as_bytes(), 0o600);
+}
+
+/// a job process still running: the pid is alive and is `concordd update module-job`
+fn job_alive(pid: u32) -> bool {
+    pid != 0
+        && util::pid_alive(pid)
+        && fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.split(|b| *b == 0).any(|a| a == b"module-job"))
+}
+
+/// The job's state for the panel (a=update&op=progress): {"state":"idle"} before any, else the
+/// record; a record still "running" whose process is gone (killed, the phone rebooted) is an error.
+pub fn job_status(lay: &Layout) -> String {
+    let Some(v) = read_text(&job_file(lay)).and_then(|t| json::parse(t.trim()).ok()) else {
+        return "{\"state\":\"idle\"}".into();
+    };
+    let Value::Obj(mut m) = v else { return "{\"state\":\"idle\"}".into() };
+    let num = |m: &Map, k: &str| match m.get(k) {
+        Some(Value::Num(n)) => *n as u64,
+        _ => 0,
+    };
+    if m.get("state").and_then(Value::as_str) == Some("running") {
+        let pid = num(&m, "pid") as u32;
+        // pid 0: the backend is starting it (a few seconds at most)
+        let starting = pid == 0 && util::now_secs().saturating_sub(num(&m, "started")) < 15;
+        if !starting && !job_alive(pid) {
+            m.insert("state", Value::str("error"));
+            m.insert("message", Value::str("升级进程意外结束，请查看服务日志后重试"));
+        }
+    }
+    json::compact(&Value::Obj(m))
+}
+
+/// Start the panel's upgrade job: Err(message) when one is running. The job is `concordd update
+/// module-job` in a session of its own: `concordd install`'s `web restart` stops this backend, not
+/// the job, whose result the restarted backend reads from run/upgrade.json.
+pub fn job_start(lay: &Layout) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = START.lock().unwrap_or_else(|e| e.into_inner());
+    if job_status(lay).contains("\"state\":\"running\"") {
+        return Err("模块升级正在进行".into());
+    }
+    let t0 = util::now_secs();
+    job_write(lay, &job_record("running", "start", "", 0, t0, 0));
+    let mut c = Command::new(util::self_exe(lay));
+    c.args(["update", "module-job"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_remove("CONCORD_LOCKED")
+        .env("CONCORD_CALLER", "panel:update module");
+    unsafe {
+        c.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    match c.spawn() {
+        Ok(mut ch) => {
+            // reaped by a thread while this backend lives (init reaps it after a restart)
+            std::thread::spawn(move || {
+                let _ = ch.wait();
+            });
+            Ok(())
+        }
+        Err(e) => {
+            let msg = format!("无法启动升级：{e}");
+            job_write(lay, &job_record("error", "start", &msg, 0, t0, util::now_secs()));
+            Err(msg)
+        }
+    }
+}
+
+/// `concordd update module-job`: the upgrade with each step and its result in run/upgrade.json
+fn job_run(lay: &Layout) -> i32 {
+    let pid = std::process::id();
+    let t0 = util::now_secs();
+    let r = module_steps(lay, &mut |s| job_write(lay, &job_record("running", s, "", pid, t0, 0)));
+    let (st, msg, rc) = match r {
+        Ok(m) => ("ok", m, 0),
+        Err(e) => {
+            log(lay, "upgrade", &format!("module upgrade failed: {}", util::redact(&e, &util::token(lay))));
+            ("error", e, 1)
+        }
+    };
+    job_write(lay, &job_record(st, "done", &msg, pid, t0, util::now_secs()));
+    rc
 }
 
 /// `concordd update check|module` (run from the terminal; upgrade.sh is gone): check prints the
@@ -304,6 +470,8 @@ pub fn main(lay: &Layout, args: &[String]) -> i32 {
             return 0;
         }
         [m] if m == "module" => module(lay),
+        // the panel's background job (api.rs a=update&op=module); not for the terminal
+        [m] if m == "module-job" => return job_run(lay),
         _ => {
             eprintln!("usage: concordd update check|module");
             return 2;

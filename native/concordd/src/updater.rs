@@ -117,13 +117,25 @@ pub fn plan(p: &Paths, ini: &Ini, kitecn_retry: u64, not_before: u64) -> Vec<(u6
     v
 }
 
-fn run_profile(p: &Paths, id: &str) {
+/// How long a finished download waits for the state lock to be written and applied (BUG-8: the
+/// downloads run without it, so a panel action never waits for the network; a lock still busy
+/// after this postpones the job by a minute and the download is done again then)
+const COMMIT_WAIT: Duration = Duration::from_secs(20);
+
+/// One subscription: downloaded without the state lock, written and applied with it. false when
+/// the lock stayed busy (nothing written; retried in a minute).
+fn run_profile(p: &Paths, id: &str) -> bool {
     let meta = p.prof.join(id).join("meta");
     let name = kv_get(&read_text(&meta).unwrap_or_default(), "name").unwrap_or_default();
-    let r = crate::profile::run(p, &["update", id], b"");
-    if let Ok(d) = &r {
-        if !d.warn.is_empty() {
-            log(p, "updater", &format!("{name}: {}", redact(&d.warn, &token(p))));
+    let f = crate::profile::fetch_update(p, id, Instant::now() + Limit::Download.dur());
+    let Some(_g) = STATE_LOCK.take(p, COMMIT_WAIT) else {
+        log(p, "updater", &format!("{name}: busy, will write the update later"));
+        return false;
+    };
+    let r = f.and_then(|f| crate::profile::commit_update(p, id, f));
+    if let Ok(w) = &r {
+        if !w.is_empty() {
+            log(p, "updater", &format!("{name}: {}", redact(w, &token(p))));
         }
     }
     if r.is_ok() {
@@ -144,6 +156,7 @@ fn run_profile(p: &Paths, id: &str) {
         meta_set(&meta, "retry_at", &(now_secs() + delay).to_string());
         log(p, "updater", &format!("update failed for {name}: {why}（{} 分钟后重试）", delay / 60));
     }
+    true
 }
 
 pub fn start(p: Arc<Paths>) {
@@ -186,28 +199,38 @@ pub fn start(p: Arc<Paths>) {
                 let _ = w.wait(Some(Duration::from_secs(next - now)));
                 continue;
             }
-            let Some(_g) = STATE_LOCK.take(&p, Duration::ZERO) else {
-                log(&p, "updater", "busy, will try later");
-                busy_until = now + 60;
-                continue;
-            };
-            busy_until = 0;
+            // BUG-8: no state lock around the downloads; each job takes it only to write and apply
+            let mut busy = false;
             for (_, job) in jobs.iter().filter(|(d, _)| *d <= now) {
-                ran.insert(format!("{job:?}"), now);
                 match job {
                     Job::Profile(id) => {
                         crate::util::set_caller(&format!("updater:profile {id}"));
-                        run_profile(&p, id)
+                        if run_profile(&p, id) {
+                            ran.insert(format!("{job:?}"), now);
+                        } else {
+                            busy = true;
+                        }
                     }
                     Job::KiteCn => {
+                        ran.insert(format!("{job:?}"), now);
                         crate::util::set_caller("updater:kite-cn");
-                        // a failure is in service.log already (kite-cn: update failed ...)
+                        // a failure is in service.log already (kite-cn: update failed ...); the
+                        // list is written atomically, the reload needs the lock
                         match crate::kitecn::update(&p, Instant::now() + Limit::Download.dur()) {
                             Ok(changed) => {
                                 kitecn_retry = 0;
                                 kitecn_n = 0;
                                 if changed {
-                                    let _ = run_service(&p, &["reload"], true, Limit::Apply);
+                                    match STATE_LOCK.take(&p, COMMIT_WAIT) {
+                                        Some(_g) => {
+                                            let _ = run_service(&p, &["reload"], true, Limit::Apply);
+                                        }
+                                        None => log(
+                                            &p,
+                                            "updater",
+                                            "kite-cn: busy, the core reads the new list at its next reload or start",
+                                        ),
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -218,6 +241,7 @@ pub fn start(p: Arc<Paths>) {
                     }
                 }
             }
+            busy_until = if busy { now_secs() + 60 } else { 0 };
             // a change made from the panel while we ran is planned in the next round (its
             // notify is still pending on the eventfd)
         }

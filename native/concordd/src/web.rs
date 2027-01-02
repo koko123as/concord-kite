@@ -108,7 +108,9 @@ pub fn daemon_start(p: &Paths) -> Result<u32, String> {
     let _ = std::fs::create_dir_all(&p.run);
     let (o, e) = web_log(p);
     let mut c = Command::new(crate::util::self_exe(p));
-    c.arg("serve").stdin(Stdio::null()).stdout(o).stderr(e).env_remove("CONCORD_LOCKED");
+    // (nor the caller of whoever started it: the module upgrade's job restarts it through the
+    // installer, N-1)
+    c.arg("serve").stdin(Stdio::null()).stdout(o).stderr(e).env_remove("CONCORD_LOCKED").env_remove("CONCORD_CALLER");
     unsafe {
         c.pre_exec(|| {
             libc::setsid();

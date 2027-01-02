@@ -113,12 +113,20 @@ pub fn update(lay: &Layout, deadline: Instant) -> Result<bool, String> {
 /// rule-provider). The caller holds the state lock. Ok: the message for the user.
 pub fn update_now(lay: &Layout, deadline: Instant) -> Result<String, String> {
     let changed = update(lay, deadline)?;
-    if !changed {
-        return Ok("kite-cn 网段已是最新".into());
-    }
+    Ok(if changed { reload(lay) } else { unchanged() })
+}
+
+/// the answer when the list did not change
+pub fn unchanged() -> String {
+    "kite-cn 网段已是最新".into()
+}
+
+/// After a changed list: reload the running profile (the caller holds the state lock; BUG-8: the
+/// panel downloads without it and takes it only for this). The message for the user.
+pub fn reload(lay: &Layout) -> String {
     let n = util::read_text(&file(lay)).unwrap_or_default().lines().count();
     let _ = util::run_service(lay, &["reload"], true, crate::util::Limit::Apply);
-    Ok(format!("kite-cn 网段已更新（{n} 条）"))
+    format!("kite-cn 网段已更新（{n} 条）")
 }
 
 /// `concordd kitecn update`

@@ -975,11 +975,24 @@ fn script_result(o: &Out, dflt: &str, tok: &str) -> R {
 /// the answer is the same 504 as for a script that timed out
 fn kitecn_update(c: &Ctx) -> R {
     c.post_only()?;
-    let _g = lock!(c);
+    // BUG-8: the download runs without the state lock (the list is written atomically); only the
+    // reload of a changed list takes it. One download at a time.
+    static DL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_d) = DL.try_lock() else {
+        return Err(fail("正在更新 kite-cn 网段，请稍后再试", "409 Conflict"));
+    };
     let l = Limit::Download;
     let t0 = std::time::Instant::now();
-    let r = crate::kitecn::update_now(c.p, t0 + l.dur());
+    let r = crate::kitecn::update(c.p, t0 + l.dur());
     crate::updater::wake();
+    let r = match r {
+        Ok(true) => {
+            let _g = lock!(c);
+            Ok(crate::kitecn::reload(c.p))
+        }
+        Ok(false) => Ok(crate::kitecn::unchanged()),
+        Err(e) => Err(e),
+    };
     match r {
         Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m)))),
         Err(_) if t0.elapsed() >= l.dur() => {
@@ -995,14 +1008,18 @@ fn update(c: &Ctx) -> R {
     match c.q("op").as_str() {
         // no state lock: a check changes nothing; it is bounded (update.rs)
         "check" | "" => Ok(json("200 OK", crate::update::check(c.p))),
+        // N-1 / API-7: a background job (update.rs job_start), no state lock held here (the
+        // installer's customize.sh stops the service with the lock it takes itself, and
+        // `concordd install` restarts this backend): 202 at once, then op=progress until it ends
         "module" => {
             c.post_only()?;
-            let _g = lock!(c);
-            match crate::update::module(c.p) {
-                Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m)))),
-                Err(e) => Err(fail(&e, "500 Internal Server Error")),
+            match crate::update::job_start(c.p) {
+                Ok(()) => Ok(json("202 Accepted", "{\"ok\":true,\"state\":\"running\"}".into())),
+                Err(e) => Err(fail(&e, "409 Conflict")),
             }
         }
+        // the job's step and result (run/upgrade.json, kept across the backend's restart)
+        "progress" => Ok(json("200 OK", crate::update::job_status(c.p))),
         _ => Err(bad("bad op")),
     }
 }
