@@ -287,6 +287,9 @@ export async function upgradeModule(onStep?: (step: string) => void, waitMs = UP
   throw new ApiError(j.message || '模块升级失败', 500);
 }
 
+/** A1-8: the page was opened from somewhere that is not the module's panel port */
+export const NOT_PANEL_TEXT = `这里不是模块面板的地址（${typeof location === 'undefined' ? '' : location.host}，可能是核心自带的 external-ui），请打开 http://127.0.0.1:9091/（settings.ini 的 WEB_PORT），或在 root 终端运行 concordd service panel`;
+
 /**
  * Checks a password without touching the stored one: true when it is right, false when the
  * module answers 401 (the password is wrong). A1-9: any other failure is not a wrong password and
@@ -313,6 +316,10 @@ export async function tryToken(t: string): Promise<boolean> {
   } catch {
     /* not json */
   }
+  // A1-8: every concordd failure carries `error` (api.rs fail); an answer without it comes from
+  // something else on this port, e.g. the core's controller serving this same page as its
+  // external-ui (127.0.0.1:9090/ui/, gen.rs external-ui), which does not take X-Token
+  if (!error && (r.status === 401 || r.status === 404)) throw new ApiError(NOT_PANEL_TEXT, r.status);
   if (r.status === 401) return false;
   // concordd api.rs gate: `bad host` / `bad origin` (NetProxy httpapi/server.go:249, 299:
   // 此网页不能访问管理接口 / 管理接口 Host 无效)

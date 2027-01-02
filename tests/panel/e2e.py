@@ -182,7 +182,8 @@ def main():
         page.get_by_role("button", name="登录").click()
         check(page.locator(".field-hint", has_text="密码不对").first.is_visible() or page.wait_for_selector("text=密码不对", timeout=5000) is not None, "login: wrong password refused")
         # r14 A1-9: only a 401 is a wrong password; a 403 (Host) / 503 (busy) says what it is
-        for code, body, want in [(403, '{"ok":false,"error":"bad host"}', "此地址不能访问模块面板"), (503, '{"ok":false,"error":"忙，请稍后重试"}', "忙，请稍后重试")]:
+        # r14 A1-8: the core's controller (external-ui) answers 401 without concordd's `error`
+        for code, body, want in [(403, '{"ok":false,"error":"bad host"}', "此地址不能访问模块面板"), (503, '{"ok":false,"error":"忙，请稍后重试"}', "忙，请稍后重试"), (401, '{"message":"Unauthorized"}', "这里不是模块面板的地址")]:
             handler = lambda route, code=code, body=body: route.fulfill(status=code, content_type="application/json", body=body)
             page.route("**/cgi-bin/api?a=status", handler)
             page.get_by_role("button", name="登录").click()
