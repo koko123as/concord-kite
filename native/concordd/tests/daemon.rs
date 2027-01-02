@@ -584,6 +584,14 @@ fn daemon() {
         "appicon: cached icon served with a day's browser cache",
         format!("appicon headers: {h}"),
     );
+    // r14 A4-3: an SVG left in the cache by r12 (fresh by its mtime) is read again from the APK
+    write(d.join("run/icons/com.example.chat.png"), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    let (code, _) = m.api("GET", "a=appicon&p=com.example.chat");
+    c.check(
+        code == "200" && body_bytes() == exp("chat.icon"),
+        "appicon: an SVG cached by r12 is read again from the APK",
+        format!("appicon after a cached SVG: {code}"),
+    );
     // an app update (new APK mtime) is read again
     copy(apk.join("chat.apk"), apk.join("plain.apk"));
     set_mtime(apk.join("plain.apk"), 1893456000); // 2030-01-01

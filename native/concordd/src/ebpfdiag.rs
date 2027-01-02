@@ -83,7 +83,12 @@ pub fn options_from_settings(ini: &Ini, requested: &str) -> Result<ProbeOptions,
         shared_data_plane: plane("EBPF_SHARED_DATA_PLANE"),
         network,
         ipv6,
-        interface: sv("EBPF_SHARED_INTERFACE").split_whitespace().next().unwrap_or("").to_string(),
+        // r14 A4-2: an empty interface list is empty, as gen reads it (settings::gen_value)
+        interface: crate::settings::gen_value(ini, "EBPF_SHARED_INTERFACE")
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string(),
         cgroup_path: sv("EBPF_LOCAL_CGROUP_PATH"),
         fakeip_icmp: sv("EBPF_FAKEIP_ICMP") == "reply",
     })

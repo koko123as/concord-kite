@@ -13,6 +13,8 @@ import { Requests, RulesView } from './requests';
 import { Resources } from './resources';
 // (own line, away from the '../api' import above so edits of that line on other branches merge)
 import { applyFailed, runLimitFor } from '../api';
+// (own line, r14 f4: the settings rows' busy check)
+import { getState } from '../store';
 
 // ---------------------------------------------------------------- tools list (FlClash's ToolsView)
 export function Tools() {
@@ -53,6 +55,13 @@ export function Tools() {
 }
 
 // ---------------------------------------------------------------- setting rows
+/** r14 A4-4: a settings or options save is running now (the dialog may have been open before it) */
+const busySaving = () => {
+  const p = getState().pending;
+  const b = p.includes('正在保存设置') || p.includes('正在保存覆写');
+  if (b) toast('正在保存其他设置，请稍后再试', 'error');
+  return b;
+};
 function useBool(k: string) {
   const { get, save, s } = useSettings();
   return { value: get(k) === '1', set: (v: boolean) => save(k, v ? '1' : '0'), ready: !!s };
@@ -66,14 +75,16 @@ function Bool(props: { k: string; title: string; sub?: string; icon?: string; di
 
 function TextSetting(props: { k: string; title: string; icon?: string; sub?: string; hint?: string; validate?: (v: string) => string; mono?: boolean; multiline?: boolean; keepSpaces?: boolean }) {
   const { get, save, s } = useSettings();
+  // r14 A4-4: no second settings save while one runs (its POST waited 20 s for the lock, then 409)
+  const saving = usePending().includes('正在保存设置');
   const v = get(props.k);
   const edit = async () => {
     const n = await inputDialog({ title: props.title, label: props.k, value: v, hint: props.hint, validate: props.validate, mono: props.mono, multiline: props.multiline });
-    if (n === undefined || n.trim() === v) return;
+    if (n === undefined || n.trim() === v || busySaving()) return;
     // keepSpaces: the spaces inside a quoted value are part of it (Wi-Fi names)
     save(props.k, props.keepSpaces ? n.trim() : n.trim().replace(/\s+/g, ' '));
   };
-  return <ListItem icon={props.icon} title={props.title} subtitle={props.sub ?? (v || '（空）')} chevron disabled={!s} onClick={edit} />;
+  return <ListItem icon={props.icon} title={props.title} subtitle={props.sub ?? (v || '（空）')} chevron disabled={!s || saving} onClick={edit} />;
 }
 
 // DNS_UPSTREAMS (P1, docs/interface-sweep.md): empty allowed, as concordd (settings.rs Ipv4List,
@@ -202,6 +213,9 @@ const ports = optional((v) => (v.trim().split(/\s+/).every((x) => /^\d{1,5}$/.te
 const portRanges = optional((v) => (v.trim().split(/\s+/).every((x) => /^\d{1,5}:\d{1,5}$/.test(x)) ? '' : '空格分隔的端口范围，例如 1000:2000'));
 const macs = optional((v) => (v.trim().split(/\s+/).every((x) => /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(x)) ? '' : '空格分隔的 MAC 地址'));
 const exactIfaces = optional((v) => (/^[A-Za-z0-9._ -]+$/.test(v) ? '' : '空格分隔的网卡精确名（不支持通配），例如 wlan2'));
+// r14 A4-2: with the shared path on, at least one interface (NetProxy inbound/ebpf.go:47-49; an
+// empty list is empty, not wlan2, concordd settings.rs empty_is_value)
+const sharedIfaces = (v: string) => (v.trim() ? exactIfaces(v) : '启用共享网络时至少需要一个下游接口；不想接管请关闭「接管共享流量」');
 
 function NetworkPage() {
   const { get } = useSettings();
@@ -224,7 +238,7 @@ function NetworkPage() {
       </Section>
       <Section title="共享（热点 / USB）" icon="hotspot" footer="共享给其他设备的网络。关闭时保留全部偏好，运行时只写 enabled: false。">
         <Bool k="EBPF_SHARED_ENABLED" title="接管共享流量" />
-        <TextSetting k="EBPF_SHARED_INTERFACE" title="共享网卡" hint="空格分隔的精确网卡名，不要填上网网卡 wlan0" validate={exactIfaces} mono />
+        <TextSetting k="EBPF_SHARED_INTERFACE" title="共享网卡" hint="空格分隔的精确网卡名，不要填上网网卡 wlan0" validate={sharedOn ? sharedIfaces : exactIfaces} mono />
         <Bool k="EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE" title="允许默认上联网卡" sub="共享网卡同时是默认出口时也接管" disabled={!sharedOn} />
         <EnumSetting k="EBPF_SHARED_DATA_PLANE" title="数据面" options={SHARED_PLANE_OPTS} fallback="socket_assign" disabled={!sharedOn} />
         <EnumSetting k="EBPF_SHARED_DNS_MODE" title="DNS 模式" options={DNS_OPTS} fallback="hijack" disabled={!sharedOn} />
@@ -320,6 +334,8 @@ function Fake6Status() {
   return (
     <Section title="虚拟 IPv6 状态" icon="activity" footer="假地址随本机 eBPF 接管交给核心（listener 的 local.fake6），改动在重新应用后生效；核心是否接管成功请看「eBPF 诊断」与核心日志。">
       <ListItem title="假地址" subtitle={f.configured || '（无有效地址）'} value={f.prefer === 'ipv6' ? '优先 IPv6' : '优先 IPv4'} />
+      {/* r14 A4-10: status.fake6.projected false = gen wrote no local.fake6 (settings.rs fake6_projected) */}
+      {f.projected === false && <ListItem title="未生效" subtitle="本机接管或本机 IPv6 已关闭，假 IPv6 没有交给核心" />}
     </Section>
   );
 }
@@ -337,7 +353,9 @@ function DnsPage() {
 // ---------------------------------------------------------------- override (core options + profile tuning)
 function OverridePage() {
   const o = useOptions();
-  const savingOpt = usePending().includes('正在保存覆写');
+  // r14 A4-4: a settings save holds the same lock, so it blocks these too
+  const pend = usePending();
+  const savingOpt = pend.includes('正在保存覆写') || pend.includes('正在保存设置');
   const v6Forced = o?.IPV6_BY_EBPF === '1';
   const levels = ['silent', 'error', 'warning', 'info', 'debug'];
   const pickLevel = async () => {
@@ -347,7 +365,7 @@ function OverridePage() {
   return (
     <Page title="覆写" sub>
       <Section title="常规" icon="settings">
-        <ListItem title="日志等级" value={o?.LOG_LEVEL || 'info'} chevron disabled={!o} onClick={pickLevel} />
+        <ListItem title="日志等级" value={o?.LOG_LEVEL || 'info'} chevron disabled={!o || savingOpt} onClick={pickLevel} />
         {/* the backend says what the core really gets: an eBPF path with IPv6 forces it on (api.rs options) */}
         <SwitchItem
           title="IPv6"

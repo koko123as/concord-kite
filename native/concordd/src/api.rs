@@ -1353,7 +1353,8 @@ fn settings_get(ini: &Ini) -> String {
         ed.push(format!("{}:{}", json_str(k), json_str(v)));
     }
     for k in def.keys.iter().filter(|k| k.edit) {
-        ed.push(format!("{}:{}", json_str(&k.name), json_str(&ini.get(&k.name))));
+        // r14 A4-9: the value gen uses (an empty switch / choice is its default)
+        ed.push(format!("{}:{}", json_str(&k.name), json_str(&crate::settings::effective_value(ini, &k.name))));
     }
     let ro: Vec<String> = def
         .keys
@@ -1727,6 +1728,12 @@ fn appicon(c: &Ctx) -> R {
     let _ = fs::create_dir_all(&ic);
     let f = ic.join(format!("{pkg}.png"));
     let none = ic.join(format!("{pkg}.png.none"));
+    // r14 A4-3: a cached icon that is no bitmap (an SVG cached by r12, served before r13 http-review
+    // #6) is dropped, so it is read again from the APK below instead of answering "no icon" until
+    // packages.list changes. NetProxy's icon cache holds PNGs only (Main.java:160, httpapi/apps.go:133).
+    if nonempty(&f) && bitmap_type(&head(&f, 16)).is_none() {
+        let _ = fs::remove_file(&f);
+    }
     // the cache first, on files alone (no `pm`, no /data/app walk): bughunt #11, apk_path used to
     // run before it for every request, outside the slots. NetProxy serves a cached icon by its key
     // and never looks a package up per request (httpapi/apps.go:100-114).
@@ -1753,6 +1760,16 @@ fn appicon(c: &Ctx) -> R {
     r.headers.retain(|h| !(h.0 == "Cache-Control" && h.1 == "no-store"));
     r.headers.push(("Cache-Control", "private, max-age=86400".into()));
     Ok(r)
+}
+
+/// The first `n` bytes of `f` (fewer when it is shorter; none when it cannot be read).
+fn head(f: &Path, n: usize) -> Vec<u8> {
+    use std::io::Read;
+    let mut b = Vec::new();
+    if let Ok(file) = fs::File::open(f) {
+        let _ = file.take(n as u64).read_to_end(&mut b);
+    }
+    b
 }
 
 /// The cached answer for `pkg` holds: written after packages.list last changed (an install,
@@ -2308,6 +2325,27 @@ fn mode(c: &Ctx) -> R {
 
 #[cfg(test)]
 mod tests {
+    /// r14 A4-9: an empty switch written by hand reports what gen uses (settings.def's default);
+    /// lists keep their empty value (DNS_UPSTREAMS empty = none, EBPF_SHARED_INTERFACE empty = [])
+    #[test]
+    fn settings_get_reports_the_value_gen_uses() {
+        let ini = Ini::parse("EBPF_LOCAL_ENABLED=\nEBPF_SHARED_ENABLED=\"\"\nAPP_MODE=\nDNS_UPSTREAMS=\nEBPF_SHARED_INTERFACE=\nSUB_UA=x\n");
+        let v = crate::json::parse(&settings_get(&ini)).unwrap();
+        let ed = |k: &str| v.get("editable").and_then(|e| e.get(k)).and_then(|x| x.as_str()).map(str::to_string);
+        assert_eq!(ed("EBPF_LOCAL_ENABLED").as_deref(), Some("1"));
+        assert_eq!(ed("EBPF_SHARED_ENABLED").as_deref(), Some("0"));
+        assert_eq!(ed("APP_MODE").as_deref(), Some("bypass"));
+        assert_eq!(ed("DNS_UPSTREAMS").as_deref(), Some(""));
+        assert_eq!(ed("EBPF_SHARED_INTERFACE").as_deref(), Some(""));
+        assert_eq!(ed("SUB_UA").as_deref(), Some("x"));
+        // a missing key: its default, as before
+        let v = crate::json::parse(&settings_get(&Ini::parse(""))).unwrap();
+        assert_eq!(
+            v.get("editable").and_then(|e| e.get("EBPF_SHARED_INTERFACE")).and_then(|x| x.as_str()),
+            Some("wlan2")
+        );
+    }
+
     use super::*;
 
     fn applied(st: &str, timed_out: bool, phase: &str) -> Applied {
