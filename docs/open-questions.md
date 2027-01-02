@@ -562,3 +562,29 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - 单测：tc `fake6_runtime_tests` F9（`link_needs_ensure` 四种情况、down 后修复、删除后重建、健康时无动作、关闭后不重建、重建失败
   报错）、F8 特权 netns 增加 down / 删除后重算修复；ext `fake6::tests::network_update_after_close_does_nothing`。
 
+
+## 2027-01-02 静态审查（问题 7、13、14）：fake6 关闭只删自己的、规则 dump 头长、与 DP-1 的监视器重复
+
+- 问题 7（确认，按代码）：`Fake6::close` 删掉 FAKE6_TABLE 里所有规则、按名字找 concord6 删路由和链路；重载时新 listener 先起、
+  旧的后关，旧的会删掉新 listener 的规则（另一个核心 mark）和新 listener 重建的 concord6（另一个 ifindex）。
+  决定：close 只删与自己精确匹配的规则（上次 reconcile 装上的那条 `Fake6::rule`，加上按当前 dump 与自己核心 mark 算出的
+  `Fake6Rule::wanted`，用 `Fake6Rule::matches` 比较），FAKE6_TABLE 里别的形状不碰；删路由与链路前核对 concord6 的 ifindex
+  等于自己记下的 `self.index`，不等（或已没有、或自己从未建过）就视为自己的已随链路消失，只清状态。
+  参照 NetProxy dfa0788 `src/netproxyd/internal/host/google_firewall.go:232-275`（`repairGoogleFirewall` 先 `-S` 列规则，只删
+  `isGoogleFirewallRule` 精确匹配的，注释「unfamiliar rule shapes must remain untouched」）。
+  未解决（推断）：新旧 listener 核心 mark 相同（常见的同配置重载）时两边的规则是内核里同一条、链路也是被新 listener 接管的同一个
+  ifindex，旧的关闭仍会删掉；新 listener 的 fake6 监视器在 link 事件（及 Android 的 rule 事件）后 1 秒内 reconcile 补回
+  （F4 / F9），非 Android 的 Linux 上规则被删不会触发重算，要等下一次网络事件。彻底解决需进程内按规则 / ifindex 记引用，另议。
+- 问题 13（确认，按代码）：fake6 的 RTM_GETRULE dump 头原用 `IFINFOMSG_LEN`（16）；规则请求的固定头是 `struct fib_rule_hdr`
+  （12，`FIB_RULE_HDR_LEN`），内核在 NETLINK_GET_STRICT_CHK 套接字上会把多出的 4 字节当「header 后的非法数据」拒绝，普通套接字忽略。
+  改为 `fake6_rule_dump_header()`（12 字节，只填 family）。NetProxy dfa0788 无 fake6；它的规则 dump
+  （`src/netproxyd/internal/worker/network_route_unix.go:36` `handle.RuleList`）经 sagernet/netlink `RuleListFiltered`
+  （rule_linux.go:201-204）发的是 ifinfomsg、非 strict 套接字——这里不照搬，按内核 UAPI；TC 策略规则 dump（routing_netlink.rs NL4）
+  保持上游形状不动。
+- 问题 14（确认，按代码；不改代码）：本分支 `Fake6Resource` 自建一个 `NetworkUpdateMonitor`（DP-2），fix/dp1-reset-network 把
+  网络 / 默认接口监视器提到 listener 级（`StartState::listener_network()`）。两分支都合入后同一 listener 会有两个 rtnl 监视器，
+  一次网络变化 fake6 会被重算两次（第二次无事可做，但多一份 netlink 套接字和线程）。两分支未合并前无法在单分支修。
+  待办：**合入 dp1 后 Fake6Resource 改用 `StartState::listener_network()` 的 `NetworkUpdateMonitor`**（注册 / 注销回调，不自建、不自己 close），
+  并删掉 `start_fake6_monitor`（listener 级监视器是同一个 `NetworkUpdateMonitor`，Android 上同样订阅 rule 组，`network_groups(android)`）。
+- 单测：tc `fake6_runtime_tests` `f6_p7_close_leaves_what_is_not_ours`、`f6_p7_close_removes_the_recorded_rule_after_the_priority_moved`、
+  `f6b_p13_rule_dump_header_is_a_fib_rule_hdr`；FakeKernel 的 `rule_del` 改为按整条规则（优先级 + 选择器 + 表）删，与内核一致。

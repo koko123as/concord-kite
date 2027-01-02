@@ -267,7 +267,8 @@ impl Fake6Kernel for FakeKernel {
         match self.fail_rule_del {
             Some(e) => Err(errno(e)),
             None => {
-                self.rules.retain(|r| r.table != FAKE6_TABLE || r.priority != Some(rule.priority));
+                // the kernel deletes the one rule equal to the request (priority, selector, table)
+                self.rules.retain(|r| !rule.matches(r));
                 Ok(())
             }
         }
@@ -559,6 +560,87 @@ fn f6_close_routes_then_link() {
     k.fail_del_link = Some(libc::ENODEV);
     s.close(&mut k).unwrap();
     assert_eq!(s.index, None);
+}
+
+// F6, problem 7 (bughunt 2027-01-02): close removes only this runtime's rule, never another
+// runtime's rule in FAKE6_TABLE; and neither routes nor link of a concord6 with another ifindex.
+#[test]
+fn f6_p7_close_leaves_what_is_not_ours() {
+    let f = fake();
+    let other_mark = 0x4040000;
+    // an old listener (core mark CORE) and the new one of a reload (another core mark) overlap:
+    // the new one adopts concord6 and its reconcile (F4) already replaced the old rule by its own
+    let mut k = wifi_kernel();
+    let mut old = Fake6::new(f, CORE);
+    old.start(&mut k).unwrap();
+    let mut new = Fake6::new(f, other_mark);
+    new.start(&mut k).unwrap();
+    assert_eq!(new.index, Some(90), "the new one adopts concord6");
+    let ours = |k: &FakeKernel| -> Vec<Fake6ListedRule> {
+        k.rules.iter().filter(|r| r.table == FAKE6_TABLE).copied().collect()
+    };
+    assert_eq!(ours(&k), vec![listed(&Fake6Rule::wanted(31999, other_mark))]);
+    // concord6 was re-created meanwhile (F9 on the new side): another ifindex
+    k.index = Some(91);
+    k.links.retain(|l| l.index != 90);
+    k.links.push(link(91, FAKE6_IFNAME));
+    k.routes6 = vec![fake6_route(91, FAKE6_TABLE, f)];
+    k.addrs6 = vec![(91, f)];
+    new.index = Some(91);
+    k.calls.clear();
+    old.close(&mut k).unwrap();
+    assert!(k.calls.is_empty(), "not the new rule, not its route, not its link: {:?}", k.calls);
+    assert_eq!(ours(&k), vec![listed(&Fake6Rule::wanted(31999, other_mark))], "the new rule stays");
+    assert_eq!(k.index, Some(91));
+    assert_eq!(present_tables(&k.routes6, 91), [FAKE6_TABLE].into_iter().collect());
+    assert_eq!((old.index, old.rule), (None, None));
+    // the new one still reconciles to nothing and closes everything of its own
+    k.calls.clear();
+    assert!(!new.reconcile(&mut k).unwrap());
+    new.close(&mut k).unwrap();
+    assert_eq!(
+        k.calls,
+        vec![format!("rule_del 31999 0x{other_mark:x}"), format!("route_del {FAKE6_TABLE}"), "del_link 91".into()]
+    );
+    assert!(ours(&k).is_empty());
+    assert_eq!(k.rules, netd_rules(), "netd's rules stay");
+    // a rule of another shape in FAKE6_TABLE (not fake6's) is never touched by close
+    let mut k = wifi_kernel();
+    let mut s = Fake6::new(f, CORE);
+    s.start(&mut k).unwrap();
+    let foreign = rule(12345, FAKE6_TABLE, crate::routing::FR_ACT_TO_TBL);
+    k.rules.push(foreign);
+    k.calls.clear();
+    s.close(&mut k).unwrap();
+    assert!(k.rules.contains(&foreign));
+    assert!(!k.calls.iter().any(|c| c.starts_with("rule_del 12345")), "{:?}", k.calls);
+}
+
+// F6: close also removes the rule its last reconcile put in place when the wanted priority moved
+// since (problem 7: the recorded rule is ours)
+#[test]
+fn f6_p7_close_removes_the_recorded_rule_after_the_priority_moved() {
+    let f = fake();
+    let mut k = wifi_kernel();
+    let mut s = Fake6::new(f, CORE);
+    s.start(&mut k).unwrap();
+    assert_eq!(s.rule, Some(Fake6Rule::wanted(31999, CORE)));
+    // netd's catch-all is gone before close: the wanted priority moved (29999)
+    k.rules.retain(|r| r.priority != Some(NETD_UNREACHABLE_PRIORITY));
+    k.calls.clear();
+    s.close(&mut k).unwrap();
+    assert_eq!(k.calls[0], "rule_del 31999 0x2020000");
+    assert!(!k.rules.iter().any(|r| r.table == FAKE6_TABLE));
+}
+
+// F6b, problem 13 (bughunt 2027-01-02): the rule dump request is a 12-byte fib_rule_hdr
+#[test]
+fn f6b_p13_rule_dump_header_is_a_fib_rule_hdr() {
+    let h = fake6_rule_dump_header();
+    assert_eq!(h.len(), crate::routing::FIB_RULE_HDR_LEN);
+    assert_eq!(h.len(), 12);
+    assert_eq!(h[0], AF_INET6);
+    assert!(h[1..].iter().all(|b| *b == 0), "only the family: a strict dump rejects any other field");
 }
 
 // F7

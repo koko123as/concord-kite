@@ -40,7 +40,8 @@
 //! | F4 | reconcile: the fake route in FAKE6_TABLE is added when missing (EEXIST is fine), concord6 default routes of any other table are removed (ENOENT / ESRCH are fine); fake6 rules not equal to the wanted one are removed and the wanted one added (EEXIST / ENOENT fine); errors are joined, the rest still runs |
 //! | F5 | the route request: IPv6, no destination, table, src = fake, priority 4096, oif concord6, protocol static, scope universe, type unicast |
 //! | F5b | the rule request: IPv6 fib_rule_hdr, action to-table, FIB_RULE_INVERT with FRA_FWMARK = FRA_FWMASK = the core mark (no invert, no mark without one), FRA_PRIORITY, FRA_TABLE; a dumped rule decodes back to it |
-//! | F6 | close: fake6's rules go first (even with the link already gone), then concord6's default routes, then the link; a failure keeps the state for the next close; a gone link is done |
+//! | F6 | close: fake6's own rules go first (even with the link already gone; only the rule its last reconcile put in place and the wanted one for its core mark, problem 7), then concord6's default routes, then the link, both only while concord6 has the recorded ifindex; a failure keeps the state for the next close; a gone or re-created link is done |
+//! | F6b | the RTM_GETRULE dump request carries a 12-byte fib_rule_hdr with only the family (problem 13) |
 //! | F9 | reconcile first checks concord6: missing, another ifindex, not up, or without the fake address → `ensure` again (adopt / create, up, address) before the route and the rule (ck33 DP-5); a closed runtime (no index) does nothing |
 //! | F7 | creating the dummy fails permanently on EOPNOTSUPP (no CONFIG_DUMMY) / EPERM / EACCES: `local.fake6: create dummy link concord6: …` |
 
@@ -307,11 +308,14 @@ pub struct Fake6 {
     pub core_mark: u32,
     /// concord6's index while it exists
     pub index: Option<i32>,
+    /// Problem 7 (bughunt 2027-01-02): the rule the last reconcile put in place (or found in
+    /// place), the one close removes besides the wanted rule of the moment.
+    pub rule: Option<Fake6Rule>,
 }
 
 impl Fake6 {
     pub fn new(addr: Ipv6Addr, core_mark: u32) -> Self {
-        Fake6 { addr, core_mark, index: None }
+        Fake6 { addr, core_mark, index: None, rule: None }
     }
 
     /// F3 + F4: the link with its address, then the routes.
@@ -392,21 +396,39 @@ impl Fake6 {
         }
         if !rules.iter().any(|r| wanted.matches(r)) {
             match kernel.rule_add(&wanted) {
-                Ok(()) => changed = true,
-                Err(e) if e.errno == Some(libc::EEXIST) => {}
+                Ok(()) => {
+                    changed = true;
+                    self.rule = Some(wanted);
+                }
+                Err(e) if e.errno == Some(libc::EEXIST) => self.rule = Some(wanted),
                 Err(e) => errors.push(format!("local.fake6: add rule {}: {}", wanted.describe(), text(&e))),
             }
+        } else {
+            self.rule = Some(wanted);
         }
         join(errors).map(|_| changed)
     }
 
-    /// F6
+    /// F6. Problem 7 (bughunt 2027-01-02): only what this runtime owns goes. Decision: a rule is
+    /// removed only when it is exactly this runtime's (the rule its last reconcile put in place,
+    /// or `Fake6Rule::wanted` for the current dump and this runtime's core mark), never every rule
+    /// of FAKE6_TABLE; concord6's routes and the link are removed only when `concord6` still has
+    /// the ifindex this runtime recorded (`self.index`). Reason: a listener that starts before
+    /// the previous one closed (a reload) puts its own rule (another core mark) and may have
+    /// re-created concord6 (F9, a new ifindex); the old close removed both by table / by name.
+    /// Reference: NetProxy dfa0788 src/netproxyd/internal/host/google_firewall.go:232-275
+    /// (`repairGoogleFirewall` lists the rules and deletes only those `isGoogleFirewallRule`
+    /// matches exactly: "unfamiliar rule shapes must remain untouched"). A rule equal to another
+    /// runtime's (same priority and core mark) is one kernel rule and still goes; that runtime's
+    /// next reconcile (F4) puts it back (inferred, no overlap test on a device).
     pub fn close<K: Fake6Kernel>(&mut self, kernel: &mut K) -> Result<(), String> {
         let mut errors = Vec::new();
         // the rules first: they outlive the link
         match kernel.rules6() {
             Ok(rules) => {
-                for r in rules.iter().filter(|r| r.table == FAKE6_TABLE) {
+                let wanted = Fake6Rule::wanted(fake6_rule_priority(&rules), self.core_mark);
+                let ours = |r: &Fake6ListedRule| wanted.matches(r) || self.rule.is_some_and(|own| own.matches(r));
+                for r in rules.iter().filter(|r| ours(r)) {
                     let r = Fake6Rule::of(r);
                     match kernel.rule_del(&r) {
                         Ok(()) => {}
@@ -417,13 +439,20 @@ impl Fake6 {
             }
             Err(e) => errors.push(format!("local.fake6: list IPv6 rules: {e}")),
         }
+        let done = |this: &mut Self, errors: Vec<String>| {
+            join(errors)?;
+            this.index = None;
+            this.rule = None;
+            Ok(())
+        };
+        let Some(own) = self.index else {
+            // nothing of ours left (never created, or closed already)
+            return done(self, errors);
+        };
         let index = match kernel.link_index(FAKE6_IFNAME) {
-            Ok(Some(index)) => index,
-            Ok(None) => {
-                join(errors)?;
-                self.index = None;
-                return Ok(());
-            }
+            Ok(Some(index)) if index == own => index,
+            // gone, or another concord6 (re-created by another runtime): ours went with its link
+            Ok(_) => return done(self, errors),
             Err(e) => {
                 errors.push(format!("local.fake6: find {FAKE6_IFNAME}: {}", text(&e)));
                 return join(errors);
@@ -450,9 +479,7 @@ impl Fake6 {
                 Err(e) => errors.push(format!("local.fake6: delete {FAKE6_IFNAME}: {}", text(&e))),
             }
         }
-        join(errors)?;
-        self.index = None;
-        Ok(())
+        done(self, errors)
     }
 }
 
@@ -561,6 +588,21 @@ pub fn parse_fake6_rule(payload: &[u8]) -> Option<Fake6ListedRule> {
     Some(rule)
 }
 
+/// Problem 13 (bughunt 2027-01-02): the RTM_GETRULE dump request's fixed header, a
+/// `fib_rule_hdr` (12 bytes, FIB_RULE_HDR_LEN) with only the family set, not an `ifinfomsg` (16).
+/// Decision: the kernel reads a rule request as `struct fib_rule_hdr` (uapi fib_rules.h); on a
+/// NETLINK_GET_STRICT_CHK socket `fib_valid_dumprule_req` rejects the 4 extra bytes as "invalid
+/// data after header", on a plain one they are ignored. This file's own rule add / del already
+/// sends a fib_rule_hdr (`fake6_rule_request`). NetProxy dfa0788 has no fake6; its rule dump
+/// (src/netproxyd/internal/worker/network_route_unix.go:36 `handle.RuleList`) goes through
+/// sagernet/netlink `RuleListFiltered`, which sends an ifinfomsg on a non-strict socket, so it
+/// is not followed here (the TC policy dump in routing_netlink.rs keeps the upstream shape).
+pub fn fake6_rule_dump_header() -> [u8; crate::routing::FIB_RULE_HDR_LEN] {
+    let mut h = [0u8; crate::routing::FIB_RULE_HDR_LEN];
+    h[0] = AF_INET6;
+    h
+}
+
 fn fake6_rule_send(msg_type: u16, flags: u16, rule: &Fake6Rule) -> Result<(), NlError> {
     let (h, attrs) = fake6_rule_request(rule);
     let borrowed: Vec<(u16, &[u8])> = attrs.iter().map(|(t, d)| (*t, d.as_slice())).collect();
@@ -659,11 +701,14 @@ impl Fake6Kernel for SysFake6Kernel {
     }
 
     fn rules6(&mut self) -> Result<Vec<Fake6ListedRule>, String> {
-        let mut fixed = [0u8; IFINFOMSG_LEN];
-        fixed[0] = AF_INET6;
-        let messages =
-            core_ebpf_probe::default_iface::execute(RTM_GETRULE, NLM_F_REQUEST | NLM_F_DUMP, &fixed, &[], RTM_NEWRULE)
-                .map_err(|e| e.message)?;
+        let messages = core_ebpf_probe::default_iface::execute(
+            RTM_GETRULE,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            &fake6_rule_dump_header(),
+            &[],
+            RTM_NEWRULE,
+        )
+        .map_err(|e| e.message)?;
         Ok(messages.iter().filter_map(|(_, p)| parse_fake6_rule(p)).collect())
     }
 
