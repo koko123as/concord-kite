@@ -849,3 +849,15 @@ b3 删除的 `src/apk.rs`（只保留图标，应用名不恢复）、`?a=appico
 | `src/apk.rs` `inflate_fixed_and_stored` | 恢复；`image_types` 仍在 `src/api.rs` |
 | "apps: labels from the APKs"、"appicon: zh-CN label (X-App-Label)" | 不恢复（只恢复图标） |
 | 面板 e2e 反向断言 "access: no icons from the APKs…" | 待面板改动（access.tsx 接 ksu://icon → a=appicon → 占位）时改回正向，见 docs/open-questions.md |
+
+## fix/http-api-icons（r12 审查）：HTTP 方法与静态页
+
+决定：按 NetProxy 处理方法。静态页（/cgi-bin/api 以外）只收 GET 与 HEAD（HEAD 与 GET 同头、无正文），其他方法 405 + `Allow: GET, HEAD`；静态页请求带正文（Content-Length > 0）413，chunked 411，非法长度 400，都在读正文前。/cgi-bin/api 只收 GET 与 POST：Host/Origin、token（错 401）之后，其他任何方法（HEAD、PUT、DELETE、PATCH、OPTIONS…）405 + `Allow: GET, POST`，不执行动作（此前 PUT/DELETE/PATCH/OPTIONS 带 token 会按 GET 执行）。回应 HEAD 的任何答复都不带正文。
+参考：NetProxy httpapi/server.go:316-318（面板 GET/HEAD 免 secret）、panel.go:56（http.ServeContent）、server.go:320-324（先验 secret）、:326-329 与 :119-135（不支持的方法 405 + 路由的 Allow）、server_test.go:274。
+
+| 用例 | 原锁定的行为 | 去向 |
+|---|---|---|
+| `src/api.rs` `static_files_get_only_refused_on_the_headers` | 静态页 HEAD 405、`Allow: GET` | HEAD 放行（带正文 413/411）；其他方法 405 + `Allow: GET, HEAD` |
+| `src/api.rs` `head_on_the_api_refused_before_any_action` | 静态页 HEAD 405 | 静态页 HEAD 放行；新增 API 上 PUT/DELETE/PATCH/OPTIONS/TRACE 405 + `Allow: GET, POST`、无 token 先 401 |
+| 无（新增） | — | `src/http.rs` `head_on_static_files_is_get_without_the_body`：HEAD 与 GET 头一致、无正文；API HEAD 405 无正文；静态页 DELETE 405 + `Allow: GET, HEAD`；HEAD 带正文 413 无正文 |
+| 面板 e2e 反向断言 "access: no icons from the APKs…"（上一节待办） | 无 a=appicon 请求 | 改为正向："access: app icons from the APKs (a=appicon: chat PNG, video adaptive WebP)"、"access: app without an icon -> 404 -> placeholder"、"access: a=appicon once per app" |

@@ -283,7 +283,13 @@ fn access(p: &Paths, req: &Request, ini: &Ini) -> Result<String, Response> {
     // route's Allow before any handler runs (server.go:326-329, unmatched :119-135; its test
     // TestHeadNeverEntersResourcesOrEvents, server_test.go:274). Kept as it is (r12 review); the
     // answer to a HEAD carries no body (http.rs).
-    if req.method == "HEAD" {
+    //
+    // r12 interface review A4: every method other than GET and POST the same way (PUT / DELETE /
+    // PATCH / OPTIONS with the token used to run as a GET). NetProxy answers a method its route
+    // does not take 405 with the route's Allow (server.go:119-135, reached for HEAD at :326-329
+    // and for any other unmatched method through its mux); here the one route takes GET, POST.
+    // Checked on the headers (gate), so such a request's body is never read.
+    if req.method != "GET" && req.method != "POST" {
         let mut r = fail("method not allowed", "405 Method Not Allowed");
         r.headers.push(("Allow", "GET, POST".into()));
         return Err(r);
@@ -1571,6 +1577,16 @@ mod tests {
         let r = gate(&p, &req("HEAD", "/cgi-bin/api", &tok)).expect("refused");
         assert_eq!(r.status, "405 Method Not Allowed");
         assert_eq!(handle(&p, &req("HEAD", "/cgi-bin/api", &tok)).status, "405 Method Not Allowed");
+        // r12 A4: any other method than GET / POST with the token: 405 Allow: GET, POST from the
+        // gate and from handle, nothing run (they used to run as a GET)
+        for m in ["PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "get"] {
+            let r = gate(&p, &req(m, "/cgi-bin/api", &tok)).expect("refused");
+            assert_eq!(r.status, "405 Method Not Allowed", "{m}");
+            assert!(r.headers.iter().any(|h| h.0 == "Allow" && h.1 == "GET, POST"), "{m}");
+            assert_eq!(handle(&p, &req(m, "/cgi-bin/api", &tok)).status, "405 Method Not Allowed", "{m}");
+            // without the token: 401 first, as for HEAD
+            assert_eq!(gate(&p, &req(m, "/cgi-bin/api", "wrong")).expect("refused").status, "401 Unauthorized");
+        }
         // GET with the token passes the gate; static files need no token
         assert!(gate(&p, &req("GET", "/cgi-bin/api", &tok)).is_none());
         assert!(gate(&p, &req("GET", "/index.html", "")).is_none());
