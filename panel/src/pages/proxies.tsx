@@ -286,6 +286,16 @@ export function Proxies() {
       /* ignore */
     }
   };
+  // r14 A5R-11: back in the foreground the groups are read again, not trusted from before
+  // (NetProxy PolicyViewModel.kt:135-151 setVisible(true) → retry())
+  useEffect(() => {
+    if (!running) return;
+    const onVis = () => {
+      if (document.visibilityState === 'visible') refreshProxies();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [running]);
   const start = async () => {
     await run('正在启动', () => post('core', { op: 'start' }), runLimitFor('core', { op: 'start' }));
     await refreshStatus();
