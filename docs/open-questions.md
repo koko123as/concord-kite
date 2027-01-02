@@ -588,3 +588,43 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   并删掉 `start_fake6_monitor`（listener 级监视器是同一个 `NetworkUpdateMonitor`，Android 上同样订阅 rule 组，`network_groups(android)`）。
 - 单测：tc `fake6_runtime_tests` `f6_p7_close_leaves_what_is_not_ours`、`f6_p7_close_removes_the_recorded_rule_after_the_priority_moved`、
   `f6b_p13_rule_dump_header_is_a_fib_rule_hdr`；FakeKernel 的 `rule_del` 改为按整条规则（优先级 + 选择器 + 表）删，与内核一致。
+
+## DP-3 / API-4（第十四轮修复）：Wi-Fi 策略的出口判定与失败重试：已定（按 NetProxy）
+
+- DP-3 决定：`wifipolicy::rtnl::pick_uplink` 逐条移植 NetProxy dfa0788 `src/netproxyd/internal/worker/network_route_unix.go:36-88`
+  `ReadActiveNetworkInterface`：两族规则合并按 Priority 稳定排序，逐条试 `fwmark 0x0/0xffff` 默认网络规则的表（:43-54）；
+  表内两族默认路由（dst_len 0）按 Priority（RTA_PRIORITY）稳定排序（:66），跳过无出接口、链路不存在、名称为空、未 up、
+  `tun`/`tuntap`/`wireguard`（IFLA_LINKINFO/IFLA_INFO_KIND）、loopback（:71-84）。kite 额外：排除 concord6（核心的 fake6 dummy）
+  和 `sbt` + 8 位小写十六进制的投递接口（同 core-ebpf probe `is_tc_delivery_interface`；concordd 不依赖该 crate，按同规则在本地实现）；
+  保留原有的 uid range / oif / 保留表过滤与「没有默认网络规则就用 main 表」（NetProxy Linux 分支只看表 254，:48-51），
+  保留只认 unicast 默认路由（blackhole/unreachable 默认路由本就没有可用出接口）。
+  理由：Android 13 起 Wi-Fi 也有 clat，IPv6-only Wi-Fi 的网络表里 IPv4 默认路由出口是 tun 设备 `v4-wlan0`，旧代码取第一条
+  IPv4 默认路由，Wi-Fi 被当成「非 Wi-Fi」（审计 ck33 DP-3）。单测：`uplink_464xlat_wifi_is_wlan0`、
+  `uplink_skips_unusable_links_and_sorts_routes`、`uplink_tables_in_rule_order`、`rtnl_link_and_route_parse`。
+- API-4 决定：`evaluate` 在状态锁 60 秒仍拿不到、或 `mode::switch` 失败时返回「未完成」，策略线程记待判定（`Pending`），
+  事件循环的 poll 改用有限超时到期重试；退避照 NetProxy `worker/worker.go:25-26` 瞬时失败 `workerTransientRetryBase` 1 分钟、
+  `workerTransientRetryMax` 1 小时与 `workerRetryDelay`（:330-350，每次翻倍、封顶）；NetProxy 对 `subscription.busy` /
+  `runtime_sync_failed` 归为瞬时失败按退避重试而不丢弃（:297-330、:365）。重试时即使判定未变也再调一次 `mode::switch`
+  （它只在核心模式与目标不同时动作，幂等）；第一次判定未完成时保留「未知网络按默认模式」的首轮语义直到完成。网络事件 / 设置变化
+  仍立即判定，不等退避。理由：旧代码放弃后要等下一次 netlink 事件，出站模式可能一直错（审计 ck32 API-4）。
+  单测：`retry_backoff_like_netproxy`、`evaluate_retry_settles_and_clears_the_failure_note`。
+
+## B4（r12 bughunt）：Wi-Fi 策略事件合并没有总时长上限：已定（4 秒上限，与 NetProxy 有意不同）
+
+- 问题（推断，r12-bughunt）：`wifipolicy.rs` 线程收到 rtnetlink / nl80211 事件后「读完、再等 800 ms，期间又有事件就继续」，只有连续
+  800 ms 没有事件才判定。事件一直比 800 ms 密（RA / 地址频繁变化、VPN 或热点抖动、扫描时的 MLME 事件）就一直不判定，挂着的
+  重试（retry_at 在合并之后才检查）也一直不跑。
+- 决定：合并窗口从第一条事件起最多 4 秒（`SETTLE_MAX`）；每次等待取 800 ms（`SETTLE_MS`）与窗口剩余时间的较小者，到 4 秒时读完已到
+  的事件就强制判定一次（`settle_wait_ms` / `settle`）。安静 800 ms 仍照旧提前结束。
+- 参考 NetProxy（dfa0788 `src/netproxyd/internal/worker/network.go`，确认）：事件去抖是 1 秒的尾随定时器
+  （`networkDebounceInterval` :15；`scheduleEvaluation` :136-142 每来一条事件就停掉旧定时器、重新计 1 秒；:161-162 事件分支调用它；
+  :163-166 定时器到点才 `startEvaluation`），同样没有总时长上限。所以 NetProxy 没有可照搬的上限逻辑，这里是有意不同（用户定案
+  4 秒上限）。
+- 理由：
+  1. 判定只读路由规则 / 表与 Wi-Fi 状态，多判一次的代价是一次 dump 和（判定变化时）一次模式切换；永远不判定则策略失效、重试不跑，
+     代价更大。
+  2. 4 秒远长于一次连接的事件串（几百毫秒），正常连接时行为不变；上限只在事件持续不断时起作用，此时每 4 秒最多判定一次，不会
+     因事件风暴频繁切换。
+  3. 窗口剩余时间参与等待计算，到点不会多等一个 800 ms。
+- 单测（注入时钟）：`wifipolicy.rs` `settle_waits_for_quiet_but_never_past_its_limit`、`settle_ends_a_burst_that_goes_quiet`、
+  `settle_judges_at_its_limit_while_events_never_stop`（每 250 / 300 / 1 ms 一条事件持续一小时，均在 4 秒判定）。

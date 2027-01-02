@@ -6,6 +6,10 @@
 - 假 IPv6（`IPV6_FAKE=1`）不再把核心自己的 IPv6 出站送进 concord6：假默认路由改放专用表（49350），由一条排在 netd 所有规则之后、兜底 unreachable 之前的 IPv6 规则（Android 上优先级 31999）引入，规则跳过核心的 routing-mark。没有真实 IPv6 时，应用照旧看到可用的 IPv6；核心连 IPv6 节点立即得到「Network is unreachable」，与不开假 IPv6、与 NetProxy 一致，不再超时或报 EPERM。有真实 IPv6 的网络照走真实路由，netd 的各网络表不再被改动；关闭、切网、退出时删掉规则与路由，旧版本留在各网络表里的假路由也会清掉。IPv6 节点需要真实 IPv6 网络。
 - 假 IPv6 不再只在默认网络切换时重算：核心监听网卡、地址、路由（Android 另含策略规则）变化（1 秒去抖）并补回丢失的路由与规则；concord6 被删除或被关掉时自动重建、重新上线并加回假地址，不再一直报 WARN 直到重启。关闭后才到达的网络回调不再动 concord6，重载时不会把旧监听器的程序挂到新建的 concord6 上。
 
+### Wi-Fi 策略
+- 判断实际出口改为与 NetProxy 一致（`worker/network_route_unix.go:36-88`）：默认网络规则按优先级逐条试、表内默认路由（IPv4/IPv6 都看）按 metric 排序，跳过 tun / tuntap / wireguard、未启用、回环接口，另排除 concord6 与 `sbt…` 投递接口。IPv6-only Wi-Fi + 464XLAT 时出口不再被算成 clat 的 `v4-wlan0`（非 Wi-Fi），黑 / 白名单恢复生效。
+- 等状态锁超过 60 秒或切换核心模式失败时，本次判定不再丢弃：记为待判定，1 分钟后重试、每次翻倍、最长 1 小时（NetProxy `worker/worker.go:25-26`、`:297-350`、`:365` 的瞬时失败退避），期间有网络事件或设置变化仍立即判定；重试成功后状态里的失败说明清掉。
+
 ## r11（2027-01-02）
 
 > 模块版本 v0.1.3（versionCode 1001）。本版经 CI 验证（含 build 与模拟器集成测试），尚未真机验证；真机点按清单见 `docs/device-check.md`。
