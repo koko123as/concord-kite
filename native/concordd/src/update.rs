@@ -354,6 +354,8 @@ fn module_steps(lay: &Layout, step: &mut dyn FnMut(&str)) -> Result<String, Stri
     // B1: whether the core ran before the install, read under the lock (customize.sh reads the
     // same with `pidof`; NetProxy customize.sh stop_proxy_if_running :105-106 PROXY_WAS_RUNNING)
     let was_running = fetch::core_running(lay);
+    // r14 A3-1: the panel backend before the install, to tell whether it was restarted
+    let backend_before = crate::web::running(lay);
     step("install");
     let lim = install_limit();
     let r = util::run_limited(c, None, lim);
@@ -378,13 +380,46 @@ fn module_steps(lay: &Layout, step: &mut dyn FnMut(&str)) -> Result<String, Stri
         log(lay, "upgrade", &format!("module install did not finish; {core}"));
         return Err(format!("{what}；{core}"));
     }
+    // r14 A3-2: customize.sh's restore swallows a failed `service start`; whether the core is
+    // back is read here, and a core that ran before and is not running is started once more
+    // under the lock, as after a failed install (NetProxy customize.sh restore_live_service
+    // :115-128 counts the service as restored only once it is ready, else :278
+    // service.restore_failed)
+    if was_running && !fetch::core_running(lay) {
+        step("restore");
+    }
+    let core = recover_core(was_running, &|| fetch::core_running(lay), &mut || start_core(lay, &holder));
     drop(held);
+    // r14 A3-1: whether the backend now serving the panel is the new program
+    let backend = backend_after(backend_before, crate::web::running(lay));
     log(
         lay,
         "upgrade",
-        &format!("module {} -> {} installed and applied (module list updates at reboot)", m.installed, m.latest),
+        &format!(
+            "module {} -> {} installed (module list updates at reboot); {core}; {backend:?}",
+            m.installed, m.latest
+        ),
     );
-    Ok(applied_message(&m.latest))
+    applied_message(&m.latest, was_running, &core, backend)
+}
+
+/// The panel backend after the install, as `applied_message` tells it
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Backend {
+    /// a new process (the install's `web restart`)
+    Restarted,
+    /// the process from before the install still runs: the old program serves the new panel
+    Old,
+    /// no backend runs (it did not run before and WEB_AUTO_START=0, or its start failed)
+    Stopped,
+}
+
+fn backend_after(before: Option<u32>, after: Option<u32>) -> Backend {
+    match after {
+        None => Backend::Stopped,
+        Some(a) if before == Some(a) => Backend::Old,
+        Some(_) => Backend::Restarted,
+    }
 }
 
 /// After a failed or timed-out install: start the core again when it ran before the install and
@@ -443,11 +478,33 @@ fn start_core(lay: &Layout, holder: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What a finished install means on a running system (customize.sh + `concordd install`): the new
-/// programs and panel are in place, the panel backend restarted, the core back as it was before;
-/// the module list shows the new version after the next reboot.
-fn applied_message(latest: &str) -> String {
-    format!("已安装 {latest} 并已生效：面板后台已重启，核心已按升级前的状态恢复；刷新页面以加载新面板（模块列表里的版本号重启手机后更新）")
+/// What a finished install means on a running system (customize.sh + `concordd install`), as it
+/// was read afterwards (r14 A3-1 / A3-2: before, a fixed text said the backend had restarted and
+/// the core was restored whatever happened). Ok when both are as they should be; Err, still
+/// saying the new version is installed, when the core that ran before is not running again or
+/// the old backend still serves the panel. The module list shows the new version after the next
+/// reboot.
+fn applied_message(latest: &str, was_running: bool, core: &str, backend: Backend) -> Result<String, String> {
+    let core_ok = !was_running || core == "核心已恢复运行" || core == "核心仍在运行";
+    let core_text = if !was_running {
+        "核心升级前未运行，保持停止".to_string()
+    } else if core_ok {
+        "核心已恢复运行".to_string()
+    } else {
+        core.to_string()
+    };
+    let head = format!("已安装 {latest}");
+    let tail = "（模块列表里的版本号重启手机后更新）";
+    match backend {
+        Backend::Old => Err(format!(
+            "{head}，但面板后台仍是旧版（没有重启），请重启手机或在终端执行 concordd web restart；{core_text}{tail}"
+        )),
+        _ if !core_ok => Err(format!("{head}，但{core_text}{tail}")),
+        Backend::Stopped => Ok(format!("{head} 并已生效：面板后台没有运行，{core_text}{tail}")),
+        Backend::Restarted => {
+            Ok(format!("{head} 并已生效：面板后台已重启，{core_text}；页面将自动刷新以加载新面板{tail}"))
+        }
+    }
 }
 
 // ------------------------------------------------------------------ the panel's background job
@@ -661,6 +718,32 @@ mod tests {
         let msg =
             recover_core(true, &|| false, &mut || -> Result<(), String> { Err("启动超时（120 秒）".into()) });
         assert!(msg.contains("核心未能恢复") && msg.contains("启动超时（120 秒）"), "{msg}");
+    }
+
+    #[test]
+    fn applied_message_says_how_core_and_backend_are_left() {
+        // r14 A3-1: the backend's pid after the install tells whether it was restarted
+        assert_eq!(backend_after(Some(10), Some(11)), Backend::Restarted);
+        assert_eq!(backend_after(None, Some(11)), Backend::Restarted);
+        assert_eq!(backend_after(Some(10), Some(10)), Backend::Old);
+        assert_eq!(backend_after(Some(10), None), Backend::Stopped);
+        // both as they should be
+        let m = applied_message("v2", true, "核心仍在运行", Backend::Restarted).unwrap();
+        assert!(
+            m.contains("已安装 v2 并已生效") && m.contains("面板后台已重启") && m.contains("核心已恢复运行"),
+            "{m}"
+        );
+        let m = applied_message("v2", false, "核心升级前未运行，保持停止", Backend::Restarted).unwrap();
+        assert!(m.contains("保持停止") && !m.contains("已恢复"), "{m}");
+        // r14 A3-2: the core that ran before did not come back: an error, not "restored"
+        let m = applied_message("v2", true, "核心未能恢复（启动失败：x），请在面板手动启动核心", Backend::Restarted)
+            .unwrap_err();
+        assert!(m.starts_with("已安装 v2，但核心未能恢复") && !m.contains("已恢复运行"), "{m}");
+        // r14 A3-1: the old backend still serves: said, not "restarted"
+        let m = applied_message("v2", false, "核心升级前未运行，保持停止", Backend::Old).unwrap_err();
+        assert!(m.contains("面板后台仍是旧版") && !m.contains("已重启"), "{m}");
+        let m = applied_message("v2", false, "核心升级前未运行，保持停止", Backend::Stopped).unwrap();
+        assert!(m.contains("面板后台没有运行") && !m.contains("已重启"), "{m}");
     }
 
     #[test]

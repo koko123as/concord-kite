@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'preact/hooks';
-import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart, upgradeModule, UPGRADE_WAIT_MS } from '../api';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart, upgradeApplied, upgradeModule, upgradeProgress, type UpgradeJob, UPGRADE_STEPS, UPGRADE_WAIT_MS } from '../api';
 import { refreshStatus, useRunning } from '../data';
 import { back, go } from '../router';
-import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
+import { getState, run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
 import { saveOptions, useOptions, useSettings } from '../settings';
 import { Button, confirmDialog, Empty, inputDialog, ListItem, optionsSheet, Page, Section, Segmented, Spinner, SwitchItem } from '../ui/kit';
 import { MODE_NAMES } from './dashboard';
@@ -432,6 +432,13 @@ async function keep<T>(k: Kept<T>, label: string, fn: () => Promise<T>, limitMs?
   keptL.forEach((l) => l());
 }
 
+// r14 A3-3 / A3-4: the upgrade's step while the panel follows it, and how the last one ended,
+// kept across pages (as keptCheck) and read again from the backend when the page opens
+const upg: { step: string; last: UpgradeJob | null } = { step: '', last: null };
+const upgNotify = () => keptL.forEach((l) => l());
+/** how long a finished job's result is shown when the page opens (a reload after the upgrade) */
+const UPGRADE_RESULT_SECS = 15 * 60;
+
 function UpdatePage() {
   const pending = usePending();
   useKept();
@@ -440,13 +447,54 @@ function UpdatePage() {
   const checking = pending.includes('正在检查更新');
   const check = () => (checking ? Promise.resolve() : keep(keptCheck, '正在检查更新', () => getJson<UpdateCheck>('update', { op: 'check' }), runLimitFor('update', { op: 'check' }, false)));
   const upgrading = pending.includes('正在升级模块');
-  const upgrade = async () => {
-    if (!(await confirmDialog({ title: '升级模块', message: '下载新版模块并安装（核心随模块更新），安装后立即生效：代理会短暂停止，面板后台会重启。', confirmText: '升级' }))) return;
-    const r = await run('正在升级模块', () => upgradeModule(), UPGRADE_WAIT_MS + 30000);
+  // follow = true: a job already running (after a reload, or started in another browser)
+  const follow = async (existing: boolean) => {
+    upg.step = existing ? 'start' : '';
+    upg.last = null;
+    upgNotify();
+    const r = await run(
+      '正在升级模块',
+      () =>
+        upgradeModule(
+          (st) => {
+            upg.step = st;
+            upgNotify();
+          },
+          UPGRADE_WAIT_MS,
+          1500,
+          existing,
+        ),
+      UPGRADE_WAIT_MS + 30000,
+    );
+    upg.step = '';
+    const j = await upgradeProgress().catch(() => null);
+    if (j && j.state !== 'running' && j.state !== 'idle') upg.last = j;
+    upgNotify();
     if (r?.ok) toast(r.message || '完成', 'success');
     refreshStatus();
-    check();
+    // r14 A1-2: the install replaced the panel (run/ui): load it; the new page reads this job's
+    // result again from the backend (A3-3) and shows it
+    if (upgradeApplied(j?.message ?? r?.message)) setTimeout(() => location.reload(), 2500);
+    else check();
   };
+  const upgrade = async () => {
+    if (!(await confirmDialog({ title: '升级模块', message: '下载新版模块并安装（核心随模块更新），安装后立即生效：代理会短暂停止，面板后台会重启，页面随后自动刷新。', confirmText: '升级' }))) return;
+    await follow(false);
+  };
+  useEffect(() => {
+    if (upgrading) return;
+    upgradeProgress()
+      .then((j) => {
+        if (j.state === 'running') follow(true);
+        else if ((j.state === 'ok' || j.state === 'error') && Date.now() / 1000 - (j.finished || 0) < UPGRADE_RESULT_SECS) {
+          upg.last = j;
+          upgNotify();
+        }
+      })
+      .catch(() => {});
+  }, []);
+  const stepText = upgrading ? UPGRADE_STEPS[upg.step] || '正在升级…' : '';
+  const last = !upgrading ? upg.last : null;
   // each row says its own result: a part that failed shows its reason, the other its version; when
   // the whole check failed both rows say so (the reason, from the daemon, is in the bar below)
   const sub = (p?: UpdatePart) => (checking ? '检查中…' : err ? '检查失败（原因见下方）' : partText(p) || (chk ? '没有结果' : '点「检查更新」'));
@@ -457,8 +505,19 @@ function UpdatePage() {
         <Bool k="SUB_AUTO_UPDATE" title="自动更新订阅" sub="按每个配置的更新间隔下载" />
       </Section>
       <Section title="版本" icon="update" footer={CORE_WITH_MODULE} trailing={<Button kind="text" onClick={check} disabled={checking}>{checking ? '检查中…' : failed ? '重试' : '检查更新'}</Button>}>
-        <ListItem title="模块" subtitle={sub(chk?.module || undefined)} trailing={chk?.module?.available ? <Button onClick={upgrade} disabled={upgrading}>升级</Button> : undefined} />
+        <ListItem
+          title="模块"
+          subtitle={stepText || sub(chk?.module || undefined)}
+          trailing={upgrading ? <Spinner size={22} /> : chk?.module?.available ? <Button onClick={upgrade}>升级</Button> : undefined}
+        />
       </Section>
+      {last && (
+        <div class={last.state === 'error' ? 'op-error gap-top' : 'gap-top'} role={last.state === 'error' ? 'alert' : 'status'} data-testid="upgrade-last">
+          <span>
+            上次升级{last.state === 'ok' ? '完成' : '失败'}：{last.message || (last.state === 'ok' ? '完成' : '模块升级失败')}
+          </span>
+        </div>
+      )}
       {err && !checking && (
         <div class="op-error gap-top" role="alert">
           <span>{err}</span>
@@ -497,7 +556,20 @@ function DiagPage() {
   const text = keptDiag.value || '';
   const err = keptDiag.error;
   const running = usePending().includes('正在诊断');
-  const runDiag = () => (running ? Promise.resolve() : keep(keptDiag, '正在诊断', () => postText('diag'), runLimitFor('diag')));
+  // r14 A3-9: an empty answer is said, never a blank page
+  const runDiag = () =>
+    running
+      ? Promise.resolve()
+      : keep(
+          keptDiag,
+          '正在诊断',
+          async () => {
+            const t = await postText('diag');
+            if (!t.trim()) throw new Error('诊断没有输出');
+            return t;
+          },
+          runLimitFor('diag'),
+        );
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(text);
@@ -508,7 +580,7 @@ function DiagPage() {
   };
   return (
     <Page title="诊断" sub actions={text ? [{ icon: 'copy', label: '复制', onClick: copy }] : []}>
-      <Section footer="检查核心、数据面、DNS 和网络连通性（每项有时限，整份报告最多约 1 分钟），结果同时保存在 /sdcard/concord-diag.txt。">
+      <Section footer="检查核心、数据面、DNS 和网络连通性（每项有时限，整份报告最多约 2 分钟），结果同时保存在 /sdcard/concord-diag.txt。">
         <ListItem icon="activity" title={running ? '正在诊断…' : err ? '重新诊断' : '运行诊断'} trailing={running ? <Spinner size={22} /> : undefined} onClick={runDiag} disabled={running} chevron={!running} />
       </Section>
       {err && !running && (
@@ -525,24 +597,32 @@ function DiagPage() {
 }
 
 // ---------------------------------------------------------------- eBPF capability diagnosis
+// r14 A3-6 / A3-7: the report and its error kept at module level (as keptDiag), so leaving the
+// page while it runs keeps the result, and coming back while it runs waits for it instead of
+// starting a second run (which the daemon refuses with 409). A new run clears the old report:
+// its error or its report replaces it, as NetProxy's InboundViewModel.diagnose (manager shared
+// feature/inbound/presentation/InboundViewModel.kt:252-263: one run at a time, its output, the
+// error included, replaces the diagnostic).
+const keptEbpf: Kept<string> = { value: null, error: '' };
+const EBPF_LABEL = '正在检测 eBPF';
+const probeEbpf = () => keep(keptEbpf, EBPF_LABEL, () => ebpfDiagnostics(), runLimitFor('ebpf_diag', {}, false));
+
 function EbpfProbePage() {
-  const [text, setText] = useState('');
-  const [err, setErr] = useState('');
-  const running = usePending().includes('正在检测 eBPF');
-  const probe = async () => {
-    setErr('');
-    const v = await runOr('正在检测 eBPF', () => ebpfDiagnostics(), runLimitFor('ebpf_diag', {}, false));
-    if (v.ok) setText(v.value);
-    else setErr(v.error);
+  useKept();
+  const text = keptEbpf.value || '';
+  const err = keptEbpf.error;
+  const running = usePending().includes(EBPF_LABEL);
+  const probe = () => {
+    if (getState().pending.includes(EBPF_LABEL)) return;
+    keptEbpf.value = null;
+    probeEbpf();
   };
   useEffect(() => {
     probe();
   }, []);
   return (
-    <Page title="eBPF 诊断" sub actions={[{ icon: 'sync', label: '重新检测', onClick: () => !running && probe() }]}>
-      <Section footer={EBPF_PRECHECK_NOTE}>
-        {running && !text && <ListItem title="正在检测…" trailing={<Spinner size={22} />} />}
-      </Section>
+    <Page title="eBPF 诊断" sub actions={[{ icon: 'sync', label: '重新检测', onClick: probe }]}>
+      <Section footer={EBPF_PRECHECK_NOTE}>{running && <ListItem title="正在检测…" trailing={<Spinner size={22} />} />}</Section>
       {err && !running && (
         <div class="op-error gap-top" role="alert">
           <span>eBPF 诊断失败：{err}</span>
@@ -551,7 +631,7 @@ function EbpfProbePage() {
           </button>
         </div>
       )}
-      {text && <pre class="mono diag-text">{text}</pre>}
+      {text && !running && <pre class="mono diag-text">{text}</pre>}
     </Page>
   );
 }
@@ -559,13 +639,29 @@ function EbpfProbePage() {
 function ModuleLogsPage() {
   const [f, setF] = useState<'service' | 'core' | 'web'>('service');
   const [text, setText] = useState<string | null>(null);
+  // r14 A3-8: only the newest read may show its answer (a slow answer for the tab before, or from
+  // before a refresh, is dropped), as NetProxy's LogsViewModel (manager shared
+  // feature/logs/presentation/LogsViewModel.kt:28-52: a revision per read, an older revision's
+  // result is discarded)
+  const rev = useRef(0);
   const load = () => {
+    const r = ++rev.current;
     setText(null);
     getText('logs', { f, n: 500 })
-      .then(setText)
-      .catch((e) => (setText(''), toast(e.message, 'error')));
+      .then((t) => r === rev.current && setText(t))
+      .catch((e) => {
+        if (r !== rev.current) return;
+        setText('');
+        toast(e.message, 'error');
+      });
   };
   useEffect(load, [f]);
+  useEffect(
+    () => () => {
+      rev.current++;
+    },
+    [],
+  );
   return (
     <Page title="模块日志" sub actions={[{ icon: 'sync', label: '刷新', onClick: load }]}>
       <Segmented
@@ -585,7 +681,7 @@ function ModuleLogsPage() {
 function AboutPage() {
   const st = useStore((s) => s.status);
   const running = useRunning();
-  const { s } = useSettings();
+  const { s, get } = useSettings();
   const pending = usePending();
   const coreOp = async (op: 'restart') => {
     const r = await run('正在重启核心', () => post('core', { op }), runLimitFor('core', { op }));
@@ -603,7 +699,25 @@ function AboutPage() {
         <ListItem title="Concord TProxy" subtitle={st?.version || ''} />
         <ListItem title="核心" value={running ? `运行中 · pid ${st?.pid}` : '未运行'} />
         <ListItem title="核心守护" value={st?.watchdog?.startsWith('running') ? '运行中' : '已停止'} />
-        <ListItem title="自动更新" value={st?.updater?.startsWith('running') ? '运行中' : '已停止'} />
+        {/* r14 A3-11: the updater thread runs for either job (updater.rs ACTIVE: SUB_AUTO_UPDATE=1
+            or a bypass-mainland switch on), so one "自动更新：运行中" row read as the subscription
+            switch not working: each job says its own state, the thread's "stopped" stays */}
+        <ListItem
+          title="订阅自动更新"
+          value={!st?.updater?.startsWith('running') ? '已停止' : !s ? '' : get('SUB_AUTO_UPDATE').replace(/"/g, '') === '1' ? '已开启' : '已关闭'}
+        />
+        <ListItem
+          title="国内网段每日刷新"
+          value={
+            !st?.updater?.startsWith('running')
+              ? '已停止'
+              : !s
+                ? ''
+                : ['EBPF_LOCAL_BYPASS_CN', 'EBPF_SHARED_BYPASS_CN'].some((k) => get(k).replace(/"/g, '') === '1')
+                  ? '已开启'
+                  : '已关闭（未开启绕过中国大陆 IP）'
+          }
+        />
       </Section>
       <Section title="操作" icon="terminal">
         <ListItem icon="restart" title={pending.includes('正在重启核心') ? '正在重启核心…' : '重启核心'} disabled={!running || pending.some((p) => ['正在启动', '正在停止', '正在重启核心'].includes(p))} onClick={() => coreOp('restart')} />

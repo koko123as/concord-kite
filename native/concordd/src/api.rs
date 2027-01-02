@@ -2159,11 +2159,30 @@ fn diag(c: &Ctx) -> R {
         return Err(timeout("诊断", Limit::Diag));
     }
     let t = read_text(&c.p.diag_file).unwrap_or_else(|| o.stdout.clone());
-    let mut s = redact(&t, &c.tok);
+    match diag_report(&t, o.code, &o.stderr, &c.tok) {
+        Ok(s) => Ok(text(s)),
+        Err(m) => Err(fail(&m, "500 Internal Server Error")),
+    }
+}
+
+/// The report `service diag` left (its file, else its stdout), tokens redacted. r14 A3-9: a run
+/// that ended without any report (crashed, killed other than by the time limit) is a failure
+/// with the end of its stderr and its exit status, not an empty 200 the panel shows as nothing.
+fn diag_report(report: &str, code: i32, stderr: &str, tok: &str) -> Result<String, String> {
+    let mut s = redact(report, tok);
     while s.ends_with('\n') {
         s.pop();
     }
-    Ok(text(s))
+    if !s.trim().is_empty() {
+        return Ok(s);
+    }
+    let last = redact(stderr.trim_end().lines().last().unwrap_or("").trim(), tok);
+    Err(match (code, last.is_empty()) {
+        (0, true) => "诊断没有输出".into(),
+        (0, false) => format!("诊断没有输出：{last}"),
+        (_, true) => format!("诊断没有输出（退出码 {code}）"),
+        (_, false) => format!("诊断没有输出（退出码 {code}）：{last}"),
+    })
 }
 
 /// a=ebpf_diag (GET): the core's eBPF preflight for the current settings, run by concordd
@@ -2347,6 +2366,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn diag_without_a_report_is_a_failure() {
+        // r14 A3-9: an empty report is not answered as an empty 200
+        assert_eq!(diag_report("line\n\n", 0, "", "tok").unwrap(), "line");
+        assert_eq!(diag_report("a tok b", 1, "", "tok").unwrap(), "a <token> b");
+        assert_eq!(diag_report("", 0, "", "t").unwrap_err(), "诊断没有输出");
+        let e = diag_report("\n", 139, "x\nSegmentation fault tok\n", "tok").unwrap_err();
+        assert!(e.starts_with("诊断没有输出（退出码 139）：Segmentation fault <token>"), "{e}");
+    }
+
+    #[test]
+    fn diag_limit_covers_every_probe_cap() {
+        // r14 A3-5: the report's limit is above the sum of its probes' caps (86 s)
+        assert_eq!(crate::service::DIAG_PROBES_WORST_SECS, 86);
+        if std::env::var_os("CONCORDD_LIMIT_DIAG").is_none() {
+            assert!(Limit::Diag.secs() >= crate::service::DIAG_PROBES_WORST_SECS + 20, "{}", Limit::Diag.secs());
+        }
+    }
 
     fn applied(st: &str, timed_out: bool, phase: &str) -> Applied {
         Applied { state: st.into(), message: "m".into(), timed_out, phase: phase.into() }
