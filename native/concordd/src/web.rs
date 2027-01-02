@@ -33,8 +33,21 @@ fn legacy_guardfile(p: &Paths) -> std::path::PathBuf {
     p.run.join("concordd.guard.pid")
 }
 
+/// The panel's default port (settings.def WEB_PORT)
+pub const PORT_DEFAULT: u16 = 9091;
+
+/// The panel's port from settings.ini (WEB_PORT): 1-65535, else the default. r13 http-review #8:
+/// it was `num as u16`, so 70000 listened on 4464 while the API's Host check wanted :70000 and
+/// refused everything; now the listener (main.rs serve, once at its start) and the Host / Origin
+/// check (api.rs access, http::serving_port) take the same value. As CONTROLLER_PORT
+/// (settings::port_value). NetProxy refuses a listen address without a valid port
+/// (config/config.go:46-49 APIConfig.Validate: netip.ParseAddrPort, port != 0).
+pub fn port_of(ini: &Ini) -> u16 {
+    crate::settings::port_value(&ini.get("WEB_PORT"), PORT_DEFAULT)
+}
+
 pub fn port(p: &Paths) -> u16 {
-    Ini::load(&p.settings_ini()).num("WEB_PORT", 9091) as u16
+    port_of(&Ini::load(&p.settings_ini()))
 }
 
 /// Pid of the running `serve` (the panel / supervisor process).
@@ -158,13 +171,37 @@ pub fn log_err(p: &Paths, msg: &str) {
     eprintln!("{msg}");
 }
 
-/// Random hex token (32 characters) from /dev/urandom.
-pub fn new_token() -> String {
+/// Random hex token (32 characters) from the kernel's generator: getrandom(2), else
+/// /dev/urandom. r13 http-review #9: a failed open or read of /dev/urandom used to be ignored and
+/// the token was 32 '0's; now there is no token at all (Err), and the caller writes none (the API
+/// refuses every request while the token is empty). NetProxy's secrets come from Go's
+/// crypto/rand, which uses getrandom(2) and fails loudly rather than return zeros.
+pub fn new_token() -> Result<String, String> {
     let mut b = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = std::io::Read::read_exact(&mut f, &mut b);
+    random_bytes(&mut b)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+fn random_bytes(b: &mut [u8]) -> Result<(), String> {
+    let mut got = 0;
+    while got < b.len() {
+        let rest = &mut b[got..];
+        let n = unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
+        if n > 0 {
+            got += n as usize;
+            continue;
+        }
+        let e = std::io::Error::last_os_error();
+        if n < 0 && e.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        // no getrandom (an old kernel, a seccomp filter): the device
+        let mut f =
+            std::fs::File::open("/dev/urandom").map_err(|e2| format!("no random source: {e}; /dev/urandom: {e2}"))?;
+        return std::io::Read::read_exact(&mut f, rest)
+            .map_err(|e2| format!("no random source: {e}; /dev/urandom: {e2}"));
     }
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    Ok(())
 }
 
 /// Start the daemon when it is not running; false (the reason logged through `log`) when it
@@ -188,7 +225,12 @@ pub fn ensure(p: &Paths, log: &dyn Fn(&str)) -> bool {
 fn start(p: &Paths) -> i32 {
     use std::os::unix::fs::PermissionsExt;
     if !p.token.exists() {
-        let _ = std::fs::write(&p.token, new_token());
+        match new_token() {
+            Ok(t) => {
+                let _ = std::fs::write(&p.token, t);
+            }
+            Err(e) => log_err(p, &format!("web: cannot make the panel password: {e}")),
+        }
     }
     let _ = std::fs::set_permissions(&p.token, std::fs::Permissions::from_mode(0o600));
     if let Some(pid) = running(p) {
@@ -254,7 +296,7 @@ mod tests {
 
     #[test]
     fn token_is_32_hex() {
-        let t = new_token();
+        let t = new_token().unwrap();
         assert_eq!(t.len(), 32);
         assert!(t.bytes().all(|b| b.is_ascii_hexdigit()));
     }
