@@ -71,6 +71,8 @@ mod tests {
         assert_eq!(m("IPV6_FAKE=0\nEBPF_LOCAL_ENABLED=1\n"), (f.clone(), f.clone()));
         // §261: an empty EBPF_LOCAL_ENABLED takes settings.def's default (1), as gen's eb_spec does
         assert_eq!(m("IPV6_FAKE=1\nEBPF_LOCAL_ENABLED=\n"), (t.clone(), t.clone()));
+        // diag-fake6: without local IPv6 gen refuses local.fake6, so it is not projected either
+        assert_eq!(m("IPV6_FAKE=1\nEBPF_LOCAL_IPV6=0\n"), (t.clone(), f.clone()));
     }
 
     /// The kited-era keys (address, state, dummyLink, tables, nets, fake6Drop, redirected6) had no

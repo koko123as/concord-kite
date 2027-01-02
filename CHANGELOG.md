@@ -1,5 +1,17 @@
 # Changelog
 
+## 未发布
+
+### 面板 / eBPF 诊断
+- 「eBPF 诊断」结论只给三种明确判断：可用 / 可用但有注意事项 / 不可用，不再出现「部分必要检查无法确认，尚不能判断是否可用」。之前每台设备都会出现的那 1 项「未确认」是本版核心诊断命令 `concord tools ebpf status` 没有内置 eBPF 程序对象、整体对象加载必然报「not built into this binary」，并非内核缺能力；现改列为「需启动验证」（程序类型与各辅助函数仍逐项用最小程序实测）。
+- 套接字分配需要的「TC 私有网络命名空间与 veth」由 concordd 实测：读 /proc/config.gz 的 CONFIG_NET_NS / CONFIG_VETH（读不到时看 /proc/self/ns/net）、/proc/self/status 的 CAP_SYS_ADMIN / CAP_NET_ADMIN，缺一项即判「不可用」，读不到才列「需启动验证」并给出自查命令。「没有指定本机出口网卡」「没有配置共享网卡名」改为「说明」，不再算警告。
+- 所有检查项改为中文标题与说明；真正查不到的必要项写明是哪项、系统返回什么、怎么自查。新增「必要检查」统计与「已通过的必要检查」清单。
+- 开启假 IPv6（IPV6_FAKE=1）时诊断报告是否生效（未生效写原因：本机路径关闭、本机 IPv6 关闭）、假地址、IPv6 优先级与 CONFIG_DUMMY；假地址是 ULA（「优先 IPv4」或自定义 ULA）时提示双栈目标按 RFC 6724 走 IPv4，要用 IPv6 请在「IPv6 优先级」选「优先 IPv6」。诊断同时报核心 IPv6 的实际状态。
+- 状态接口 `fake6.projected` 在 EBPF_LOCAL_IPV6=0 时为 false（此时生成配置会报错，假 IPv6 不生效），以前误报 true。
+
+### 面板 / 覆写
+- 「覆写 → 常规 → IPv6」如实显示核心 IPv6：本机或共享 eBPF 路径开启且接管 IPv6 时，核心 IPv6 必然开启，开关显示为开并锁定，副标题注明「已由 eBPF IPv6 接管开启」；`?a=options` 应答新增 `IPV6_EFFECTIVE`、`IPV6_BY_EBPF`（与配置生成同一判断）。以前默认配置下开关显示关，核心实际开着 IPv6。
+
 ## r11（2027-01-02）
 
 > 模块版本 v0.1.3（versionCode 1001）。本版经 CI 验证（含 build 与模拟器集成测试），尚未真机验证；真机点按清单见 `docs/device-check.md`。

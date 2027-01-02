@@ -736,10 +736,8 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
     let prof_mode = crate::mode::norm(base_v.get("mode").and_then(Value::as_str).unwrap_or(""));
     // the core speaks IPv6 when the override asks, or when an enabled eBPF path takes IPv6 to it
     // (EBPF_LOCAL_IPV6 / EBPF_SHARED_IPV6; was IPV6_TPROXY, retired in schema 6)
-    let path_v6 = |en: &str, en_d: &str, v6: &str| setting(&ini, en, en_d) == "1" && setting(&ini, v6, "1") == "1";
-    let ipv6 = opt_get(lay, "IPV6") == "1"
-        || path_v6("EBPF_LOCAL_ENABLED", "1", "EBPF_LOCAL_IPV6")
-        || path_v6("EBPF_SHARED_ENABLED", "0", "EBPF_SHARED_IPV6");
+    // (settings::core_ipv6, shared with the options API's IPV6_EFFECTIVE / IPV6_BY_EBPF)
+    let ipv6 = crate::settings::core_ipv6(&opt_get(lay, "IPV6"), &ini).0;
     let sniff = opt_get(lay, "SNIFFER");
     let p = Params {
         mode: mode.to_string(),
@@ -914,13 +912,14 @@ fn eb_from_settings(lay: &Layout, ini: &Ini, profile_mode: &str) -> R<Value> {
 }
 
 /// B4 (Q11): IPV6_FAKE=1 with the local path off writes no `local.fake6` (ebpf_listener writes local
-/// fields only for an enabled path); say so instead of dropping it silently. Same predicate as the
-/// status API's `fake6.projected` (settings::fake6_projected).
+/// fields only for an enabled path); say so instead of dropping it silently. This is the local-off
+/// half of settings::fake6_not_projected_reason (EBPF_LOCAL_IPV6=0 fails the generation instead).
 pub const FAKE6_NOT_PROJECTED: &str =
     "WARN: 假 IPv6（IPV6_FAKE=1）未生效：本机路径已关闭（EBPF_LOCAL_ENABLED=0），不写 local.fake6";
 
 fn fake6_not_projected_warning(ini: &Ini) -> Option<&'static str> {
-    (crate::settings::gen_value(ini, "IPV6_FAKE") == "1" && !crate::settings::fake6_projected(ini))
+    (crate::settings::gen_value(ini, "IPV6_FAKE") == "1"
+        && crate::settings::gen_value(ini, "EBPF_LOCAL_ENABLED") != "1")
         .then_some(FAKE6_NOT_PROJECTED)
 }
 
