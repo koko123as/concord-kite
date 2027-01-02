@@ -11,6 +11,8 @@ import { Access } from './access';
 import { Logs } from './logs';
 import { Requests, RulesView } from './requests';
 import { Resources } from './resources';
+// (own line, away from the '../api' import above so edits of that line on other branches merge)
+import { applyFailed } from '../api';
 
 // ---------------------------------------------------------------- tools list (FlClash's ToolsView)
 export function Tools() {
@@ -566,7 +568,7 @@ function AboutPage() {
   };
   const apply = async () => {
     const r = await run('正在应用配置', () => post('apply'));
-    if (r?.ok) toast(r.apply?.message || '已应用', r.apply && /^ERROR/.test(r.apply.state) ? 'error' : 'success');
+    if (r?.ok) toast(r.apply?.message || (applyFailed(r.apply) ? '应用失败' : '已应用'), applyFailed(r.apply) ? 'error' : 'success');
     refreshStatus();
   };
   return (

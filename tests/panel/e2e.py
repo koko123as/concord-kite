@@ -858,6 +858,13 @@ def main():
         row("重新生成并应用配置").click()
         check(wait_for(lambda: page.locator(".banner", has_text="热重载").count() > 0), "about: apply (apply)")
         idle()
+        # BUG-2: an apply the core REJECTED (listeners did not start, old profile back) is an error,
+        # not a success (panel api.ts applyFailed; NetProxy host/config.go:325-326)
+        flag("apply.reject")
+        row("重新生成并应用配置").click()
+        check(wait_for(lambda: page.locator(".banner.error", has_text="监听器没有启动").count() > 0), "about: REJECTED apply is an error")
+        idle()
+        flag("apply.reject", False)
         back()
 
         # ------------------------------------------------------------ theme + dark screenshots

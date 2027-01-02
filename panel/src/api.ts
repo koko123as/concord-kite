@@ -308,8 +308,13 @@ export interface UpdateCheck {
   detail?: string;
 }
 
+/** An apply answer that did not leave the new profile in force. concordd's `service apply` answers
+ *  OK | SAVED | REJECTED | ERROR (service.rs apply); only OK (hot reload taken) and SAVED (core not
+ *  running, used at the next start) succeeded. REJECTED (the core took the profile but not its
+ *  listeners, the old one went back) is a failure, as NetProxy treats any apply error
+ *  (host/config.go:325-326 → rollbackConfigApply). BUG-2: it used to count as success. */
 export function applyFailed(a?: ApplyInfo): boolean {
-  return !!a && /^(ERROR|FAIL)/.test(a.state);
+  return !!a && !/^(OK|SAVED)$/.test(a.state);
 }
 
 // ---------------------------------------------------------------- concordd (contract §11 / §12.3)

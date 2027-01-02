@@ -1,7 +1,7 @@
 // settings.ini keys the panel may change (scripts/settings.def "edit" flag) and the core options
 // file (override/options), through the module API.
 import { useEffect, useState } from 'preact/hooks';
-import { getJson, post, type OkResult, type Options, type Settings } from './api';
+import { applyFailed, getJson, post, type OkResult, type Options, type Settings } from './api';
 import { refreshStatus } from './data';
 import { run, toast } from './store';
 
@@ -39,7 +39,7 @@ export async function saveSettings(patch: Record<string, string>): Promise<boole
   refreshStatus();
   if (!r?.ok) return false;
   const msg = resultText(r);
-  const failed = /失败/.test(msg) || (r.apply && /^ERROR/.test(r.apply.state));
+  const failed = /失败/.test(msg) || applyFailed(r.apply);
   toast(msg || (r.changed ? '已保存' : '没有变化'), failed ? 'error' : 'success');
   return true;
 }
@@ -86,7 +86,7 @@ export async function saveOptions(patch: Partial<Options>): Promise<boolean> {
     }
   });
   if (!r?.ok) return false;
-  const failed = r.apply && /^ERROR/.test(r.apply.state);
+  const failed = applyFailed(r.apply);
   toast(r.apply?.message || '已保存', failed ? 'error' : 'success');
   return true;
 }

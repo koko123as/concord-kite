@@ -24,6 +24,7 @@
 - 假 IPv6 开着但本机路径关闭（`IPV6_FAKE=1`、`EBPF_LOCAL_ENABLED=0`）时，生成配置会出一条 WARN 说明 `local.fake6` 未写出（以前静默丢弃）；状态接口 `fake6` 增加 `projected`（生成的配置是否带 `local.fake6`，与生成用同一判断，`EBPF_LOCAL_ENABLED=` 留空按缺省开启计）。
 
 ### 面板
+- 应用配置被核心拒绝（`REJECTED`：核心接受了配置但监听器没起来、已回退）时，保存设置 / 覆写、「重新生成并应用配置」、配置页的应用提示改为失败（红色），不再显示成功；只有 `OK` / `SAVED` 算成功（对齐 NetProxy：任何应用错误都回滚并报错）。
 - 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。
 - 「工具 → 网络 → 本机」去掉「cgroup 接管状态」行：它读状态接口 `localPlane.state`，concordd 自 b3 起不发这个字段，该行从未显示（钩子状态看「eBPF 诊断」；挂载失败时核心监听器启动失败，`service start` 失败，错误卡显示「启动失败」）。
 - 窄屏（360–412px）各页不再横向溢出：长路径 / URL / 节点名 / 错误换行；仪表盘「上次错误」长文本折叠（展开全部 / 复制）；核心未运行且上次错误是监听器故障时错误卡标题为「启动失败」。
