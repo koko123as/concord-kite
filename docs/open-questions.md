@@ -881,3 +881,20 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   spec 变了 / 被删的 listener 再起新的，`ListenerSet::stop` 全关（确认，0002 ext.rs）。改为如实描述，实例校验保留为防御。NetProxy 无对应。
   同一错误前提还出现在上文「问题 7」（fake6 close，「重载时新 listener 先起、旧的后关」），不在本次范围，未改（待另议）。
 - 审查第 5 条（GET /ebpf 与 `sing-box api ebpf` schema 不兼容）：不改，diagnostics.rs H7 已登记为有意偏离（concordd 不消费 GET /ebpf）。
+
+### HTTP 层（fix/r13-http-hardening，2027-01-02，审查：http-review-819ee8f 全 11 条）
+
+NetProxy 参照 dfa07887feae3994c6a1470ec9ed10461689054b（路径相对 `src/netproxyd/internal/`）。
+
+1. **错误 token 排队满时正确 token 也被 503**：已定——先常量时间比对 token，正确的一律放行；错误的才看 HELD：满则立即 503 + Retry-After，不满则 401 延迟 1 s。api() 里第二次 access 因此不会再把已放行的请求翻成 503。参考 `httpapi/server.go:320-324`（错误 secret 立即 401，无上限无等待）。理由：延迟是本项目自己的防猜测措施，不能反过来挡住面板；503 只给错误 token，给猜测者的信息不多于 NetProxy 的立即 401。实现 `api.rs check_token`，单测 `api::tests::right_token_passes_with_the_held_answers_full`。
+2. **全局 32 槽可被未认证连接占满**：已定——总线程上限 64；头阶段最多 32（`HeadSlot`，满时新连接关掉最早仍在头阶段的连接）；静态文件应答最多 24（满回 503）；余下至少 8 个始终留给 API。写超时改为最低速率：前 n 字节须在 5 s + n/32 KiB/s 内写完。参考 `httpapi/server.go:159`（ReadHeaderTimeout 5 s / ReadTimeout 15 s，Go net/http 无连接上限）、`httpapi/apps.go:136` 与 `httpapi/panel.go:55`（固定写截止 15 s / 1 min）。理由：NetProxy 每连接一个 goroutine 不设上限；这里是线程，必须设上限，于是按阶段分开计数并让空闲连接让位。单测 `http::tests::idle_connections_give_way_to_new_ones`、`static_answers_are_capped`、`write_deadline_is_a_minimum_rate`。
+3. **STATE_LOCK 陈旧判定**：已定——pid 为空/不可解析且锁目录 mtime 超过 5 s 视为遗留；pid 不是存活的 concordd（`util::pid_matches`，对 self_exe 与当前可执行文件，僵尸不算）视为遗留；写 pid 失败即删目录并放弃取锁。参考 `service/control.go:381-394`（processMatches）、`host/service_process_unix.go:52`（Z/X 不算存活）、`host/service_lock.go:58-70`（写 pid 失败删锁目录）；NetProxy 另用 flock（`processlock/lock.go:23-65`）由内核在持有者死亡时释放，本项目保留目录锁（脚本与 CLI 认它），改为核对持有者身份。理由：所有持锁者都是 concordd（守护进程、`concordd service`、升级任务、安装器；被升级替换的二进制以 " (deleted)" 名仍匹配）。`wifipolicy::tests::lock_busy_pass_is_lock_busy` 原用 pid 1 充当持锁者，改为以 sleep 拷贝成 bin/concordd 的进程（断言不变）。单测 `util::state_lock_tests::*`。未动：`service.rs take_lock`（CLI 自己的取锁循环，同样只看 /proc/<pid>，审查未列；tests/lock.rs 以 sleep 作持锁者），推断有同类问题，留待后续。
+4. **thread::spawn 失败 panic**：已定——`thread::Builder::spawn`，失败时闭包（含连接与槽位守卫）被丢弃、连接关闭、槽位归还，记一行 stderr（web.log）。NetProxy 无对应（Go 起 goroutine 不会失败），按「丢弃该连接、服务继续」处理。
+5. **成功路径不 linger**：已定——成功应答后同样 shutdown(Write) + 有界排空（64 KiB / 500 ms）。参考 Go net/http closeWriteAndWait（NetProxy 经 `httpapi/server.go:159` 的 http.Server 得到）。单测 `http::tests::answer_survives_bytes_past_the_request`。
+6. **appicon 返回 SVG**：已定——只收位图（`api::bitmap_type`，apk::icon 取图标与 appicon 应答都用它）。参考 `httpapi/apps.go:133`（应用图标只以 image/png 返回）。groupicon 保持原样（SVG + CSP sandbox）。单测 `api::tests::app_icons_are_bitmaps_only`。
+7. **静态路径把 + 当空格**：已定——静态路径用 `http::path_decode`（只解 %XX），查询串仍用表单解码。参考 `httpapi/panel.go:21`（r.URL.Path，Go 按路径规则反转义，+ 不变）。单测 `http::tests::decode`、`static_file_with_a_plus_in_its_name`。
+8. **端口截断 / 端口 80**：已定——`web::port_of`：WEB_PORT 在 1–65535 内取之，否则默认 9091（与 CONTROLLER_PORT 的 settings::port_value 一致）；serve 绑定时记下（`http::serving_port`），access 用同一个值；端口 80 时 Host/Origin 可不带端口。参考 `config/config.go:46-49`（无有效端口拒绝）、`httpapi/server.go:285-287`（80 端口补 ":80" 再比）。与 NetProxy 不同处：非法值不拒绝启动而回落默认值，理由是本项目已有 CONTROLLER_PORT 同样的回落约定，且面板挂掉无人拉起。service.rs 的三处面板地址提示也改用 port_of。单测 `api::tests::host_and_origin_on_the_panel_port`。
+9. **urandom 失败 token 变全 0**：已定——先 getrandom(2)，失败再读 /dev/urandom，都失败返回 Err，调用方不写 token（空 token 时 API 拒绝一切）并记日志。参考 Go crypto/rand（getrandom，失败报错）。单测 `web::tests::token_is_32_hex`。
+10. **JSON 代理项 / 非有限数**：已定——高代理后非低代理的 \uXXXX：高代理出 U+FFFD，回退游标让后一转义按自身解析；超出 f64 范围的数字报错 "number out of range"。参考 Go encoding/json（NetProxy `httpapi/request.go:56` 用它解码：越界数字报错、无效代理对出 U+FFFD 不吞后续）。单测 `json::tests::surrogates_and_out_of_range_numbers`。
+11. **Map 键查重 O(N²)**：已定——键数超过 32 时建 HashMap 索引（重复键保留第一个位置，与线性查找一致；remove/retain 后重建），相等比较忽略索引。NetProxy 无对应（Go map），按「小图线性、大图索引」处理。单测 `json::tests::big_maps_are_indexed`（20 万键）。
+

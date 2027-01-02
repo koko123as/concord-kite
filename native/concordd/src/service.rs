@@ -655,7 +655,7 @@ impl<'a> Svc<'a> {
         if web::running(self.p).is_some() {
             let _ = web::ctl(self.p, "replan");
         }
-        let port = self.port("WEB_PORT", 9091);
+        let port = web::port_of(&self.ini);
         self.log(&format!("running. Panel: http://127.0.0.1:{port}/"));
         0
     }
@@ -1133,7 +1133,7 @@ impl<'a> Svc<'a> {
 
     fn panel(&mut self) -> i32 {
         self.me(&["web", "start"], true);
-        let port = self.port("WEB_PORT", 9091);
+        let port = web::port_of(&self.ini);
         let url = format!("http://127.0.0.1:{port}/#/?token={}", cat(&self.p.token));
         let opened = Command::new("am")
             .args(["start", "-a", "android.intent.action.VIEW", "-d", &url])
@@ -1171,7 +1171,7 @@ impl<'a> Svc<'a> {
         self.say(&s);
         let w = web::status_line(self.p);
         self.say(&w);
-        let port = self.port("WEB_PORT", 9091);
+        let port = web::port_of(&self.ini);
         self.say(&format!("Panel: http://127.0.0.1:{port}/  (sign in: /data/adb/concord/bin/concordd service panel)"));
         0
     }

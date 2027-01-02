@@ -633,7 +633,8 @@ pub fn icon(apk: &Path) -> Option<Vec<u8>> {
             continue;
         }
         if let Some(p) = best_bitmap(&z, &t, v.data, 0) {
-            let b = z.read(&p, ICON_MAX).filter(|b| crate::api::image_type(b).is_some());
+            // bitmaps only (r13 http-review #6: appicon serves no SVG)
+            let b = z.read(&p, ICON_MAX).filter(|b| crate::api::bitmap_type(b).is_some());
             if b.is_some() {
                 return b;
             }

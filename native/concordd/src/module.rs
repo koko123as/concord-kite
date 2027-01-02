@@ -262,16 +262,22 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
 
     // r8: panel password (also the Clash API secret). Random, 0600, never printed here.
     if fs::metadata(&p.token).map(|m| m.len() == 0).unwrap_or(true) {
-        let ok = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&p.token)
-            .and_then(|mut f| f.write_all(crate::web::new_token().as_bytes()))
-            .is_ok();
-        if ok {
-            say(&format!("- Generated the panel password ({})", p.token.display()));
+        // r13 http-review #9: no random source, no password (never a guessable one)
+        match crate::web::new_token() {
+            Ok(t) => {
+                let ok = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&p.token)
+                    .and_then(|mut f| f.write_all(t.as_bytes()))
+                    .is_ok();
+                if ok {
+                    say(&format!("- Generated the panel password ({})", p.token.display()));
+                }
+            }
+            Err(e) => say(&format!("! Could not generate the panel password: {e}")),
         }
     }
     if !p.options().is_file() {

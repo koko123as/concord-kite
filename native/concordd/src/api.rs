@@ -573,32 +573,20 @@ fn static_gate(req: &Request) -> Option<Response> {
 
 /// Ok(token) when the request may use the API
 fn access(p: &Paths, req: &Request, ini: &Ini) -> Result<String, Response> {
-    let port = ini.num("WEB_PORT", 9091);
-    let host = req.header("Host").unwrap_or("");
-    if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
+    // r13 http-review #8: the port serve listens on (fixed when it bound it), or read the way
+    // serve reads it (web::port_of: 1-65535, else the default), never an untruncated WEB_PORT
+    let port = crate::http::serving_port().unwrap_or_else(|| crate::web::port_of(ini));
+    if !host_ok(req.header("Host").unwrap_or(""), port) {
         return Err(fail("bad host", "403 Forbidden"));
     }
     if let Some(o) = req.header("Origin").filter(|o| !o.is_empty()) {
-        if o != format!("http://127.0.0.1:{port}") && o != format!("http://localhost:{port}") {
+        if !origin_ok(o, port) {
             return Err(fail("bad origin", "403 Forbidden"));
         }
     }
     let tok = token(p);
     let given = req.header("X-Token").unwrap_or("");
-    // bughunt2 #8: the held-back wrong-token answers are at their cap: turned away busy before the
-    // token is compared, so a flood gets no quicker verdict on its guesses
-    if crate::http::held_full() {
-        let mut r = fail("忙，请稍后重试", "503 Service Unavailable");
-        r.headers.push(("Retry-After", "1".into()));
-        return Err(r);
-    }
-    if tok.is_empty() || !ct_eq(given.as_bytes(), tok.as_bytes()) {
-        // held back 1 s against guessing; http.rs waits it out after the connection slot is
-        // given back (bughunt2 #8: the sleep here used to hold one of the 32 slots)
-        let mut r = fail("需要密码（token）", "401 Unauthorized");
-        r.delay = WRONG_TOKEN_DELAY;
-        return Err(r);
-    }
+    check_token(&tok, given, crate::http::held_full())?;
     // API-10: HEAD used to run the GET action (an update check, an eBPF probe) and drop the
     // answer. NetProxy's management API does not take HEAD either, and in the same order: Host,
     // then the secret (401 without it, server.go:320-324), then HEAD answered 405 with the
@@ -617,6 +605,44 @@ fn access(p: &Paths, req: &Request, ini: &Ini) -> Result<String, Response> {
         return Err(r);
     }
     Ok(tok)
+}
+
+/// The Host of a panel request: 127.0.0.1 or localhost with the panel's port; on port 80 also
+/// without it, as browsers send it (r13 http-review #8; NetProxy adds the ":80" a Host on port
+/// 80 leaves out before comparing it, httpapi/server.go:285-287)
+fn host_ok(host: &str, port: u16) -> bool {
+    let ok = |h: &str| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}");
+    ok(host) || (port == 80 && (host == "127.0.0.1" || host == "localhost"))
+}
+
+/// An Origin the panel sends: http:// and a Host [`host_ok`] takes (browsers leave :80 out)
+fn origin_ok(origin: &str, port: u16) -> bool {
+    origin.strip_prefix("http://").is_some_and(|h| host_ok(h, port))
+}
+
+/// The token check (r13 http-review #1). The token is compared first, in constant time, and the
+/// right one always passes: the held-back answers at their cap used to turn every request away
+/// with 503 before the token was looked at, so any local app sending ~32 wrong guesses a second
+/// kept the panel itself out (and api() re-running the check after the body was read could
+/// still flip a request the gate had let through to 503). A wrong token is held back 1 s
+/// (http.rs answer_held, outside the connection slots); with MAX_HELD of them already waiting
+/// it gets 503 + Retry-After at once instead of one more held thread. NetProxy answers a wrong
+/// secret 401 at once with no cap or wait (httpapi/server.go:320-324); the wait is this
+/// project's own (bughunt2 #8), and the 503 gives a guesser nothing NetProxy's 401 would not.
+fn check_token(tok: &str, given: &str, held_full: bool) -> Result<(), Response> {
+    if !tok.is_empty() && ct_eq(given.as_bytes(), tok.as_bytes()) {
+        return Ok(());
+    }
+    if held_full {
+        let mut r = fail("忙，请稍后重试", "503 Service Unavailable");
+        r.headers.push(("Retry-After", "1".into()));
+        return Err(r);
+    }
+    // held back 1 s against guessing; http.rs waits it out after the connection slot is given
+    // back (bughunt2 #8: the sleep here used to hold one of the connection slots)
+    let mut r = fail("需要密码（token）", "401 Unauthorized");
+    r.delay = WRONG_TOKEN_DELAY;
+    Err(r)
 }
 
 fn api(p: &Paths, req: &Request) -> R {
@@ -1424,7 +1450,11 @@ fn appicon(c: &Ctx) -> R {
         }
     }
     let data = if nonempty(&f) { fs::read(&f).unwrap_or_default() } else { Vec::new() };
-    let Some(ct) = image_type(&data) else { return Err(fail("no icon", "404 Not Found")) };
+    // r13 http-review #6: bitmaps only. An APK's icon starting with `<svg` used to be served as
+    // image/svg+xml from this origin without groupicon's CSP sandbox, so a crafted app could
+    // have its script run as the panel if the icon was ever opened by itself. NetProxy serves
+    // app icons as image/png only (httpapi/apps.go:133), from a PNG cache its Android side writes.
+    let Some(ct) = bitmap_type(&data) else { return Err(fail("no icon", "404 Not Found")) };
     let mut r = out("200 OK", ct, data);
     r.headers.retain(|h| !(h.0 == "Cache-Control" && h.1 == "no-store"));
     r.headers.push(("Cache-Control", "private, max-age=86400".into()));
@@ -1612,6 +1642,12 @@ pub(crate) fn image_type(b: &[u8]) -> Option<&'static str> {
         let head = String::from_utf8_lossy(&b[..b.len().min(512)]).to_ascii_lowercase();
         head.contains("<svg").then_some("image/svg+xml")
     }
+}
+
+/// [`image_type`] of a bitmap (PNG / WebP / JPEG / GIF / ICO), never SVG: what an app icon may
+/// be (appicon, apk::icon; r13 http-review #6)
+pub(crate) fn bitmap_type(b: &[u8]) -> Option<&'static str> {
+    image_type(b).filter(|t| *t != "image/svg+xml")
 }
 
 fn fnv64(b: &[u8]) -> u64 {
@@ -2032,6 +2068,62 @@ mod tests {
         let r = gate(&p, &hreq("GET", "/cgi-bin/api", &[("X-Token", "t0ken")])).expect("refused");
         assert_eq!((r.status, r.delay), ("403 Forbidden", Duration::ZERO));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn right_token_passes_with_the_held_answers_full() {
+        // r13 http-review #1: with MAX_HELD wrong-token answers waiting, the right token still
+        // passes (the gate and api()'s second check alike); only a wrong one gets 503 at once.
+        // NetProxy: a wrong secret is answered at once (httpapi/server.go:320-324).
+        assert!(check_token("t0ken", "t0ken", true).is_ok());
+        assert!(check_token("t0ken", "t0ken", false).is_ok());
+        let r = check_token("t0ken", "wrong", true).unwrap_err();
+        assert_eq!((r.status, r.delay), ("503 Service Unavailable", Duration::ZERO));
+        assert!(r.headers.iter().any(|h| h.0 == "Retry-After" && h.1 == "1"));
+        let r = check_token("t0ken", "wrong", false).unwrap_err();
+        assert_eq!((r.status, r.delay), ("401 Unauthorized", WRONG_TOKEN_DELAY));
+        // no token file: nothing passes, not even an empty X-Token
+        assert!(check_token("", "", false).is_err());
+    }
+
+    #[test]
+    fn host_and_origin_on_the_panel_port() {
+        // r13 http-review #8: port 80 is sent without ":80" (NetProxy adds it before comparing,
+        // httpapi/server.go:285-287); other ports need theirs
+        assert!(host_ok("127.0.0.1:9091", 9091) && host_ok("localhost:9091", 9091));
+        assert!(!host_ok("127.0.0.1", 9091) && !host_ok("127.0.0.1:9092", 9091) && !host_ok("", 9091));
+        assert!(host_ok("127.0.0.1", 80) && host_ok("localhost", 80) && host_ok("127.0.0.1:80", 80));
+        assert!(!host_ok("evil.example", 80) && !host_ok("127.0.0.1:8080", 80));
+        assert!(origin_ok("http://127.0.0.1", 80) && origin_ok("http://localhost:80", 80));
+        assert!(origin_ok("http://127.0.0.1:9091", 9091) && !origin_ok("https://127.0.0.1:9091", 9091));
+        assert!(!origin_ok("http://127.0.0.1", 9091));
+        // WEB_PORT out of range: the default, in the listener and the check alike (web::port_of)
+        let d = std::env::temp_dir().join(format!("concordd-r13-port-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("run")).unwrap();
+        fs::write(d.join("token"), "t0ken\n").unwrap();
+        let p = Paths { dir: d.clone(), run: d.join("run"), token: d.join("token"), ..Paths::from_env() };
+        for (v, port) in [("70000", 9091), ("0", 9091), ("x", 9091), ("80", 80), ("8080", 8080)] {
+            fs::write(d.join("settings.ini"), format!("WEB_PORT={v}\n")).unwrap();
+            assert_eq!(crate::web::port(&p), port, "{v}");
+            let ok = hreq("GET", "/cgi-bin/api", &[("Host", &format!("127.0.0.1:{port}")), ("X-Token", "t0ken")]);
+            assert!(gate(&p, &ok).is_none(), "{v}");
+        }
+        // on port 80 a Host without the port passes the gate
+        fs::write(d.join("settings.ini"), "WEB_PORT=80\n").unwrap();
+        let r =
+            hreq("GET", "/cgi-bin/api", &[("Host", "127.0.0.1"), ("Origin", "http://127.0.0.1"), ("X-Token", "t0ken")]);
+        assert!(gate(&p, &r).is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn app_icons_are_bitmaps_only() {
+        // r13 http-review #6: an SVG is no app icon (NetProxy serves image/png only,
+        // httpapi/apps.go:133); group icons keep SVG behind their CSP sandbox
+        assert_eq!(bitmap_type(b"<svg xmlns='http://www.w3.org/2000/svg'><script/></svg>"), None);
+        assert_eq!(bitmap_type(b"\x89PNG\r\n\x1a\n"), Some("image/png"));
+        assert_eq!(image_type(b"<svg xmlns="), Some("image/svg+xml"));
     }
 
     fn hreq(m: &str, path: &str, h: &[(&str, &str)]) -> Request {
