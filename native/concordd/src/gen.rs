@@ -118,7 +118,9 @@ fn routing_mark(s: &str) -> f64 {
 }
 
 pub fn opt_get(lay: &Layout, k: &str) -> String {
-    read_text(&lay.options()).and_then(|t| kv_get(&t, k)).unwrap_or_default()
+    // API-5: a check-only generation for a=options reads the candidate options file
+    let f = std::env::var_os(CHECK_OPTIONS_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
+    read_text(&f.unwrap_or_else(|| lay.options())).and_then(|t| kv_get(&t, k)).unwrap_or_default()
 }
 
 fn meta_get(lay: &Layout, id: &str, k: &str) -> String {
@@ -641,6 +643,10 @@ fn is_exec(p: &Path) -> bool {
 /// is written only when missing); the profile itself goes to `out`.
 pub const CHECK_SETTINGS_ENV: &str = "CONCORD_GEN_CHECK_SETTINGS";
 
+/// API-5: the override/options file a check-only generation reads instead (a=options checks the
+/// options as its write would leave them, like settings)
+pub const CHECK_OPTIONS_ENV: &str = "CONCORD_GEN_CHECK_OPTIONS";
+
 pub fn check_settings() -> Option<PathBuf> {
     std::env::var_os(CHECK_SETTINGS_ENV).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
@@ -736,10 +742,8 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
     let prof_mode = crate::mode::norm(base_v.get("mode").and_then(Value::as_str).unwrap_or(""));
     // the core speaks IPv6 when the override asks, or when an enabled eBPF path takes IPv6 to it
     // (EBPF_LOCAL_IPV6 / EBPF_SHARED_IPV6; was IPV6_TPROXY, retired in schema 6)
-    let path_v6 = |en: &str, en_d: &str, v6: &str| setting(&ini, en, en_d) == "1" && setting(&ini, v6, "1") == "1";
-    let ipv6 = opt_get(lay, "IPV6") == "1"
-        || path_v6("EBPF_LOCAL_ENABLED", "1", "EBPF_LOCAL_IPV6")
-        || path_v6("EBPF_SHARED_ENABLED", "0", "EBPF_SHARED_IPV6");
+    // (settings::core_ipv6, shared with the options API's IPV6_EFFECTIVE / IPV6_BY_EBPF)
+    let ipv6 = crate::settings::core_ipv6(&opt_get(lay, "IPV6"), &ini).0;
     let sniff = opt_get(lay, "SNIFFER");
     let p = Params {
         mode: mode.to_string(),
@@ -889,6 +893,15 @@ fn eb_spec(lay: &Layout, ini: &Ini) -> EbSpec {
     }
 }
 
+/// `local.fake6-core-mark`: the mark every core socket carries, the profile's `routing-mark`
+/// (`ROUTING_MARK | 0x20000`, see `routing_mark`). Decision (fix/fake6-core-route): the core's own
+/// outbound IPv6 never takes concord6; NetProxy dfa0788 has no fake6 and its core egress follows
+/// the kernel routes (host/config_validation.go:94-110), so without real IPv6 the core gets
+/// ENETUNREACH there as here. Reason: fake6 is for apps (Q6), not for the core.
+fn fake6_core_mark(routing_mark: u32) -> u32 {
+    routing_mark | 0x20000
+}
+
 /// a mark as settings.def writes it: 0x.. hex, else decimal (32 bits)
 fn hex_or_dec(s: &str) -> Option<u32> {
     let s = s.trim();
@@ -914,13 +927,14 @@ fn eb_from_settings(lay: &Layout, ini: &Ini, profile_mode: &str) -> R<Value> {
 }
 
 /// B4 (Q11): IPV6_FAKE=1 with the local path off writes no `local.fake6` (ebpf_listener writes local
-/// fields only for an enabled path); say so instead of dropping it silently. Same predicate as the
-/// status API's `fake6.projected` (settings::fake6_projected).
+/// fields only for an enabled path); say so instead of dropping it silently. This is the local-off
+/// half of settings::fake6_not_projected_reason (EBPF_LOCAL_IPV6=0 fails the generation instead).
 pub const FAKE6_NOT_PROJECTED: &str =
     "WARN: 假 IPv6（IPV6_FAKE=1）未生效：本机路径已关闭（EBPF_LOCAL_ENABLED=0），不写 local.fake6";
 
 fn fake6_not_projected_warning(ini: &Ini) -> Option<&'static str> {
-    (crate::settings::gen_value(ini, "IPV6_FAKE") == "1" && !crate::settings::fake6_projected(ini))
+    (crate::settings::gen_value(ini, "IPV6_FAKE") == "1"
+        && crate::settings::gen_value(ini, "EBPF_LOCAL_ENABLED") != "1")
         .then_some(FAKE6_NOT_PROJECTED)
 }
 
@@ -1200,6 +1214,9 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
                 return Err("假 IPv6（IPV6_FAKE=1）需要 EBPF_LOCAL_IPV6=1".into());
             }
             local.insert("fake6", Value::str(f6.clone()));
+            // fix/fake6-core-route: the core's socket mark (the profile's routing-mark,
+            // ROUTING_MARK | 0x20000), so concord6's rule skips the core's own IPv6
+            local.insert("fake6-core-mark", Value::Num(f64::from(fake6_core_mark(s.routing_mark))));
         }
         let mut inc: Vec<u32> = Vec::new();
         let mut exc: Vec<u32> = Vec::new();
@@ -1420,6 +1437,8 @@ mod tests {
         assert!(!v.contains(r#""data-plane":"cgroup""#) && !v.contains("cgroup-path"), "{v}");
         assert!(!v.contains("bypass-mark"), "{v}");
         assert!(v.contains(r#""fake6":"fd00:c0c0::1""#), "{v}");
+        // fix/fake6-core-route: the core's mark rides along (default ROUTING_MARK 0x2000000)
+        assert!(v.contains(r#""fake6-core-mark":33685504"#), "{v}");
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -642,14 +642,15 @@ concord 没有 eBPF inbound 类型，本移植用 `InboundKind::TProxy`、名字
 
 ## API_SERVER=cgi 对比步的已知漂移（用户 2026-12-31 定案方案 A）
 
-cgi-r8-fix29 冻结参照的 14 项为已知漂移，不计。`tests/api/cgi-r8-fix29` 冻结在 r8-fix29（`tests/api.rs:5`、`:346`；
+cgi-r8-fix29 冻结参照的 16 项为已知漂移，不计。`tests/api/cgi-r8-fix29` 冻结在 r8-fix29（`tests/api.rs:5`、`:346`；
 release.yml 该步注释），golden 已随 daemon 前进（本文件 `迁移（非删除）` 一段与 `settings-write`/`settings-crlf` 行登记过
 settings* 会多出失败），所以该步按设计只 grep `bench|passed`、不断步；不改测试、不加 pipefail。验收时 cgi 步以失败集合与下列
-14 项相同为准（基线 0d53a9e 与 run 52974864030 均为 passed 68 / failed 14），daemon 步须全绿。
+16 项相同为准（基线 0d53a9e 与 run 52974864030 均为 passed 68 / failed 14；diag-fake6-accuracy 起 `?a=options` 多两个字段 `IPV6_EFFECTIVE` / `IPV6_BY_EBPF`，冻结 CGI 没有，加 `options`、`options-after` 两项，run 53269877621 为 passed 66 / failed 16），daemon 步须全绿。
 
 `auth-localhost`、`auth-origin-ok`、`status`、`settings`、`update-check`、`settings-ebpf-no-path`、
 `settings-ebpf-shared-no-iface`、`settings-ifaces`、`settings-after`、`status-running`、`settings-retired-key`、
-`settings: retired BLOCK_IPV6 not written`、`settings: a retired key runs no helper rules`、`update-module`
+`settings: retired BLOCK_IPV6 not written`、`settings: a retired key runs no helper rules`、`update-module`、
+`options`、`options-after`
 
 ## core-ebpf：重复的 redirect route 移植与 cgroup UDP（wip/feat/r19-cgroup-backend，第二十三轮编码 2）
 
@@ -837,3 +838,89 @@ settings.def 的两张表不改。参考：NetProxy dfa0788 `src/defaults/inboun
 |---|---|---|
 | `tests/daemon.rs`「stop while the core ignores SIGTERM」：supervisor 1 秒后 SIGKILL，`CONCORDD_LIMIT_STOP=4` 内答复 | 同处 | supervisor 的 SIGTERM 宽限改为 NetProxy `serviceStopTimeout` 10 秒（`lifecycle.go:24`），该段经新增的仅测试用 `CONCORDD_STOP_TIMEOUT_MS=1000` 仍为 1 秒，原断言不变；新增断言强杀写入 service.log 与 `run/last_error`（`ErrForcedTermination`） |
 | 无（新增） | `tests/service.rs` 金样之后一段、`src/supervisor.rs` `terminate_*` 单测 | 强杀的 `service stop` 返回 1、`restart` 不再启动、残留核心需强杀时启动失败 |
+
+## diag-fake6-accuracy（2027-01-02）：eBPF 诊断改由 concordd 解读
+
+面板文本与 ok / 422 判定改由 `src/ebpfview.rs` 给出（核心报告仍由 core-ebpf-config `parse_probe_report` 解析，`raw=1` 原样不变），决定见 docs/open-questions.md「eBPF 诊断结论」。
+
+| 原测试 | 现测试 | 变化 |
+|---|---|---|
+| `src/ebpfdiag.rs::ebpf_diag_parse_and_format` | 同名 | 改断言 concordd 文本（结论四选一：可用 / 可用但有注意事项 / 无法确认 / 不可用）；必要项未确认的报告不再是「尚不能判断」，而是「无法确认：… 查不出」，结论行不含「可用」 |
+| `src/ebpfdiag.rs::ebpf_diag_text_unchanged_for_the_stub_report` | 同名 | 期望全文换成新文本（新增「必要检查」统计与已通过清单） |
+| `src/ebpfdiag.rs::probe_report_inconclusive`（NetProxy host/ebpf_test.go:52） | 同名 | 期望与 NetProxy 相同：`ebpf.unsupported`（host/ebpf.go:53-55）；已按 NetProxy 对齐（曾短暂改为通过，审查后撤销） |
+| `src/ebpfdiag.rs::probe_case` | 同名 | 期望内容由 `format_probe_output` 改为 `ebpfview::view` + 核心 IPv6 行 |
+| `src/api.rs::ebpf_diag_answers` | 同名 | 结论文字改为「可用（eBPF 能力预检通过）」；加一段 inconclusive 报告回 422 `ebpf.unsupported`、文本「无法确认：… 查不出」、不含「结论: 可用」 |
+| `tests/api/golden/options*.body` | 同名 | 新增 `IPV6_EFFECTIVE` / `IPV6_BY_EBPF` |
+| `tests/panel/e2e.py`「覆写 / IPv6」 | 同名 | 先断言 eBPF IPv6 强制开启时开关为开且锁定、点击不写；再关掉两路 IPv6 后点开关写 IPV6=1 |
+
+新增：`src/ebpfview.rs` 的 `device_report_is_usable_with_socket_assign`、`socket_assign_tc_items_do_not_change_the_conclusion`、`missing_veth_is_unusable`、`real_required_unknown_says_what_why_and_how`（必要项未确认为「无法确认」且不通过）、`inconclusive_is_not_a_pass_and_never_reads_usable`（passed ⇔ 结论以「可用」开头；核心 inconclusive 未列项、无法解释的命令错误同样不通过）、`fake6_prefer_ipv4_warns`、`fake6_prefer_ipv6_has_no_warning`、`fake6_not_projected_reasons`、`every_core_sentence_and_feature_is_translated`、`core_ipv6_line`、`host_fact_parsers`；`src/settings.rs::core_ipv6_follows_the_ebpf_paths`；`src/fake6.rs::projected_needs_the_local_path` 加 EBPF_LOCAL_IPV6=0 一例。
+
+## fake6-core-route（2027-01-02）：假 IPv6 路由改放专用表、settings 哈希只看设置行
+
+决定见 docs/open-questions.md「F1d」「F1e」「2027-01-02 静态审查（问题 7、13、14）」。
+
+| 原用例 / 期望 | 现用例 / 期望 | 说明 |
+|---|---|---|
+| `tests/entries.sh` tree：`./settings.ini`、`./settings.ini.new`、`./scripts/settings.def` 全文 sha256 | 同处：这三个路径改为 `kv:` + 去掉 `#` 注释行与空行后的 sha256（其它文件仍全文哈希）；`tests/entries/golden.txt` 19 行随之重录（只有这三个路径的哈希列） | settings.ini 的注释取自 settings.def，注释逐字仍由 `tests/settings.rs:24-30`（files/settings.ini 由 settings.def 生成，整文件相等）与 `:252-275`（迁移样本 `tests/settings/*.ini` 迁移后逐字节等于 `*.out`）覆盖；任何键 / 值变化仍改 kv 哈希。本次因 `IPV6_FAKE` 注释改动同步了 6 个 `.out` |
+| `core-ebpf/tc/src/fake6_runtime_tests.rs` 旧设计「假默认路由进各网络表」：`route_add 1020`、`present_tables(..) == [1020]`、切到移动数据时 `route_del 1020` + `route_add 1030`、关闭时 `route_del 1020`、错误文案「add default route to table 1020」、`fake6_route(90, 1020, ..)` 等约 10 处 | 同文件新设计断言：路由只进专用表 `FAKE6_TABLE`（49350），断言从不 `route_add 1020`；`f2b_rule_priority_after_netd`（规则排在 netd 规则之后、兜底 unreachable 之前）、F4 / F5b（`f5b_rule_request_and_decode`）/ F6 / `f9_reconcile_repairs_concord6`；关闭与切网先删规则（`rule_del 31999 …`）再删路由；旧版本留在各网络表里的假路由（`v6(1020, 90)`）被清掉 | 行为有意改变（F1d：核心自己的 IPv6 出站不进 concord6），不是放松 |
+| F8（`f8_system_kernel_in_netns`，特权作业）网络表默认路由 `default via 2001:4860::1 table 1020` | `default dev up0 table 1020`（无网关） | on-link /64 在 main 表，表内网关不可达即 EHOSTUNREACH；断言「真实 IPv6 对核心 / 非核心都优先」不变 |
+| `FakeKernel`（6500aa8）无策略规则，没有 `rule_del` | 新增 `rules6` / `rule_add` / `rule_del`：`rule_del` 只删与请求相等的那一条（优先级、选择器、表，同内核），`fail_rule_del` 可注入 ENOENT / EPERM | 假内核随规则设计扩展，按整条规则删比按优先级删更严 |
+
+## panel-upgrade（2027-01-02）：面板模块升级改后台任务（N-1 / BUG-8 / API-7 / B1）
+
+决定见 docs/open-questions.md「N-1 / BUG-8 / API-7」「B1（r12 bughunt）」。
+
+| 原用例 / 期望 | 现用例 / 期望 | 说明 |
+|---|---|---|
+| 金样 `tests/api/golden/update-module.{meta,body}`：200 `{"ok":true,"message":"模块已是最新（…）"}` | 202 `{"ok":true,"state":"running"}` | `POST ?a=update&op=module` 只启动后台任务；结果改由新接口 `GET ?a=update&op=progress`（读 run/upgrade.json）给出。`update-module` 本在「cgi 对比步的已知漂移」内，数量不变 |
+| `tests/daemon.rs`「module upgrade: the reason with host and curl's message」：同步 500 + `读取 update.json 失败：raw.githubusercontent.com：超时` | 202，`op=progress` 的 `state=="error"` 且 `message` 以同一文案开头 | 信息量等价 |
+| `tests/daemon.rs`「module upgrade: DNS failure in words」：同步 500 + `…域名解析失败` + `Could not resolve host` | 202，`op=progress` 的 `state=="error"`、同一文案开头且含 `Could not resolve host` | 同上 |
+| `tests/panel/e2e.py`「update: module upgrade says a reboot applies it」（横幅「重启手机后生效」） | 「update: module upgrade (background job) says it is applied, no reboot needed」（横幅「并已生效」） | 安装即热生效，只有模块列表的版本号等下次重启 |
+| 无（新增） | `tests/daemon.rs`「module upgrade: a background job (202 at once)」、「a second one while it runs is refused (409)」、N-1 端到端（真实 customize.sh + 假 ksud：持锁者为任务且 ≠ 面板后台、`CONCORD_LOCKED`、后台被重启、MODPATH/files 删除、锁释放）、BUG-8「kite-cn download holds no state lock: apply meanwhile runs at once」；`update::tests::failed_install_restores_a_core_that_ran_before`（B1） | 新接口 409：升级任务进行中再 POST |
+| `?a=kitecn_update`（6500aa8 无 409） | 新增两种 409：另一处正在下载（`kitecn::BUSY`「正在更新 kite-cn 网段，请稍后再试」，立即回）；列表已下载写好但 `LOCK_WAIT` 内拿不到状态锁（「kite-cn 网段已下载，核心正忙，稍后自动重新加载」，重载记在 run/kite-cn-reload.pending，由 updater 或下次按下补做） | 后者实为部分成功（列表已更新），r12 保持 409，面板按失败提示；是否改 200 + pending 见 r12 接口审查 A10，留 r13 |
+
+## concordd：应用事务中强制终止、恢复预算与 options 单位开关（wip/apply-transaction，r12 R1 / R1-3 / N-5 / B2 / A1–A3，review §271）
+
+无删除、无 `#[ignore]`、无改写旧断言；以下均为新增或有意的行为变化（决定见 docs/open-questions.md「R1（r12）」「R1-3（r12）」「N-5」）。
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| 无（新增金样） | `tests/api.rs` `options-bad-v6-multi`、`options-bad-sniffer`，`tests/api/golden/options-bad-{v6-multi,sniffer}.{body,meta}` | A2：`a=options` 的 IPV6 / SNIFFER / SUB_DNS 各自只收空、`0`、`1`；`IPV6=11`、`SNIFFER=10` 由 200 写入改为 400 `{"ok":false,"error":"bad value"}`，不写任何文件（旧 CGI 宽松，推断）。cgi 对比步 run 53292419251 仍为 passed 68 / failed 14，失败集合未变 |
+| 无（新相位） | `run/apply.phase` = `cleanup_failed`；新文件 `run/cleanup_failed`（内容为当时的 boot_id） | R1：事务（apply / rollback / reload / apply 内 restart）里核心被强制终止时写入；同一次开机 `service start` 返回 1、last_error 为「核心在应用配置时被强制终止…请重启设备后重试」；`concordd boot` 换了 boot 才删标记，boot_id 读不到时不删（NetProxy config_transaction.go:363-368）。`tests/service.rs` 金样之后一段（同 boot 拒绝、旧 boot 放行），单测 `util.rs` `cleanup_marker_blocks_its_own_boot_only`。M1（§271）：API 事务恢复的 `service start` 失败且清理时强制终止核心，也写这两个文件，`runtime_error` 为同一句（单测 `api.rs` `recovery_start_killed_is_forced`、`util.rs` `cleanup_marker_is_phase_and_boot`，NetProxy config_transaction.go:390-394）；普通手动 start 失败不写 |
+| 事务恢复把被强杀的核心再 `service start` | `api.rs` `RuntimeFix::Forced` / `forced_undo`，单测 `forced_kill_is_never_started_again` | R1：只还原文件，应答 `restored:true, runtime:"failed"`，`runtime_error` 为上述文案；不 start、不 re-apply |
+| 恢复里的 `service start`（START 120 s）/ 再一整次 apply（APPLY 150 s） | `util.rs` `Limit::Recover` = 90 s，单测 `recover_limit_is_netproxys_rollback_budget`、`recovery_timeout_is_said_with_its_limit` | R1-3：超时应答 `runtime:"failed"`、`runtime_error`「启动超时（90 秒），已终止，未再次启动核心」/「重新应用原设置超时（90 秒）…」。新环境变量 `CONCORDD_LIMIT_RECOVER` 可覆盖（与其他 Limit 同规则） |
+| 面板各 POST 的等待（mode 165 s、profile_add 300 s、kitecn 210 s、script 带 url 270 s、core stop 75 s 等） | `panel/src/api.ts` `BACKEND_WORST_SECS` + 30 s，单测 `api.rs` `panel_waits_at_least_the_daemons_worst_case`、`util.rs` `panel_waits_for_the_apply_and_recover_limits` | B2 / A1 / A3：按守护进程的上限推导（锁 20 s + 各步 Limit），只变长不变短 |
+| 错误卡标题「启动失败」/ 状态「启动失败」 | `dashboard.tsx` `errorTitle` / `stoppedBadge`，`tests/panel/e2e.py` N-5 两段 | N-5：last_error 以「应用/回滚/重载失败，核心已停止：」开头时标题按原因命名、状态为「已停止」；强制终止为「核心已强制终止」。面板 toast 分开显示「设置文件」与「核心运行」 |
+
+## fix/http-api-icons：恢复 apk.rs 与 `?a=appicon`（用户要求恢复应用图标）
+
+b3 删除的 `src/apk.rs`（只保留图标，应用名不恢复）、`?a=appicon`、`run/icons` 缓存与清理恢复；新增按包名去重、最多 2 个并发读 APK，忙时 404 + Retry-After。
+
+| 用例 | 去向 |
+|---|---|
+| `tests/daemon.rs` 反向断言 "appicon: gone (unknown action)" | 改回 "appicon: obfuscated names, xxxhdpi bitmap chosen"、"appicon: adaptive icon -> foreground WebP (sparse table)"、"appicon: framework icon -> 404 (panel placeholder)"、"pm list packages -f once for all icons"、"no pm path per package"、"no-icon cache records the APK's mtime"、"updated APK read again despite the no-icon cache"；新增 "appicon: cached icon served with a day's browser cache"、"appicon: bad package refused" |
+| `tests/api.rs` `appicon-png`、`appicon-webp`、`appicon-none`、`appicon-bad`、`appicon-noapk` 及 golden | 恢复（golden 与 5d41481^ 相同） |
+| `src/apk.rs` `inflate_fixed_and_stored` | 恢复；`image_types` 仍在 `src/api.rs` |
+| "apps: labels from the APKs"、"appicon: zh-CN label (X-App-Label)" | 不恢复（只恢复图标） |
+| 面板 e2e 反向断言 "access: no icons from the APKs…" | 待面板改动（access.tsx 接 ksu://icon → a=appicon → 占位）时改回正向，见 docs/open-questions.md |
+
+## fix/http-api-icons（r12 审查）：HTTP 方法与静态页
+
+决定：按 NetProxy 处理方法。静态页（/cgi-bin/api 以外）只收 GET 与 HEAD（HEAD 与 GET 同头、无正文），其他方法 405 + `Allow: GET, HEAD`；静态页请求带正文（Content-Length > 0）413，chunked 411，非法长度 400，都在读正文前。/cgi-bin/api 只收 GET 与 POST：Host/Origin、token（错 401）之后，其他任何方法（HEAD、PUT、DELETE、PATCH、OPTIONS…）405 + `Allow: GET, POST`，不执行动作（此前 PUT/DELETE/PATCH/OPTIONS 带 token 会按 GET 执行）。回应 HEAD 的任何答复都不带正文。
+参考：NetProxy httpapi/server.go:316-318（面板 GET/HEAD 免 secret）、panel.go:56（http.ServeContent）、server.go:320-324（先验 secret）、:326-329 与 :119-135（不支持的方法 405 + 路由的 Allow）、server_test.go:274。
+
+| 用例 | 原锁定的行为 | 去向 |
+|---|---|---|
+| `src/api.rs` `static_files_get_only_refused_on_the_headers` | 静态页 HEAD 405、`Allow: GET` | HEAD 放行（带正文 413/411）；其他方法 405 + `Allow: GET, HEAD` |
+| `src/api.rs` `head_on_the_api_refused_before_any_action` | 静态页 HEAD 405 | 静态页 HEAD 放行；新增 API 上 PUT/DELETE/PATCH/OPTIONS/TRACE 405 + `Allow: GET, POST`、无 token 先 401 |
+| 无（新增） | — | `src/http.rs` `head_on_static_files_is_get_without_the_body`：HEAD 与 GET 头一致、无正文；API HEAD 405 无正文；静态页 DELETE 405 + `Allow: GET, HEAD`；HEAD 带正文 413 无正文 |
+| 面板 e2e 反向断言 "access: no icons from the APKs…"（上一节待办） | 无 a=appicon 请求 | 改为正向："access: app icons from the APKs (a=appicon: chat PNG, video adaptive WebP)"、"access: app without an icon -> 404 -> placeholder"、"access: a=appicon once per app" |
+
+## r12 接口登记：两种 503（r12 接口审查 A5 / bughunt2 #8）
+
+合并 fix/http-api-icons 后 HTTP 忙时有两种 503，形状不同，均带 `Retry-After: 1`；r12 不统一，面板不自动重试（A5 留 r13）。
+
+| 情形 | 应答 | 位置 |
+|---|---|---|
+| 连接槽（MAX_CONN）占满：请求不读，单独线程回答（至多 MAX_BUSY 个，超出直接关闭） | 503 `text/plain` 正文 `busy\n` | `src/http.rs` `refuse_busy` / `busy_response`（6500aa8 已有 text/plain 503，本批加 Retry-After 与 linger） |
+| API 请求到达时，被延迟的错密码应答已达上限（`http::held_full`）：Host / Origin 之后、比对 token 之前 | 503 JSON `{"ok":false,"error":"忙，请稍后重试"}` | `src/api.rs` access（bughunt2 #8，新增；旧 CGI 与金样无此应答） |

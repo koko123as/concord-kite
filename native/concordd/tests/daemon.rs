@@ -51,6 +51,23 @@ impl Dm {
     fn pid(&self, f: &str) -> String {
         read(self.d.join("run").join(f)).trim().to_string()
     }
+    /// the panel's module upgrade (N-1): POST starts the background job (202), then its progress
+    /// is read until it ends (a read may fail while the install restarts the backend): (POST's
+    /// status, the last progress)
+    fn upgrade(&self, secs: u64) -> (String, String) {
+        let (code, body) = self.api("POST", "a=update&op=module");
+        if code != "202" {
+            return (code, body);
+        }
+        let t0 = Instant::now();
+        loop {
+            sleep(0.3);
+            let (c2, b2) = self.api("GET", "a=update&op=progress");
+            if (c2 == "200" && !b2.contains("\"state\":\"running\"")) || t0.elapsed().as_secs() > secs {
+                return (code, b2);
+            }
+        }
+    }
     fn no_lock(&self) -> bool {
         !self.d.join("run/api.lock").is_dir()
     }
@@ -322,9 +339,10 @@ fn daemon() {
     write(d.join("profiles/pa/meta"), format!("name=A\ninterval=1\nupdated={}\n", now()));
 
     // ---- time limits: nothing a script does can hold a panel request or the state lock forever
-    // (r8-fix32: a hung `toybox nc -u` in diag kept the lock and every panel button busy),
-    // proxy-group icons
+    // (r8-fix32: a hung `toybox nc -u` in diag kept the lock and every panel button busy), app
+    // icons straight from the APK (no BB, no icon cache: common/apk.rs), proxy-group icons
     let apk = t.join("apk");
+    apk::make(&apk);
     mkdirs(t.join("fbin"));
     mkdirs(t.join("www"));
     write(t.join("pk.list"), "com.example.chat 10100 0 /data/user/0/com.example.chat default 3003\ncom.example.video 10101 0 x default 3003\ncom.example.plain 10102 0 x default 3003\n");
@@ -374,6 +392,9 @@ fn daemon() {
         // the supervisor's SIGTERM grace (NetProxy serviceStopTimeout, 10 s) cut to 1 s here
         ("CONCORDD_STOP_TIMEOUT_MS", "1000".into()),
         ("CURL_NO_DOH", "1".into()),
+        // the installer's limit (update.rs install_limit, 300 s) cut to 20 s: shorter than the
+        // 120 s customize.sh's `service stop` waits for a state lock someone else holds (N-1)
+        ("CONCORDD_LIMIT_INSTALL", "20".into()),
     ] {
         m.setenv(k, v);
     }
@@ -384,9 +405,23 @@ fn daemon() {
     }
 
     // a download that never ends: 504 at its limit, the lock is free right after
+    // BUG-8: the download runs without the state lock: a panel action meanwhile is not held up
     let t0 = Instant::now();
-    let (code, body) = m.api("POST", "a=kitecn_update");
+    let (code, body, ac, ams) = std::thread::scope(|sc| {
+        let h = sc.spawn(|| m.api("POST", "a=kitecn_update"));
+        sleep(0.8);
+        let t1 = Instant::now();
+        let (ac, _) = m.api("POST", "a=apply");
+        let ams = elapsed_ms(t1);
+        let (code, body) = h.join().unwrap();
+        (code, body, ac, ams)
+    });
     let ms = elapsed_ms(t0);
+    c.check(
+        ac == "200" && ams < 3000,
+        format!("kite-cn download holds no state lock: apply meanwhile runs at once ({ams} ms)"),
+        format!("apply during the kite-cn download: {ac} in {ams} ms"),
+    );
     c.check(code == "504", "hung kitecn_update: 504", format!("{code} {body}"));
     c.check(
         ms < 7000,
@@ -514,11 +549,80 @@ fn daemon() {
     rm(t.join("stop.hang"));
     m.b(&["ctl", "core-stop"]);
 
-    // app icons from the APKs are gone (apk.rs deleted: NetProxy has no APK icon reader); the panel
-    // shows its placeholder
+    // app icons: no BB in the environment, no cached icons, a fake pm and real (test) APKs
+    // (apk.rs restored in fix/http-api-icons for managers without ksu://icon, MIGRATION.md)
     let body_bytes = || std::fs::read(t.join("body")).unwrap_or_default();
+    let exp = |n: &str| std::fs::read(apk.join("expect").join(n)).unwrap_or_default();
     let (code, _) = m.api("GET", "a=appicon&p=com.example.chat");
-    c.check(code == "404", "appicon: gone (unknown action)", format!("appicon: {code}"));
+    c.check(
+        code == "200" && body_bytes() == exp("chat.icon"),
+        "appicon: obfuscated names, xxxhdpi bitmap chosen",
+        format!("appicon chat: {code}"),
+    );
+    let (code, _) = m.api("GET", "a=appicon&p=com.example.video");
+    c.check(
+        code == "200" && body_bytes() == exp("video.icon"),
+        "appicon: adaptive icon -> foreground WebP (sparse table)",
+        format!("appicon video: {code}"),
+    );
+    let (code, _) = m.api("GET", "a=appicon&p=com.example.plain");
+    c.check(code == "404", "appicon: framework icon -> 404 (panel placeholder)", format!("appicon plain: {code}"));
+    let pmc = t.join("pm.calls");
+    let n = count(&pmc, "list packages -f");
+    c.check(n == 1, "pm list packages -f once for all icons", format!("pm list -f ran {n} times"));
+    c.check(!file_grep(&pmc, "pm path"), "no pm path per package", "pm path per package");
+    let none = read(d.join("run/icons/com.example.plain.png.none"));
+    c.check(
+        none.contains(&mtime(apk.join("plain.apk")).to_string()),
+        "no-icon cache records the APK's mtime",
+        format!(".none content: {none}"),
+    );
+    let h = m.headers("a=appicon&p=com.example.chat").to_ascii_lowercase();
+    c.check(
+        h.lines().any(|l| l.starts_with("content-type: image/png"))
+            && h.lines().any(|l| l.starts_with("cache-control: private, max-age=86400")),
+        "appicon: cached icon served with a day's browser cache",
+        format!("appicon headers: {h}"),
+    );
+    // an app update (new APK mtime) is read again
+    copy(apk.join("chat.apk"), apk.join("plain.apk"));
+    set_mtime(apk.join("plain.apk"), 1893456000); // 2030-01-01
+    let (code, _) = m.api("GET", "a=appicon&p=com.example.plain");
+    c.check(code == "200", "updated APK read again despite the no-icon cache", format!("after update: {code}"));
+    let (code, _) = m.api("GET", "a=appicon&p=../x");
+    c.check(code == "400", "appicon: bad package refused", format!("appicon ../x: {code}"));
+
+    // HTTP hardening (API-1 / API-8 / API-10, NetProxy httpapi/server.go:159, :321-328)
+    let curl = |args: &[&str]| {
+        run(Command::new("curl")
+            .args(["-s", "-m", "20", "-o", "/dev/null", "-w", "%{http_code}"])
+            .args(args)
+            .arg(format!("http://127.0.0.1:{}/cgi-bin/api?a=rules&id=pa", m.wp)))
+        .out
+    };
+    let rules_before = read(d.join("profiles/pa/rules"));
+    let code = curl(&["-X", "POST", "-H", "X-Token: tok", "-H", "Transfer-Encoding: chunked", "--data-binary", "X"]);
+    c.check(
+        code == "411" && read(d.join("profiles/pa/rules")) == rules_before,
+        "http: chunked POST refused (411), rules kept",
+        format!("chunked POST: {code}"),
+    );
+    let code = curl(&["-I", "-H", "X-Token: tok"]);
+    c.check(code == "405", "http: HEAD on the API refused (405), nothing run", format!("HEAD: {code}"));
+    // a 16 MiB Content-Length without the token: refused on the headers, no body waited for
+    let t0 = Instant::now();
+    let o = run(Command::new("python3").arg("-c").arg(
+        "import socket,sys; s=socket.create_connection(('127.0.0.1',int(sys.argv[1])),10); s.settimeout(10); \
+         s.sendall(b'POST /cgi-bin/api?a=rules&id=pa HTTP/1.1\\r\\nHost: 127.0.0.1:'+sys.argv[1].encode()+b'\\r\\nContent-Length: 16777216\\r\\n\\r\\n'); \
+         print(s.recv(64).decode(errors='replace').split('\\r\\n')[0])",
+    )
+    .arg(m.wp.to_string()));
+    let ms = elapsed_ms(t0);
+    c.check(
+        o.out.contains(" 401") && ms < 8000,
+        format!("http: big Content-Length without token answered 401 from the headers ({ms} ms)"),
+        format!("big body no token: {:?} in {ms} ms", o.out),
+    );
 
     // proxy-group icons: fetched once, cached, same origin; failures remembered, bad URLs refused
     let www = t.join("www");
@@ -618,17 +722,21 @@ fn daemon() {
     );
     c.has(&slog, "upgrade: check failed: module", "update check failure in service.log");
     c.check(!file_grep(&cc, "--doh-url"), "update check: CURL_NO_DOH honoured", "CURL_NO_DOH ignored");
-    let (code, body) = m.api("POST", "a=update&op=module");
+    let (code, body) = m.upgrade(30);
     c.check(
-        code == "500" && body.contains("\"error\":\"读取 update.json 失败：raw.githubusercontent.com：超时"),
+        code == "202"
+            && json_ok(
+                &body,
+                r#"assert j["state"]=="error" and j["message"].startswith("读取 update.json 失败：raw.githubusercontent.com：超时"), j"#,
+            ),
         "module upgrade: the reason with host and curl's message",
         format!("module upgrade: {code} {body}"),
     );
     write(t.join("gh.mode"), "dns\n");
-    let (code, body) = m.api("POST", "a=update&op=module");
+    let (code, body) = m.upgrade(30);
     c.check(
-        code == "500"
-            && body.contains("\"error\":\"读取 update.json 失败：raw.githubusercontent.com：域名解析失败")
+        code == "202"
+            && json_ok(&body, r#"assert j["state"]=="error" and j["message"].startswith("读取 update.json 失败：raw.githubusercontent.com：域名解析失败"), j"#)
             && body.contains("Could not resolve host"),
         "module upgrade: DNS failure in words",
         format!("module upgrade dns: {code} {body}"),
@@ -643,6 +751,112 @@ fn daemon() {
     );
     let (code, _) = m.api("POST", "a=update&op=core");
     c.check(code == "400", "core upgrade: gone (bad op)", format!("op=core: {code}"));
+
+    // N-1: the upgrade through the root manager's installer with the repository's customize.sh
+    // (device paths pointed at this test's): its `service stop` is the real concordd's, which takes
+    // the state lock itself (the job holds none; before, the backend held it while the installer
+    // ran, the stop waited its 120 s for it and the installer was killed at its limit, here 20 s).
+    // The new module's concordd stands in for `concordd install` (records its call, runs the
+    // installed concordd's `web restart` as install does, removes MODPATH/files): the backend
+    // is restarted under the job, whose result the new backend still answers (run/upgrade.json).
+    m.b(&["ctl", "core-stop"]);
+    rm(d.join("run/concord.pid"));
+    rm(d.join("bin/concordd"));
+    std::os::unix::fs::symlink(concordd(), d.join("bin/concordd")).unwrap();
+    let cz = read(repo.join("customize.sh")).replace("/data/adb/concord", &d.display().to_string());
+    write(t.join("customize.sh"), cz);
+    let inst = format!(
+        "#!/bin/sh\necho \"install $*\" >> {ts}/install.calls\n\"{}\" web restart >/dev/null 2>&1\nrm -rf \"$2/files\"\n",
+        d.join("bin/concordd").display()
+    );
+    let mzip = apk::zip_with(
+        &[
+            ("module.prop", b"id=concord_tproxy\nversion=v2\nversionCode=100\n".to_vec()),
+            ("files/bin/concordd", inst.into_bytes()),
+        ],
+        |_| true,
+    );
+    mkdirs(t.join("gh"));
+    write(t.join("gh/m.zip.sha256"), format!("{}  m.zip\n", sha256_hex(&mzip)));
+    write(t.join("gh/m.zip"), mzip);
+    // the root manager's installer (ksud module install ZIP): the zip extracted to MODPATH (0644),
+    // util_functions' ui_print / abort / set_perm, customize.sh sourced with BOOTMODE=true; a 2 s
+    // pause first so a second request meets the running job
+    write(
+        t.join("fbin/ksud"),
+        format!(
+            "#!/bin/sh\n[ \"$1 $2\" = \"module install\" ] || exit 2\necho \"ksud $1 $2\" >> {ts}/install.calls\n/bin/sleep 2\n\
+             L=$(cat {ts}/data/run/api.lock/pid 2>/dev/null)\n\
+             echo \"lock ${{L:-none}} env ${{CONCORD_LOCKED:-none}} cmd $(tr '\\0' ' ' < /proc/$L/cmdline 2>/dev/null)\" >> {ts}/install.calls\n\
+             M={ts}/modpath; rm -rf \"$M\"; mkdir -p \"$M\"\n\
+             python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \"$3\" \"$M\" || exit 1\n\
+             ui_print() {{ echo \"$1\"; }}\nabort() {{ echo \"$1\"; exit 1; }}\nset_perm() {{ chmod \"$4\" \"$1\"; }}\n\
+             MODPATH=$M; BOOTMODE=true; ARCH=arm64\n. {ts}/customize.sh\n"
+        ),
+    );
+    chmod(t.join("fbin/ksud"), 0o755);
+    let dpid = m.pid("concordd.pid");
+    let (code, body) = m.api("POST", "a=update&op=module");
+    c.check(
+        code == "202" && body == r#"{"ok":true,"state":"running"}"#,
+        "module upgrade: a background job (202 at once)",
+        format!("upgrade start: {code} {body}"),
+    );
+    let (code, _) = m.api("POST", "a=update&op=module");
+    c.check(
+        code == "409",
+        "module upgrade: a second one while it runs is refused (409)",
+        format!("second upgrade: {code}"),
+    );
+    let t0 = Instant::now();
+    let mut last = String::new();
+    while t0.elapsed().as_secs() < 60 {
+        sleep(0.3);
+        let (c2, b2) = m.api("GET", "a=update&op=progress");
+        if c2 == "200" && !b2.contains("\"state\":\"running\"") {
+            last = b2;
+            break;
+        }
+    }
+    c.check(
+        json_ok(&last, r#"assert j["state"]=="ok" and j["step"]=="done" and "已安装 v2 并已生效" in j["message"] and "重启手机后生效" not in j["message"], j"#),
+        format!("module upgrade: installed through customize.sh in {} s, applied", t0.elapsed().as_secs()),
+        format!("upgrade result: {last} (install: {}; service.log: {:?})", read(t.join("install.calls")), read(&slog).lines().rev().take(8).collect::<Vec<_>>()),
+    );
+    let ic = read(t.join("install.calls"));
+    c.check(
+        ic.contains("ksud module install") && ic.contains(&format!("install {} true", t.join("modpath").display())),
+        "module upgrade: the installer ran customize.sh, which ran the new concordd install",
+        format!("install calls: {ic}"),
+    );
+    // 问题 3: the installer runs under the state lock, held by the job itself (not the backend,
+    // which the install restarts) and handed down with CONCORD_LOCKED, so nothing starts between
+    // customize.sh's stop and start and its own stop / start do not wait for it (N-1)
+    let lk = ic.lines().find(|l| l.starts_with("lock ")).unwrap_or("");
+    let w: Vec<&str> = lk.split_whitespace().collect();
+    c.check(
+        w.len() > 4 && w[1] != "none" && w[1] == w[3] && w[1] != dpid && lk.contains("update module-job"),
+        "module upgrade: the installer runs under the state lock held by the job (CONCORD_LOCKED)",
+        format!("lock during install: {lk:?}"),
+    );
+    c.has(
+        &slog,
+        "concordd service stop: by panel:update module",
+        "module upgrade: customize.sh stopped the installed version (its service stop took the lock)",
+    );
+    let np = m.pid("concordd.pid");
+    c.check(
+        !np.is_empty() && np != dpid,
+        "module upgrade: the backend was restarted by the install",
+        format!("daemon pid {dpid} -> {np}"),
+    );
+    c.check(
+        !t.join("modpath/files").exists(),
+        "module upgrade: MODPATH/files removed (install done)",
+        "modpath files left",
+    );
+    c.check(m.no_lock(), "lock released after the upgrade", "lock left after the upgrade");
+    rm(d.join("bin/concordd"));
 
     // the exit address lookup (a=exitip, exitip.rs) is gone: NetProxy has none
     let (code, _) = m.api("GET", "a=exitip");

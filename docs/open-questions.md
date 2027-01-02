@@ -494,3 +494,317 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   FAKE6_PREFER=ipv4 下本就走 IPv4」；改 settings.def 要同步 `tests/entries/golden.txt` 的 settings.def 哈希（含 tests/entries.sh
   set_ini 派生行），单独一个小提交、跑含 build 的 run。面板「虚拟 IPv6」说明如有同样措辞一并改（待查）。
 - 不改代码，无新单测。
+
+## F1d（r11 真机跟进）：核心自己连 IPv6 节点走进 concord6 假路由：已定（核心出站不走 concord6，专用表 + 规则）
+
+- 现象（确认，按代码；ck33 调查）：fake6 原先在每个无真实 IPv6 的网络表里加
+  `default dev concord6 src <fake6> metric 4096`。核心出站套接字只打 routing-mark（ROUTING_MARK|0x20000 = 0x2020000，
+  低 16 位 netId = 0），走 netd 默认网络规则（Android 13 RULE_PRIORITY_DEFAULT_NETWORK 31000）进默认网络的表，
+  命中 concord6 默认路由；concord6 上的 local egress 程序对核心自身套接字放行，包进 dummy 被丢。结果是开了假 IPv6 后
+  IPv6 节点超时 / 报 EPERM（EPERM 来源推断在主机侧出站过滤），不开时是内核立即 ENETUNREACH。F1c 只讨论了应用放行的 IPv6。
+- 决定：核心自身的出站一律不走 concord6。假默认路由改放专用表 `FAKE6_TABLE`（0xc0c6），加 IPv6 规则
+  `not fwmark <核心 mark>/<核心 mark> lookup FAKE6_TABLE`，优先级 = 最后一条（优先级数值最大的）非 fake6 `unreachable`
+  规则 − 1（netd 兜底 32000 → 31999），没有则 32768（main 32766、default 32767 之后）；核心 mark 由 concordd 投影为
+  listener `local.fake6-core-mark`（= profile 的 routing-mark）。关闭时先删规则（链路已不在也删），再删路由与链路；
+  切网 / 重启时旧版本留在各网络表里的 concord6 默认路由一并删掉，优先级或 mark 不对的旧规则换成新的。
+- NetProxy 引用（确认）：NetProxy dfa0788 没有 fake6（`src/` 下无 fake6；ext/src/fake6.rs:6 记录），eBPF 模式下核心出站
+  完全按内核路由走（host/config_validation.go:94-110 只在 TUN 时要求 auto_detect_interface / default_interface），v6-less
+  网络上核心连 IPv6 就是 ENETUNREACH 快速失败。
+- netd 规则优先级（确认：android.googlesource.com platform/system/netd android13-release server/RouteController.h）：
+  VPN_OVERRIDE_SYSTEM 10000、VPN_OVERRIDE_OIF 11000、VPN_OUTPUT_TO_LOCAL 12000、SECURE_VPN 13000、PROHIBIT_NON_VPN 14000、
+  UID_EXPLICIT_NETWORK 15000、EXPLICIT_NETWORK 16000、OUTPUT_INTERFACE 17000、LEGACY_SYSTEM 18000、LEGACY_NETWORK 19000、
+  LOCAL_NETWORK 20000、TETHERING 21000、UID_IMPLICIT_NETWORK 22000、IMPLICIT_NETWORK 23000、
+  BYPASSABLE_VPN_NO_LOCAL_EXCLUSION 24000、UID_LOCAL_ROUTES 25000、LOCAL_ROUTES 26000、BYPASSABLE_VPN_LOCAL_EXCLUSION 27000、
+  VPN_FALLTHROUGH 28000、UID_DEFAULT_NETWORK 29000、UID_DEFAULT_UNREACHABLE 30000、DEFAULT_NETWORK 31000、UNREACHABLE 32000。
+  31999 排在全部 VPN / explicit / local / tethering / 默认网络规则之后，所以：有真实 IPv6 的网络（任一规则查到的表有 IPv6
+  路由）照旧走真实路由；没有时应用落到专用表（同以前）；显式绑定某网络的应用套接字查不到路由时同样落到专用表（以前是该网络
+  表里的假路由，行为相同）；UID_DEFAULT_UNREACHABLE（30000，unreachable 类型）先命中的 uid 不变。
+- 理由：
+  1. fake6 是 kite 唯一扩展（Q6），作用对象是「应用看到可用的 IPv6」，不是核心；让核心回到与 NetProxy 一致是扩展不改上游语义的
+     最小做法。BPF 不动（符合 Q6），只改内核路由层。
+  2. 规则不能同时写 `iif lo`：FIB_RULE_INVERT 取反的是整条规则的全部条件（内核 fib_rules.c fib_rule_match 末尾
+     `(rule->flags & FIB_RULE_INVERT) ? !ret : ret`，推断按 v5.15 源码），`not iif lo fwmark` 会变成「非本机或未标记」。
+     所以转发流量（网络共享）无 IPv6 时也落到专用表；以前网络共享规则查上游网络表，那里同样有假路由，行为基本不变（推断）。
+  3. mask 用核心 mark 本身（含 0x20000 protect 位），只有同时带 ROUTING_MARK 位与 protect 位的套接字被排除；只带 protect
+     位的 VPN / 系统套接字照旧能用假 IPv6。第三方 VPN 不支持 IPv6 时 Android 在其表里加 `unreachable ::/0`（Vpn.java，推断），
+     在 13000 就命中，不会到 31999（以前旧实现可能把假路由加进 VPN 的表，现已不会）。
+  4. 备选 `not uidrange 0-0`（不用改配置）会把所有 root 进程和转发流量（flowi uid 0）都排除，不采用；在 ext SocketHook 里拒绝
+     AF_INET6 出站拿不到目的地址、会误伤双栈 UDP 与局域网 ULA，不采用。
+- 单测：`core_ebpf_tc::fake6_runtime_tests` F2b（优先级：netd 布局 31999、只有 uid unreachable 时 29999、纯 Linux 32768、
+  fake6 自己的规则不参与、规则匹配）、F4（路由只进专用表、切网不动、旧表路由与错位规则被替换、无 mark 时不带条件、纯 Linux
+  32768、错误汇总）、F5 / F5b（路由与规则请求、dump 解码）、F6（先删规则、链路已删也删规则、失败保留状态）、F8（特权 netns：
+  未标记查询走 concord6、核心 mark 查询 unreachable、加 netd 式 32000 unreachable 后规则移到 31999、真实 IPv6 优先、关闭删规则）；
+  config `inbound.rs fake6_rules`（`fake6-core-mark` 十六进制 / 数字、缺 fake6、为 0）；concordd `gen.rs`
+  `gen_device_socket_assign_settings_never_reach_cgroup`（默认 33685504）与 tests/gen 金样 `ebpf-settings`（67239936）。
+- 附带：`settings.def` IPV6_FAKE 注释改为新行为（核心 IPv6 不走假路由、IPv6 节点需要真实 IPv6、放行的应用 IPv6 超时），同步
+  `files/settings.ini`、tests/settings/*.out 与 tests/entries 金样哈希；面板「虚拟 IPv6」说明加「IPv6 节点需要真实 IPv6 网络」。
+  FAKE6_PREFER 只决定假地址，与核心能否连 IPv6 节点无关（调查结论 4，推断）。
+
+## F1e（ck33 数据面审计 DP-2 / DP-4 / DP-5）：fake6 的重算时机、关闭后回调、concord6 丢失：已定
+
+- 现象（确认，按代码；ck33 数据面审计）：DP-2 fake6 只在协调切网回调里重算，默认接口不变时（netd 重建网络表、
+  RA 变化、concord6 被删/被 down）不会补；DP-4 回调不检查是否已关闭，关闭与回调并发时可能把旧后端的 egress 程序挂到重载后新建的
+  concord6 上；DP-5 reconcile 只用启动时的 ifindex，concord6 丢失后每次只报 WARN、永不恢复。
+- 决定：
+  1. DP-2：Fake6Resource 自带一个 `core_ebpf_tc::rtnl_monitor::NetworkUpdateMonitor`（与 TC 接口循环同一个 sing-tun 移植，
+     link/addr/route，Android 另加 rule 组，1 秒去抖），每次更新调用同一个重算；创建/启动失败只 WARN，协调切网回调照旧。
+     自己加删路由/规则/链路会再触发一次，那次重算无事可做（present==wanted、链路健康），不会循环。
+  2. DP-4：Fake6State 加 `closed`，close 一开始置位；回调拿锁后先判 closed 直接返回；close 后 attachment 已清空时同时释放旧
+     backend（egress = None）。Resource::close 先注销订阅与监视器回调并 join 监视器线程（在 state 锁外），再锁 state 关闭。
+  3. DP-5：`Fake6::reconcile` 先读链路与地址，`link_needs_ensure`（不存在 / ifindex 变了 / 没 up / 假地址不在）为真就重跑
+     `ensure_link`，再按新 ifindex 补路由与规则；egress 的 refresh 已按 ifindex 变化重挂。已关闭（index=None）时不重建。
+- 引用：NetProxy dfa0788 没有 fake6（无对照）；重算触发照 sing-tun @6aa3075 monitor_linux.go（`NetworkUpdateMonitor`，
+  loopUpdate 1 秒）与 sing-box e04d310 route/network.go:132-153 的监视器用法；关闭后回调直接返回照 ext/src/interfaces.rs
+  回调先查 `is_cancelled()`（sing-box interface_events.go stop 先清状态再注销，port-review E6）。kited r9 的 fake6 也是由自己的
+  网络事件驱动（fake6_runtime.rs 头注释）。
+- 理由：fake6 的正确性取决于路由表与链路的实际状态，而不只是默认接口；事件驱动 + 幂等重算是最小且不改 BPF 的做法。
+  DP-1（reset_network 接线）由 fix/dp1-reset-network 另做，本节不涉及。
+- 单测：tc `fake6_runtime_tests` F9（`link_needs_ensure` 四种情况、down 后修复、删除后重建、健康时无动作、关闭后不重建、重建失败
+  报错）、F8 特权 netns 增加 down / 删除后重算修复；ext `fake6::tests::network_update_after_close_does_nothing`。
+
+
+## 2027-01-02 静态审查（问题 7、13、14）：fake6 关闭只删自己的、规则 dump 头长、与 DP-1 的监视器重复
+
+- 问题 7（确认，按代码）：`Fake6::close` 删掉 FAKE6_TABLE 里所有规则、按名字找 concord6 删路由和链路；重载时新 listener 先起、
+  旧的后关，旧的会删掉新 listener 的规则（另一个核心 mark）和新 listener 重建的 concord6（另一个 ifindex）。
+  决定：close 只删与自己精确匹配的规则（上次 reconcile 装上的那条 `Fake6::rule`，加上按当前 dump 与自己核心 mark 算出的
+  `Fake6Rule::wanted`，用 `Fake6Rule::matches` 比较），FAKE6_TABLE 里别的形状不碰；删路由与链路前核对 concord6 的 ifindex
+  等于自己记下的 `self.index`，不等（或已没有、或自己从未建过）就视为自己的已随链路消失，只清状态。
+  参照 NetProxy dfa0788 `src/netproxyd/internal/host/google_firewall.go:232-275`（`repairGoogleFirewall` 先 `-S` 列规则，只删
+  `isGoogleFirewallRule` 精确匹配的，注释「unfamiliar rule shapes must remain untouched」）。
+  未解决（推断）：新旧 listener 核心 mark 相同（常见的同配置重载）时两边的规则是内核里同一条、链路也是被新 listener 接管的同一个
+  ifindex，旧的关闭仍会删掉；新 listener 的 fake6 监视器在 link 事件（及 Android 的 rule 事件）后 1 秒内 reconcile 补回
+  （F4 / F9），非 Android 的 Linux 上规则被删不会触发重算，要等下一次网络事件。彻底解决需进程内按规则 / ifindex 记引用，另议。
+- 问题 13（确认，按代码）：fake6 的 RTM_GETRULE dump 头原用 `IFINFOMSG_LEN`（16）；规则请求的固定头是 `struct fib_rule_hdr`
+  （12，`FIB_RULE_HDR_LEN`），内核在 NETLINK_GET_STRICT_CHK 套接字上会把多出的 4 字节当「header 后的非法数据」拒绝，普通套接字忽略。
+  改为 `fake6_rule_dump_header()`（12 字节，只填 family）。NetProxy dfa0788 无 fake6；它的规则 dump
+  （`src/netproxyd/internal/worker/network_route_unix.go:36` `handle.RuleList`）经 sagernet/netlink `RuleListFiltered`
+  （rule_linux.go:201-204）发的是 ifinfomsg、非 strict 套接字——这里不照搬，按内核 UAPI；TC 策略规则 dump（routing_netlink.rs NL4）
+  保持上游形状不动。
+- 问题 14（确认，按代码；不改代码）：本分支 `Fake6Resource` 自建一个 `NetworkUpdateMonitor`（DP-2），fix/dp1-reset-network 把
+  网络 / 默认接口监视器提到 listener 级（`StartState::listener_network()`）。两分支都合入后同一 listener 会有两个 rtnl 监视器，
+  一次网络变化 fake6 会被重算两次（第二次无事可做，但多一份 netlink 套接字和线程）。两分支未合并前无法在单分支修。
+  待办：**合入 dp1 后 Fake6Resource 改用 `StartState::listener_network()` 的 `NetworkUpdateMonitor`**（注册 / 注销回调，不自建、不自己 close），
+  并删掉 `start_fake6_monitor`（listener 级监视器是同一个 `NetworkUpdateMonitor`，Android 上同样订阅 rule 组，`network_groups(android)`）。
+- 单测：tc `fake6_runtime_tests` `f6_p7_close_leaves_what_is_not_ours`、`f6_p7_close_removes_the_recorded_rule_after_the_priority_moved`、
+  `f6b_p13_rule_dump_header_is_a_fib_rule_hdr`；FakeKernel 的 `rule_del` 改为按整条规则（优先级 + 选择器 + 表）删，与内核一致。
+
+## DP-3 / API-4（第十四轮修复）：Wi-Fi 策略的出口判定与失败重试：已定（按 NetProxy）
+
+- DP-3 决定：`wifipolicy::rtnl::pick_uplink` 逐条移植 NetProxy dfa0788 `src/netproxyd/internal/worker/network_route_unix.go:36-88`
+  `ReadActiveNetworkInterface`：两族规则合并按 Priority 稳定排序，逐条试 `fwmark 0x0/0xffff` 默认网络规则的表（:43-54）；
+  表内两族默认路由（dst_len 0）按 Priority（RTA_PRIORITY）稳定排序（:66），跳过无出接口、链路不存在、名称为空、未 up、
+  `tun`/`tuntap`/`wireguard`（IFLA_LINKINFO/IFLA_INFO_KIND）、loopback（:71-84）。kite 额外：排除 concord6（核心的 fake6 dummy）
+  和 `sbt` + 8 位小写十六进制的投递接口（同 core-ebpf probe `is_tc_delivery_interface`；concordd 不依赖该 crate，按同规则在本地实现）；
+  保留原有的 uid range / oif / 保留表过滤与「没有默认网络规则就用 main 表」（NetProxy Linux 分支只看表 254，:48-51），
+  保留只认 unicast 默认路由（blackhole/unreachable 默认路由本就没有可用出接口）。
+  理由：Android 13 起 Wi-Fi 也有 clat，IPv6-only Wi-Fi 的网络表里 IPv4 默认路由出口是 tun 设备 `v4-wlan0`，旧代码取第一条
+  IPv4 默认路由，Wi-Fi 被当成「非 Wi-Fi」（审计 ck33 DP-3）。单测：`uplink_464xlat_wifi_is_wlan0`、
+  `uplink_skips_unusable_links_and_sorts_routes`、`uplink_tables_in_rule_order`、`rtnl_link_and_route_parse`。
+- API-4 决定：`evaluate` 在状态锁 60 秒仍拿不到、或 `mode::switch` 失败时返回「未完成」，策略线程记待判定（`Pending`），
+  事件循环的 poll 改用有限超时到期重试；退避照 NetProxy `worker/worker.go:25-26` 瞬时失败 `workerTransientRetryBase` 1 分钟、
+  `workerTransientRetryMax` 1 小时与 `workerRetryDelay`（:330-350，每次翻倍、封顶）；NetProxy 对 `subscription.busy` /
+  `runtime_sync_failed` 归为瞬时失败按退避重试而不丢弃（:297-330、:365）。状态锁忙（`Outcome::LockBusy`）的重试只重新判定、判定变了才切换；
+  只有 `mode::switch` 失败（`Outcome::SwitchFailed`，记在 `Pending::switch`）才在判定未变时再调一次切换，`Settled` 才清除
+  （fix14 #6，NetProxy host/network.go:35-41 先取锁、锁错即返回且未应用任何东西；worker/network.go:176-189 评估出错只是
+  不推进 lastEvaluatedState，下一次事件再评估）；第一次判定未完成时保留「未知网络按默认模式」的首轮语义直到完成。网络事件 / 设置变化
+  仍立即判定，不等退避。理由：旧代码放弃后要等下一次 netlink 事件，出站模式可能一直错（审计 ck32 API-4）；锁忙时还没碰到运行时，
+  不能当成运行时失败去重切（否则每个事件都白跑一次 `service apply`）。
+  单测：`retry_backoff_like_netproxy`、`evaluate_retry_settles_and_clears_the_failure_note`、`lock_busy_retries_the_judgment_not_the_switch`、
+  `lock_busy_pass_is_lock_busy`。
+- bughunt2 #3 决定（订阅先于判定、失败订阅退避重试）：策略线程先打开 rtnetlink 与 nl80211（mlme）事件订阅，再做判定；策略开着时
+  两个订阅常驻，不再每轮判定后重建。订阅失败、或读取时出现 EAGAIN / ENOBUFS / EINTR 以外的错误（断开），按 1 秒起、每次翻倍、
+  最长 30 秒退避重新订阅，一个订阅存活满 30 秒后退避归 1 秒；每个新建成功的订阅补一次判定（断开期间的变化没听到）。一串失败只记
+  一次日志、恢复记一次。关闭策略时关掉两个订阅，下次开启从头来；待判定的重试有自己的到期时间，订阅重试唤醒 poll 不会提前判定。
+  参考 NetProxy dfa0788 `src/netproxyd/internal/worker/network.go`：:103-107 先启动事件源、:154 才做第一次评估；:194-219
+  `runNetworkEventSource` 事件源失败或结束时 1 秒起翻倍重试、封顶 `networkEventRetryInterval`（30 秒，:16），运行满该时长归位；
+  `worker/network_events_unix.go:100` 订阅成功后立即 notify 一次。理由：先判定后订阅时，两者之间的链路 / 路由 / SSID 变化要等下一条
+  无关事件才被发现；订阅失败以前只记日志、从不重试，策略对网络变化一直失聪直到设置改动。单测：`subscription_backoff_like_netproxy`、
+  `subscribe_before_judging_and_retry_a_failed_subscription`。
+
+## B4（r12 bughunt）：Wi-Fi 策略事件合并没有总时长上限：已定（4 秒上限，与 NetProxy 有意不同）
+
+- 问题（推断，r12-bughunt）：`wifipolicy.rs` 线程收到 rtnetlink / nl80211 事件后「读完、再等 800 ms，期间又有事件就继续」，只有连续
+  800 ms 没有事件才判定。事件一直比 800 ms 密（RA / 地址频繁变化、VPN 或热点抖动、扫描时的 MLME 事件）就一直不判定，挂着的
+  重试（retry_at 在合并之后才检查）也一直不跑。
+- 决定：合并窗口从第一条事件起最多 4 秒（`SETTLE_MAX`）；每次等待取 800 ms（`SETTLE_MS`）与窗口剩余时间的较小者，到 4 秒时读完已到
+  的事件就强制判定一次（`settle_wait_ms` / `settle`）。安静 800 ms 仍照旧提前结束。
+- 参考 NetProxy（dfa0788 `src/netproxyd/internal/worker/network.go`，确认）：事件去抖是 1 秒的尾随定时器
+  （`networkDebounceInterval` :15；`scheduleEvaluation` :137-142 每来一条事件就停掉旧定时器、重新计 1 秒；:161-162 事件分支调用它；
+  :163-166 定时器到点才 `startEvaluation`），同样没有总时长上限。所以 NetProxy 没有可照搬的上限逻辑，这里是有意不同（用户定案
+  4 秒上限）。
+- 理由：
+  1. 判定只读路由规则 / 表与 Wi-Fi 状态，多判一次的代价是一次 dump 和（判定变化时）一次模式切换；永远不判定则策略失效、重试不跑，
+     代价更大。
+  2. 4 秒远长于一次连接的事件串（几百毫秒），正常连接时行为不变；上限只在事件持续不断时起作用，此时每 4 秒最多判定一次，不会
+     因事件风暴频繁切换。
+  3. 窗口剩余时间参与等待计算，到点不会多等一个 800 ms。
+- 单测（注入时钟）：`wifipolicy.rs` `settle_waits_for_quiet_but_never_past_its_limit`、`settle_ends_a_burst_that_goes_quiet`、
+  `settle_judges_at_its_limit_while_events_never_stop`（每 250 / 300 / 1 ms 一条事件持续一小时，均在 4 秒判定）。
+
+## B1（r12 bughunt）：模块升级安装超时 / 失败后核心停着无人恢复：已定（concordd 侧兜底）
+
+- 问题（确认，r12-bughunt）：`update.rs` 的安装器运行超过 `CONCORDD_LIMIT_INSTALL`（默认 300 s）时，`run_limited` 对整个进程组
+  kill -9，`customize.sh` 一并被杀，它末尾的 `restore`（升级前在跑的核心再 `service start`）不会执行；核心可能停着，job 只写
+  「安装超时」，不说核心状态。
+- 决定：concordd 的升级流程在拿到状态锁后、运行安装器前记下核心是否在跑（`fetch::core_running`，与 `customize.sh` 的 `pidof`
+  同义）。安装器超时或以非 0 结束时，仍在锁内：原来在跑、现在没跑就补一次 `service start`（`Limit::Start`，`CONCORD_LOCKED`
+  传给它，沿用锁持有者），结束后再看核心是否在跑。job 结果（面板显示的 message）在原来的「安装超时 / 安装失败：…」后写明核心
+  状态：「核心已恢复运行」/「核心仍在运行」/「核心升级前未运行，保持停止」/「核心未能恢复（原因），请在面板手动启动核心」；
+  恢复前 job 的 step 为 `restore`。面板等待上限 `UPGRADE_WAIT_MS` 加上这一次启动的 120 s。`customize.sh` 不改。
+- 参考 NetProxy（dfa0788 `src/packaging/android/customize.sh`，确认）：`stop_proxy_if_running` :99-111 停服前记
+  `PROXY_WAS_RUNNING`（:105-106）；`restore_live_service` :115-128 只在停过服且原来在跑时以 `mode=resume` 启动，并等守护进程
+  报就绪才算恢复；热更新成功（:278）和失败（:320-321）都走它，恢复不成记 `service.restore_failed`。
+- 理由：
+  1. 兜底必须在不会被一起杀掉的一方：安装器整组被 SIGKILL，`customize.sh` 里的 `trap` 收不到 SIGKILL，靠 trap 的方案对超时这个
+     场景无效；job 进程本身不在安装器进程组里，安装器结束后仍在、仍持锁，所以由它补启动。
+  2. 只在「原来在跑且现在没跑」时启动，照 NetProxy 的 resume 条件；原来就停着的核心不会被升级失败拉起来。
+  3. 「恢复」以启动后核心确实在跑为准（NetProxy 等 daemon.pid.ready），`service start` 返回 0 但核心没起来也报未能恢复。
+  4. 成功路径不变：安装成功时由 `customize.sh` 的 `restore` 按原状态恢复（`applied_message`）。
+- 单测：`update.rs` `failed_install_restores_a_core_that_ran_before`（注入「核心是否在跑」与「启动」两个函数，覆盖未运行 / 仍在跑 /
+  恢复成功 / 启动成功但没起来 / 启动失败五种情况）。
+
+## eBPF 诊断结论（diag-fake6-accuracy，2027-01-02）：已定
+
+用户 r11 真机（5.15.119-android13、arm64、本机/共享 socket_assign、IPv6）看到「部分必要检查无法确认，尚不能判断是否可用」，统计 通过 46 / 警告 3 / 失败 0 / 未确认 1，警告是英文原文。
+
+- 机理（确认，按代码）：`concord tools ebpf status` 走 `core_ebpf_tools::SystemTools`，其 `SystemProber` 用 `NoObjects`（`native/core-ebpf/tools/src/lib.rs`:53-55，注释「without eBPF objects until the loader is wired in」），而 `status_options` 固定 `verify_object_load: true`（`native/core-ebpf/config/src/tools.rs`:391）。于是 `probe_selected_object_loads` 必然得到 `ProbeError::other("the eBPF objects are not built into this binary")`，`classify_kernel_probe_error` 把非 errno 错误归为 UNKNOWN、重要度 required → 每台设备都 `inconclusive`、命令退出 1。用户那 1 项未确认就是「selected TC eBPF object」（推断：与统计一致，且 socket_assign 下 `needs_socket_assignment()` 只加这一项对象加载）。
+- 这是移植缺口（bug），不是内核问题。上游 sing-box `tools ebpf status` 用真正嵌入的对象加载（NetProxy 通过它得到 `exact_object_load=true` 的真实结论）。修复建议（未做，属核心改动，需单独分支送审）：在 `core-ebpf-tools` 里给 `SystemProber` 接上 `core_ebpf_tc` 的 `AyaTcLoader`（`tc/src/aya_load.rs`:529 已实现 `TcObjectLoader`）实现 `ObjectLoader`；在那之前也可让 `status_options` 在无对象时 `verify_object_load=false`。
+- 决定（concordd 格式化层，`src/ebpfview.rs`）：
+  1. 结论四种：不可用（有必要项失败）/ 无法确认（必要项查不出，或诊断命令报错而报告解释不了）/ 可用但有注意事项（警告、可选项未确认或假 IPv6 注意事项）/ 可用。NetProxy diagnostic.go FormatProbeOutput 的「部分必要检查无法确认，尚不能判断是否可用」改写为明确的「无法确认：必要检查「<哪几项>」查不出，…；eBPF 能力检查未通过」，未确认的必要项逐项写明是哪项、系统返回什么、怎么自查。API 判定已按 NetProxy 对齐（2027-01-02 审查后修正，原先 inconclusive 回 200 的偏离撤销）：host/ebpf.go:53-55 `probeErr != nil || report.Result != "preflight_passed"` 即 422 `ebpf.unsupported`；concordd 的 `passed` = 无必要项失败 且 无必要项未确认（req_unknown == 0）且 命令错误可由报告解释，不通过时结论文字一定是「不可用」或「无法确认」，不会写「可用」。仅剩的差别（推断，属第 2 条）：核心报告里被 concordd 改判为「需启动验证」/ 已实测通过的必要项不再算未确认，所以这版核心因无内置对象必然给出的 inconclusive 在其余必要项都通过时仍回 200。
+  2. 「selected … eBPF object」报「not built into this binary」时列为「需启动验证」，不算必要项未确认（程序类型、各 helper 已在预检里以最小程序实测加载；完整对象加载在启动时由核心真正执行）。
+  3. 「TC namespace isolation」：sing-ebpf 对套接字分配**总是**加一条 required WARN（`kernel_probe.go` probeCommonCapabilities，本仓 `kernel_probe.rs` 同处），不做任何检测。它对 socket_assign **是**必要项（私有网络命名空间 + veth 投递），不是无关项；concordd 在预检时实测：/proc/config.gz 的 CONFIG_NET_NS、CONFIG_VETH（读不到时 CONFIG_NET_NS 以 /proc/self/ns/net 是否存在判断），/proc/self/status CapEff 的 CAP_SYS_ADMIN、CAP_NET_ADMIN。任一缺失判失败；都满足判通过；读不到列「需启动验证」并给自查命令。
+  4. 「local TC interface」（没传 --local-interface）、「downstream interface」（没配共享网卡名）改为「说明」，不计警告。NetProxy 引用：`src/netproxyd/internal/inbound/diagnostic.go` ProbeOptions.Args 从不传 `--local-interface`（本仓 `ebpfdiag.rs::ProbeOptions::args` 同），所以 NetProxy 上同样每次出现这条 WARN；它描述的是「没有检查」，不是检查结果。
+  5. 所有 finding 在 concordd 映射成中文标题 / 说明（不改核心源码）；`every_core_sentence_and_feature_is_translated` 钉住核心每个固定句子都有译文，新句子会让单测失败。
+- 假 IPv6 与「IPv6 节点」（用户：「开启假 IPv6 之后要把 IPv6 优先级选出 IPv6 才能使用 IPv6 节点」）：
+  - 确认：RFC 6724 §2.1 策略表与安卓 bionic `getaddrinfo.c` `_get_label`/`_get_precedence`（ULA fc00::/7 标签 13、优先级 3；其余全局 IPv6 标签 1、优先级 40；IPv4 映射标签 4、优先级 35）。源地址 fd00:c0c0::1（ULA）对全局 IPv6 目的地标签不匹配（Rule 5），IPv4 源/目的标签匹配 → 双栈目标选 IPv4；源 2001:db8:c0c0::1 标签 1 与全局目的匹配且优先级 40>35 → 选 IPv6。bionic `_have_ipv6` 以 UDP connect 2000:: 判断有无 IPv6，concord6 的默认路由让它成立，与优先级无关。
+  - 确认（mihomo `dns/middleware.go` withFakeIP）：fake-ip 模式下没有 `fake-ip-range6` 时 AAAA 返回空。r11 的 integrate 还没合 c3（fake-ip-range6），所以走 fake-ip 的域名应用只拿到 IPv4 假地址；假 IPv6 与「IPv6 优先级」只影响拿到真实 AAAA 的流量（fake-ip-filter 域名、自带 DoH 的应用、IP 字面量）。
+  - 推断：本项目里「IPv6 节点」有两种含义。(a) 节点服务器本身是 IPv6 地址：核心自己的连接被自旁路放行，按真实网络路由；在无真实 IPv6 的网络上它走不通，假 IPv6 帮不上（核心出站不经 concord6 接管）。(b) 经节点访问 IPv6 / 双栈目标：应用按上面的 RFC 6724 选地址族，`FAKE6_PREFER=ipv4` 时双栈目标走 IPv4，所以用户观察到「选优先 IPv6 才用上 IPv6」——这是 ULA 的设计后果，按 settings.def:109-112 的注释属预期，不是 bug；诊断现在明确提示。
+  - 发现的缺陷（推断，未改）：c3 合入后 fake-ip-range6 取 fc00::/18 起的 ULA 段；目的是 ULA（标签 13、优先级 3）时，无论源是 fd00:c0c0::1 还是 2001:db8:c0c0::1，IPv4（优先级 35）都胜出 → 双栈域名在 fake-ip 下**永远**走 IPv4，「优先 IPv6」失效。修复建议：`FAKE6_PREFER=ipv6` 时 fake-ip-range6 改用非 ULA 段（如 2001:db8 下与 FAKE6_DOC 不重叠的 /18…/96，标签 1、优先级 40 胜 IPv4），或文档说明 fake-ip 下只对纯 IPv6 域名有效。不改默认值。
+  - FlClash 对照（推断，未逐行核对源码）：FlClash 的 VpnService 给 TUN 配的 IPv6 也是 ULA（fdfe:dcba:9876::1），同样受 RFC 6724 影响，双栈目标默认走 IPv4；NetProxy dfa0788 没有 fake6（确认，grep 钉住版）。
+- 假 IPv6 未投射原因：`settings::fake6_not_projected_reason`（本机路径关闭 / 本机 IPv6 关闭）；`fake6_projected` 改为同时要求 EBPF_LOCAL_IPV6=1（以前 IPV6_FAKE=1 + EBPF_LOCAL_IPV6=0 时状态报 projected:true，但 gen 必然报错）。gen 的 FAKE6_NOT_PROJECTED 警告仍只对本机路径关闭（本机 IPv6 关闭时 gen 直接报错）。
+- 核心 IPv6 有效值：`settings::core_ipv6`（gen、`?a=options` 的 `IPV6_EFFECTIVE`/`IPV6_BY_EBPF`、诊断共用）。面板不再自己猜。
+- 单测见 tests/MIGRATION.md「diag-fake6-accuracy」。
+
+## N-1 / BUG-8 / API-7（r12 panel-upgrade）：面板模块升级改后台任务、自动更新下载不持锁：已定（按 NetProxy）
+
+- 问题（确认，按代码）：N-1 面板「升级模块」在面板后台里同步跑，后台持状态锁时安装器里 `customize.sh` 的 `service stop` 要等同一把锁，
+  等满 120 s 被杀，升级自己把自己锁死；API-7 面板按普通请求等待，升级耗时超过面板等待就报超时，但后台仍在安装；BUG-8 订阅 /
+  kite-cn 自动更新在下载期间持状态锁，慢网络下面板的应用、切换模式都被卡住。
+- N-1 / API-7 决定：`POST ?a=update&op=module` 只启动后台任务并立即回 202 `{"ok":true,"state":"running"}`；任务是 setsid 的独立进程
+  `concordd update module-job`（后台被安装重启也不结束它），进度与结果写 `run/upgrade.json`（步骤 check / download / verify /
+  lock / install / restore，结果 ok / error），面板用新接口 `GET ?a=update&op=progress` 轮询到结束（重启间隙读失败会等过去），任务进行中
+  再 POST 回 409。下载与校验不持状态锁；校验通过的 zip 才由任务取状态锁（`CONCORD_LOCKED=<任务 pid>` 传给安装器，`customize.sh` 的
+  `service stop` 认出锁持有者直接进入），锁在安装器返回后、写结果前释放；任务进程被杀时 api.lock 的 pid 失活按陈旧锁处理。面板最长
+  跟随 `UPGRADE_WAIT_MS`（下载 180 s + 安装 300 s + B1 恢复启动 120 s + 余量），任务自身按这些上限结束。结果文案由「重启手机后生效」
+  改为「…并已生效」（安装即热生效，只有模块列表里的版本号等下次重启）。
+- BUG-8 决定：订阅自动更新拆成 `profile::fetch_update`（不持锁下载）与 `profile::commit_update`（持锁写入并应用）；写入时重读订阅的
+  `url`，与下载时不同就放弃这次结果（下载期间用户改了订阅）。kite-cn 列表下载不持锁、原子写入，只有核心重载取锁；列表逐个下载。
+- 参考 NetProxy dfa0788：`src/packaging/android/customize.sh` `schedule_hot_update` :283-288（经 `launch_detached_root_shell` :218
+  把热更新交给脱离安装器的后台 root shell，调用方不持锁）、`apply_hot_update` :264-279（后台里等安装器结束、校验、停服、提交、恢复，
+  结果写日志供之后读取）；BUG-8：`src/netproxyd/internal/subscription/update.go` :105 取 catalog 根锁读元数据、:143-144 记快照后释放，
+  下载期间不持根锁，:260 提交时重新 `AcquireRoot`、:270-276 重读元数据并 `sameUpdateSnapshot` 比对、变了即冲突放弃；
+  `src/netproxyd/internal/worker/update.go` :25-45 `UpdateGroup` 先下载并持久化，:47-87 `applyRuntimeSync` 再做运行时应用、失败记
+  pending（§269 标为审查者推断的 update.go:25-87 参照，本节按上述源码核对后写定，确认）。
+- 理由：
+  1. 升级期间后台会被安装重启，同步请求必然断开；任务独立于后台、结果落文件，面板才读得到真实结果（同 NetProxy 热更新脱离安装器）。
+  2. 持锁从「校验通过的 zip」开始，下载慢不挡面板的其他操作；安装器沿用任务的锁，`service stop` 不再等自己。
+  3. 下载不持锁、提交时比对，与 NetProxy 订阅更新的快照比对同义，慢网络不再卡住应用 / 切换。
+- 单测：`native/concordd/tests/daemon.rs`「module upgrade: a background job (202 at once)」「module upgrade: a second one while it runs is
+  refused (409)」、N-1 端到端（真实 customize.sh + 假 ksud：「the installer runs under the state lock held by the job (CONCORD_LOCKED)」
+  「customize.sh stopped the installed version」「the backend was restarted by the install」「MODPATH/files removed」）、BUG-8「kite-cn
+  download holds no state lock: apply meanwhile runs at once」；`kitecn::tests::one_download_at_a_time`、
+  `reload_marker_compare_and_clear`；`updater::tests::plan_from_files`；金样 `tests/api/golden/update-module.{meta,body}`；
+  `tests/panel/e2e.py`「module upgrade (background job) says it is applied」。
+
+## R1（r12）：应用事务里核心被强制终止后不再拉起：已定
+
+- 决定：`service apply` / `rollback` / `reload` 改配置期间，核心停止超时（STOP_TIMEOUT 10 s）后被 SIGKILL（强制终止），
+  或事务里 `restart` 的停止一步被强制终止时，concordd 写 `run/apply.phase = cleanup_failed` 与 `run/cleanup_failed`（本次开机的
+  boot_id）。之后：
+  1. API 的事务恢复（`api.rs` `runtime_fix` → `RuntimeFix::Forced`）只还原设置文件，**不** start、**不** re-apply；应答
+     `restored:true, runtime:"failed"`，`runtime_error` 为「核心在应用配置时被强制终止，无法确认入站及路由清理，自动恢复运行已暂停，请重启设备后重试」。
+  2. 同一次开机内任何 `service start`（面板启动、restart、重试）都被拒绝（`service.rs` `start` → `util::start_blocked`），
+     last_error 同上；重启设备后 `concordd boot`（`util::clean_stale_run`）删掉上次开机的标记。boot_id 缺失时按 NetProxy 视为同一次开机。
+     boot_id 读不到（标记内容为空，或当前开机读不到）时重启设备也不会自动清除（`util::cleanup_blocks`，与 NetProxy :363-368 相同）；
+     确认核心已退出、入站与路由已清理后，可手动 `rm /data/adb/concord/run/cleanup_failed` 解除（r12 bughunt C3，review §271）。
+  3. 事务外的手动 `service stop` 被强制终止只让这次停止失败（status 1，已有行为），不写标记，之后仍可启动——与 NetProxy 一致。
+  4. M1（review §271）：API 事务恢复里的 `service start`（`RuntimeFix::Start`）若启动失败、清理时不得不强制终止核心
+     （last_error 为「核心已强制终止…」），同样写上述标记（`util::mark_cleanup_failed`，与 `service apply` 共用），`runtime_error`
+     改为上面那句「…自动恢复运行已暂停，请重启设备后重试」，同一次开机之后的启动被拒绝（NetProxy `config_transaction.go`:390-394
+     `restoreRuntime` 返回 `ErrForcedTermination` → `markCleanupFailed`）。普通手动 `service start` 失败时的强制终止**不**写标记
+     （NetProxy `lifecycle.go`:604-616 `failServiceStart` 只终止、不 `markCleanupFailed`）。
+- NetProxy 引用（dfa0788 `src/netproxyd/internal/host/`）：`config_transaction.go`:332-335 `markCleanupFailed`（phase
+  cleanup_failed + BootID）、:341-349 `rollbackConfigApply`（`ErrForcedTermination`：只恢复磁盘，「内核被强制终止，自动恢复运行已暂停，
+  请重启设备后重试」，`config.unsafe_recovery`）、:363-368 `restoreConfigApply`（cleanup_failed 且同一 boot 或无 boot id →
+  `ErrForcedTermination`）；`lifecycle.go`:114-120 `startService` 先 `recoverConfigApply`（:118），所以同一次开机的启动也失败；
+  `lifecycle.go`:89-91 只有存在事务时 stop 的强制终止才 `markCleanupFailed`；:100-103 restart 停止失败不启动；
+  `lifecycle_process.go`:132 `ErrForcedTermination`、:134-157 `terminateService`。
+- 理由：被 SIGKILL 的核心来不及拆掉自己的 eBPF 程序、入站监听与路由，新核心在旁边起来会抢同样的端口和挂载点，结果不可预期；
+  NetProxy 用同样的文案要求重启设备。此前 `Txn::finish` 看到「之前在跑、现在没跑」就 `RuntimeFix::Start`，正好在强制终止后把核心拉了起来。
+- 单测：`api.rs` `forced_kill_is_never_started_again`、`recovery_start_killed_is_forced`（M1）；`util.rs`
+  `cleanup_marker_blocks_its_own_boot_only`、`cleanup_marker_is_phase_and_boot`（M1）；
+  `supervisor.rs` `forced_text_is_recognised`；集成 `tests/service.rs`（同 boot 标记拒绝启动且不起核心、旧 boot 标记照常启动）。
+
+## R1-3（r12）：应用事务各阶段的超时上限：已定
+
+- 决定：
+  - 停核心：STOP_TIMEOUT 10 s 后 SIGKILL（`supervisor::terminate`，既有），脚本内按 `APPLY_STOP_SECS` = 11 s 计；被强制终止的按 R1 处理（不再拉起）。
+  - 启动：就绪等待 `APPLY_READY_SECS` = 30 s（既有，`lifecycle.go`:23）。
+  - 应用：`Limit::Apply` = `APPLY_WORST_SECS` = 150 s（既有 API-3，脚本按 `CONCORDD_DEADLINE_MS` 自裁每一步）。
+  - 回滚（应用失败后的核心运行恢复）：新增 `Limit::Recover` = `APPLY_RECOVER_SECS` = 2×30 + 2×10 + 10 = 90 s，恢复里的 `service start`
+    和「按原设置重新应用」都在这个预算里跑（原来分别是 START 120 s 和又一整次 APPLY）。超时即终止脚本及其子进程，应答
+    `runtime:"failed"`、`runtime_error` =「启动超时（90 秒），已终止，未再次启动核心」/「重新应用原设置超时（90 秒），已终止，未再次启动核心」，
+    不重试、不再启动；重新应用里核心被强制终止（phase cleanup_failed）时按 R1 报「自动恢复运行已暂停」。
+  - 面板等待：`panel/src/api.ts` `timeoutFor` 的 settings / options 为 2×APPLY + RECOVER + 30 s，其余 POST 为 APPLY + 30 s（原来 210 s / 150 s，
+    比守护进程的上限短，会先于应答放弃）。
+  - B2：mode / profile_add / profile_update（单个、全部）/ kitecn_update 的面板等待由 `BACKEND_WORST_SECS`（锁等待 20 s + 下载
+    180 s 或 update-all 300 s + APPLY 150 s）+ 30 s 推出：200 / 380 / 380 / 500 / 380 s（原来 165 / 300 / 300 / 420 / 210 s，都短于后台最坏耗时）；
+    `api.rs` `panel_waits_at_least_the_daemons_worst_case` 断言面板常量与 Rust 上限一致、公式在用、等待 ≥ 后台最坏耗时。
+  - A1 / A3：`script` POST 带远程地址（当前配置）= 锁 20 + 下载 180 + APPLY 150 + RECOVER 90 = 440 s（原来 270 s）；`core` op=stop =
+    锁 20 + STOP 45 + QUICK 15 = 80 s（原来 75 s），start/restart = 20 + 120 + 15；settings/options 与其余配置编辑 POST 也计入锁等待。
+    全部进 `BACKEND_WORST_SECS`，测试逐项从面板常量求值并与 Rust 上限比较。
+- A2（r12）：`a=options` 的 IPV6 / SNIFFER / SUB_DNS 各自只收 ""、"0"、"1"（`api.rs` `options_bool`）；原来三者拼起来查每个字符，
+  `IPV6=11`、`SNIFFER=10` 能写进 override/options。单测 `options_switches_are_single_bits`，金样 `options-bad-v6-multi`、`options-bad-sniffer`（400 bad value，文件不变）。
+- NetProxy 引用（dfa0788 `src/netproxyd/internal/host/`）：`lifecycle.go`:23-24 `serviceReadyTimeout` 30 s / `serviceStopTimeout` 10 s；
+  `config_transaction.go`:337-340 `rollbackConfigApply` 用 `context.WithTimeout(..., 2*serviceReadyTimeout+2*serviceStopTimeout+10*time.Second)`，
+  「旧实例已受影响后，调用方取消也不能跳过有界恢复」；`lifecycle_process.go`:134-157 `terminateService`。
+- 理由：恢复阶段原来没有自己的上限（一次 120 s 的 start 或一整次 150 s 的 apply），状态锁可被占到请求自身预算的两倍以上；
+  NetProxy 给回滚一个固定的有界预算，超时就是失败，不会再追加一次启动。
+- 单测：`util.rs` `recover_limit_is_netproxys_rollback_budget`、`panel_waits_for_the_apply_and_recover_limits`；`api.rs`
+  `recovery_timeout_is_said_with_its_limit`。
+
+## N-5：面板把「文件已还原」和「核心运行状态」分开显示：已定（72cffc9 的 docs pending 补齐）
+
+- 接口约定（concordd `api.rs`）：`a=settings` / `a=options` / 当前配置的 yaml / rules / script 编辑走应用事务；应用没留下新设置时应答
+  200，除 `apply{state,message}` 外带 `restored:true`（文件已放回快照）与 `runtime`：`unchanged`（核心没被动过或之前没在跑）、
+  `restored`（已按原设置恢复运行）、`failed`（恢复失败，原因在 `runtime_error`；含 R1 强制终止后「自动恢复运行已暂停」与 R1-3 恢复超时）、
+  `unknown`（控制器无应答且没有时间重启，核心原样留着，`runtime_error` 说明）。文件放不回去时是 500，`error` 写「磁盘恢复失败」，
+  核心不动。写入本身失败（`Txn::write_failed`）是 500，`restored` 表示文件是否已放回。
+- last_error 前缀（`service.rs` `stopped_error`）：回退的配置也起不来监听器而把核心停掉时，`run/last_error` 以
+  `<what>失败，核心已停止：` 开头（what = 应用 / 回滚 / 重载），后接监听器错误，强制终止时再接一行强制终止文案。
+- 面板（`panel/src`）：
+  - `api.ts` `undoSummary` / `applyResultText`：提示条写「设置文件：已还原 · 核心运行：恢复失败：…」，文件与运行分两段；
+    `settings.ts`（设置、覆写）和 `pages/profiles.tsx` `applyToast`（配置编辑）都用它。
+  - `pages/dashboard.tsx` `errorTitle`：错误卡标题先看 last_error 前缀（「应用失败，核心已停止」等），再看强制终止（核心未运行时
+    「核心已强制终止」），再看监听器故障（「启动失败」），否则「上次错误」；`stoppedBadge`：核心未运行且是上述前缀或强制终止时状态徽章为
+    「已停止」，不再一律「启动失败」。
+- NetProxy 引用：dfa0788 `src/netproxyd/internal/host/config_transaction.go`:361-400 `restoreConfigApply`（磁盘恢复与旧 runtime
+  恢复分别失败、分别报告：「磁盘恢复失败」/「旧 runtime 恢复失败」），:341-349（强制终止：`partial`，`config.unsafe_recovery`）。
+- 理由：原面板只看 `apply.message`，文件已还原但核心没起来时和「什么都没改」看起来一样；错误卡把应用引起的停止叫「启动失败」，
+  用户会去查启动问题。
+- 单测：`api.rs` `undo_answer_keys`、`forced_kill_is_never_started_again`；`service.rs` `stopped_error_names_the_cause`；
+  面板 e2e（`tests/panel/e2e.py`）：last_error 前缀 → 错误卡标题「应用失败，核心已停止」；覆写应答 restored/runtime → 提示条两段。
+
+## 应用图标恢复与 HTTP 加固（fix/http-api-icons，2027-01-02）
+- 决定：恢复访问控制的应用图标。面板优先用管理器 WebUI 的 `ksu://icon/<包名>`（KernelSU、KernelSU Next #674、APatch WebUIActivity.shouldInterceptRequest、MMRL WebUI X IconPathHandler 均支持；旧版 KernelSU Next / AxManager 有 `ksu.getPackagesIcons`；Magisk 无 WebUI），不可用时回退 concordd 纯 Rust 读 APK（恢复 b3 删除的 apk.rs 与 `?a=appicon`，位图优先、自适应图标取前景/背景位图、矢量不渲染→占位；缓存 run/icons 按 APK mtime 失效，7 天/8 MB 清理；最多 2 个并发、同包去重，忙时 404+Retry-After；图标上限 512 KiB），都失败显示占位。
+- 引用：NetProxy 其实有 Android 应用图标：`/api/v1/apps/icons/{key}`（httpapi/apps.go:53、:93-137，缓存上限 256 KiB、7 天 immutable），由 androidplatform 以 app_process + dex 调 PackageManager 生成（androidplatform/client.go:31）。本项目只用 Rust，不能跑 dex，故用 APK 解析替代。
+- 理由：用户要求恢复图标（偏离 b3「NetProxy 没有 APK 图标读取」的删除理由；该理由只对「解析 APK」成立，NetProxy 有图标功能）。
+- 决定（API-1/2/8/10）：HTTP 读完请求头即做 Host/Origin/X-Token 检查（http.rs gate → api.rs access），未通过不读不分配正文；头部总长 16 KiB（431）、头 5 s / 整请求 15 s 期限（408）、写 30 s 期限；正文按到达增量读；Transfer-Encoding 一律 411，Content-Length 非纯数字或多值不一致 400；/cgi-bin/api 的 HEAD 回 405（Allow: GET, POST）。groupicon 去掉全局锁：按 URL 去重、最多 4 个并发，忙时立即 404+Retry-After，缓存原子写。引用 NetProxy httpapi/server.go:159（ReadHeaderTimeout 5s/ReadTimeout 15s/MaxHeaderBytes 16<<10）、:321-328（鉴权在处理前、管理 API 不收 HEAD）、request.go:21-40（正文按 limit 读，超限 413）。
+- 面板（r12 审查补齐）：access.tsx 行进入视野才取图标；有 `window.ksu` 时先用 `ksu://icon/<包名>`，一次失败后全部改走 `?a=appicon`；ui/iconload.ts 按 concordd 协议（200 image/* 图标；404+Retry-After 忙→按秒数重试，至多 4 次、单次等待 ≤10 s、不记住；404 无 Retry-After 或 400→会话内记住并显示占位；无应答/超时/401/5xx→占位、下次再问），appicon 最多 2 个、groupicon 最多 4 个同时请求（对应 APP_ICONS/GROUP_ICONS 槽），同一图标同一时刻只一个请求。`ksu.getPackagesIcons`（旧版 KernelSU Next / AxManager）未接：无法在 CI 验证，推断收益小。e2e.py 正向断言：chat/video 显示 APK 图标，settings 404→占位，每个应用只请求一次。
+- 决定（r12 审查，静态页 HEAD）：非 /cgi-bin/api 的静态路径允许 GET 与 HEAD，HEAD 返回与 GET 相同的状态与全部头（含同一 Content-Length）、不带正文；其他方法 405（Allow: GET, HEAD）；HEAD 带正文同 GET 一样 413/411/400。/cgi-bin/api 的 HEAD 保持不变：先 Host/Origin、再 token（错 401），通过后 405（Allow: GET, POST），不进任何动作；凡回应 HEAD 的拒绝（405/401/413…）也一律不带正文。
+- 引用：NetProxy httpapi/server.go:316-318（GET/HEAD 且非 /api/ 走 servePanel，无需 secret）、panel.go:56（http.ServeContent：HEAD 得 GET 的头、无正文）、server.go:320-324（先验 secret）与 :326-329（随后 HEAD→unmatched 405，:119-135 按路由给 Allow）、server_test.go:274 TestHeadNeverEntersResourcesOrEvents。
+- 理由：静态文件无副作用，HEAD 只是无正文的 GET，按 NetProxy 放行；API 的 GET 会跑动作（更新检查、eBPF 探测），HEAD 仍拒绝；Go net/http 从不给 HEAD 写正文，拒绝也一样。单测 api.rs static_files_get_only_refused_on_the_headers / head_on_the_api_refused_before_any_action，http.rs head_on_static_files_is_get_without_the_body。
+- 决定（r12 bughunt B3，APK 读取上限）：`Zip::read` 先按中央目录声明的大小判断再分配：stored 条目要求压缩前后大小相同且 ≤ 上限，deflate 条目压缩后与解压后都 ≤ 上限（原来放行到 4×上限+1 KiB）；resources.arsc 上限 64 MiB→16 MiB（`apk::ARSC_MAX`），超出即无图标（写 `.none`，面板显示占位）。单测 apk.rs entry_sizes_bounded_before_reading / oversized_resource_table_means_no_icon。
+- 引用：NetProxy 不解析 APK，由 PackageManager 出图，daemon 只收 ≤256 KiB 的图标（httpapi/apps.go:93-137 readAppIcon，:109）。
+- 理由：两个 APP_ICONS 槽同时读大 APK 时，原上限可分配数百 MiB，concordd 受 OOM 保护，内存压力转给前台应用；16 MiB 覆盖常见应用，超出者退化为占位（有意与 NetProxy 不同：NetProxy 没有这一步）。

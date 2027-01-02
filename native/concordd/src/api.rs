@@ -4,7 +4,7 @@
 //! that start / stop / apply run `concordd service ...` as a child process, under the state lock;
 //! module updates are update.rs, the kite-cn refresh kitecn.rs.
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::http::{percent_decode, Request, Response};
@@ -15,6 +15,9 @@ use crate::util::{
 };
 
 type R = Result<Response, Response>;
+
+/// How long a wrong token's 401 is held back (http.rs answer_held)
+const WRONG_TOKEN_DELAY: Duration = Duration::from_secs(1);
 
 fn out(status: &'static str, ctype: &str, body: Vec<u8>) -> Response {
     let mut r = Response::new(status, ctype, body);
@@ -163,9 +166,22 @@ impl Ctx<'_> {
     }
     /// service apply -> "apply":{"state":..,"message":..}
     fn apply_json(&self) -> String {
-        let o = run_service(self.p, &["apply"], true, Limit::Apply);
+        self.apply_run().json()
+    }
+    /// `service apply` and how far it got (N-3: run/apply.phase, service.rs APPLY_PHASE_FILE)
+    fn apply_run(&self) -> Applied {
+        self.apply_run_in(Limit::Apply)
+    }
+    /// [`Self::apply_run`] under `limit` (R1-3: the re-apply of a recovery runs in Limit::Recover;
+    /// the script reads its own deadline, util::DEADLINE_ENV, and does not begin a restart it cannot
+    /// finish in it)
+    fn apply_run_in(&self, limit: Limit) -> Applied {
+        let pf = self.p.run.join(crate::service::APPLY_PHASE_FILE);
+        let _ = fs::remove_file(&pf);
+        let o = run_service(self.p, &["apply"], true, limit);
+        let phase = cat(&pf).trim().to_string();
         let last = if o.timed_out {
-            format!("ERROR 生成并应用配置超时（{} 秒），已终止", Limit::Apply.secs())
+            format!("ERROR 生成并应用配置超时（{} 秒），已终止", limit.secs())
         } else {
             let l = tail_lines(o.stdout.trim_end(), 1);
             if l.trim().is_empty() {
@@ -180,8 +196,317 @@ impl Ctx<'_> {
             None => (last.clone(), String::new()),
         };
         crate::updater::wake();
-        format!("\"apply\":{{\"state\":{},\"message\":{}}}", json_str(&st), json_str(&m))
+        Applied { state: st, message: m, timed_out: o.timed_out, phase }
     }
+}
+
+/// What `service apply` answered (the `apply` object of an answer) and, for N-3, whether it ran
+/// out of time and how far it got
+struct Applied {
+    state: String,
+    message: String,
+    timed_out: bool,
+    phase: String,
+}
+
+impl Applied {
+    fn json(&self) -> String {
+        format!("\"apply\":{{\"state\":{},\"message\":{}}}", json_str(&self.state), json_str(&self.message))
+    }
+    /// BUG-1: OK (hot reload taken) or SAVED (core not running, used at the next start) left the
+    /// new settings in force; REJECTED / ERROR / anything else did not (NetProxy
+    /// host/config.go:325-326: any apply error rolls the transaction back)
+    fn kept(&self) -> bool {
+        matches!(self.state.as_str(), "OK" | "SAVED")
+    }
+}
+
+/// N-2 / N-3: how the running core is brought back after an apply that did not keep the new
+/// settings (settings.ini / options are put back first)
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RuntimeFix {
+    /// the core was not touched (refused, put back with its listeners running, generation failed)
+    /// or was not running before
+    Unchanged,
+    /// it ran before and is stopped now (stopped after a failed put-back, a restart that failed or
+    /// was cut off): started again on the restored settings
+    Start,
+    /// it runs but on what is not the old profile, or nobody knows (put-back not taken, restarted,
+    /// or the apply ran out of time after its PUT): the restored settings applied again
+    Reapply,
+    /// fix14 #5: the PUT went unanswered and the apply had no time left to restart the core
+    /// (phase unknown): the files only, the answer says the core's state is unknown. No second
+    /// full apply under the state lock (NetProxy config_transaction.go:341-351: when the runtime
+    /// cannot be recovered safely the disk is restored, runtime recovery is not attempted and
+    /// the result is reported as partial)
+    Unknown,
+    /// R1 (r12): the core had to be killed during the apply (phase cleanup_failed: SIGKILL after
+    /// the stop timeout): the files only, nothing is started or re-applied, the answer says the
+    /// runtime recovery is paused until the device reboots (NetProxy config_transaction.go:341-349
+    /// rollbackConfigApply with ErrForcedTermination)
+    Forced,
+}
+
+/// N-2 / N-3: None when the new settings stay (the apply kept them, or ran out of time after the
+/// core had taken them: phase committed / saved, read instead of guessing from the timeout);
+/// otherwise what the running core needs. NetProxy config_transaction.go:361-400
+/// restoreConfigApply: the runtime is restored only when the transaction affected it and it was
+/// running before (journal.WasRunning), after the files.
+fn runtime_fix(kept: bool, timed_out: bool, phase: &str, was_running: bool, running_now: bool) -> Option<RuntimeFix> {
+    if kept || (timed_out && matches!(phase, "committed" | "saved")) {
+        return None;
+    }
+    // R1 (r12): a killed core is never started again by the recovery, whatever else holds
+    if phase == "cleanup_failed" {
+        return Some(RuntimeFix::Forced);
+    }
+    Some(if !was_running {
+        RuntimeFix::Unchanged
+    } else if !running_now {
+        RuntimeFix::Start
+    } else if phase == "unknown" {
+        RuntimeFix::Unknown
+    } else if matches!(phase, "reload" | "affected") {
+        RuntimeFix::Reapply
+    } else {
+        RuntimeFix::Unchanged
+    })
+}
+
+/// N-4: a file's content before a write; None only when it does not exist. Any other read error
+/// is an error, and the write does not happen (NetProxy createConfigSnapshot,
+/// config_transaction.go:169-176: only os.IsNotExist is "no file", every other error stops the
+/// transaction before anything is written)
+fn snapshot(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The apply transaction of a=settings and a=options (BUG-1, N-2..N-5, API-5): the files a write
+/// changes, as they were before it, and whether the core ran. NetProxy
+/// host/config_transaction.go:84-150 beginConfigApply (snapshots + journal.WasRunning) →
+/// :337-400 rollbackConfigApply / restoreConfigApply (the disk first, then the runtime, each
+/// failure reported as its own: 磁盘恢复失败 / 旧 runtime 恢复失败).
+struct Txn {
+    snaps: Vec<(std::path::PathBuf, Option<Vec<u8>>)>,
+    was_running: bool,
+}
+
+/// How an apply that did not keep the new settings was undone
+struct Undo {
+    message: String,
+    /// unchanged | restored | failed | unknown
+    runtime: &'static str,
+    runtime_error: String,
+}
+
+impl Undo {
+    fn json(&self) -> String {
+        let mut j = format!("\"restored\":true,\"runtime\":{}", json_str(self.runtime));
+        if !self.runtime_error.is_empty() {
+            j.push_str(&format!(",\"runtime_error\":{}", json_str(&self.runtime_error)));
+        }
+        j
+    }
+}
+
+impl Txn {
+    fn begin(c: &Ctx, files: &[&Path]) -> Result<Txn, Response> {
+        Txn::of(files, c.running())
+            .map_err(|(n, e)| fail(&format!("无法读取当前的 {n}（{e}），本次修改未应用"), "500 Internal Server Error"))
+    }
+
+    /// the snapshots of `files` (N-4: a read error other than NotFound is the file's name and
+    /// the error, nothing is written then)
+    fn of(files: &[&Path], was_running: bool) -> Result<Txn, (String, std::io::Error)> {
+        let mut snaps = Vec::new();
+        for f in files {
+            match snapshot(f) {
+                Ok(b) => snaps.push((f.to_path_buf(), b)),
+                Err(e) => return Err((file_name(f), e)),
+            }
+        }
+        Ok(Txn { snaps, was_running })
+    }
+
+    /// fix14-2 #2 / #6: a write inside the transaction failed (the first of several files, or a
+    /// key half way through a settings write): every file goes back to its snapshot and the answer
+    /// is a 500 that says whether they did (`restored`). Nothing is applied. NetProxy host/config.go
+    /// :280-282 (the rename of the candidate fails → rollbackConfigApply) and :170-182 (a candidate
+    /// write error is the answer, never ignored)
+    fn write_failed(&self, what: &str, e: &dyn std::fmt::Display) -> Response {
+        let (restored, back) = match self.restore_disk() {
+            Ok(()) => (true, "，已恢复原设置（本次修改未保存）".to_string()),
+            Err(re) => (false, format!("，且恢复原设置失败：{re}")),
+        };
+        json(
+            "500 Internal Server Error",
+            format!(
+                "{{\"ok\":false,\"error\":{},\"detail\":{},\"restored\":{restored}}}",
+                json_str(&format!("写入 {what} 失败{back}")),
+                json_str(&e.to_string())
+            ),
+        )
+    }
+
+    /// every file back to its snapshot; the failures, joined
+    fn restore_disk(&self) -> Result<(), String> {
+        let errs: Vec<String> = self
+            .snaps
+            .iter()
+            .filter_map(|(p, b)| restore_file(p, b.as_deref()).err().map(|e| format!("{}：{e}", file_name(p))))
+            .collect();
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("；"))
+        }
+    }
+
+    /// After the apply: Ok(None) when the new settings stay (a timed-out apply that had finished
+    /// is turned into its real answer); Ok(Some(undo)) when the files were put back (and the
+    /// runtime as [`runtime_fix`] says); Err(500) when the files could not be put back (the
+    /// runtime is then left alone: starting it would use the settings that failed).
+    fn finish(&self, c: &Ctx, a: &mut Applied) -> Result<Option<Undo>, Response> {
+        let Some(fix) = runtime_fix(a.kept(), a.timed_out, &a.phase, self.was_running, c.running()) else {
+            if a.timed_out {
+                // N-3: the script was cut off after the core had taken the profile
+                let saved = a.phase == "saved";
+                a.state = if saved { "SAVED" } else { "OK" }.into();
+                a.message = format!(
+                    "{}（应答超时，但超时前已完成）",
+                    if saved { "核心未运行，启动时生效" } else { "已热重载" }
+                );
+            }
+            return Ok(None);
+        };
+        let cause = if a.timed_out { "应用超时" } else { "应用失败" };
+        if let Err(e) = self.restore_disk() {
+            crate::util::log(c.p, "concordd", &format!("apply failed and the files were not put back: {e}"));
+            return Err(fail(
+                &format!("{cause}，且磁盘恢复失败：{e}（核心运行未恢复：设置文件不是原来的）"),
+                "500 Internal Server Error",
+            ));
+        }
+        let base = format!("{cause}，已恢复原设置（本次修改未保存）");
+        let rt = match fix {
+            RuntimeFix::Unchanged => {
+                return Ok(Some(Undo { message: base, runtime: "unchanged", runtime_error: String::new() }))
+            }
+            RuntimeFix::Unknown => {
+                crate::util::log(c.p, "concordd", "apply failed, files put back, core state unknown (not re-applied)");
+                return Ok(Some(unknown_undo(&base)));
+            }
+            RuntimeFix::Forced => {
+                crate::util::log(c.p, "concordd", "apply failed, files put back, core was killed: not started again");
+                return Ok(Some(forced_undo(&base)));
+            }
+            RuntimeFix::Start => {
+                // R1-3 (r12): the start has the recovery's budget (NetProxy
+                // config_transaction.go:339); cut off, it is reported and not tried again
+                let o = run_service(c.p, &["start"], true, Limit::Recover);
+                if o.timed_out {
+                    Err(recover_timeout("启动"))
+                } else if o.code != 0 {
+                    let e = cat(&c.p.run.join("last_error")).trim().to_string();
+                    if start_recovery_forced(o.code, &e) {
+                        // M1 (r12 §271): the recovery start failed and had to kill the core:
+                        // marked as a forced kill in a transaction, so the next start in this
+                        // boot is refused (NetProxy config_transaction.go:390-394)
+                        crate::util::mark_cleanup_failed(c.p);
+                        crate::util::log(
+                            c.p,
+                            "concordd",
+                            "recovery start had to kill the core: not started again until the device reboots",
+                        );
+                        Err(crate::supervisor::CLEANUP_PAUSED.to_string())
+                    } else {
+                        Err(if e.is_empty() { why(&o, &c.tok, 2) } else { redact(&e, &c.tok) })
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+            RuntimeFix::Reapply => {
+                let r = c.apply_run_in(Limit::Recover);
+                if r.kept() && !r.timed_out {
+                    Ok(())
+                } else if r.phase == "cleanup_failed" {
+                    // R1 (r12): the re-apply had to kill the core: it stays down
+                    Err(crate::supervisor::CLEANUP_PAUSED.to_string())
+                } else if r.timed_out {
+                    Err(recover_timeout("重新应用原设置"))
+                } else {
+                    Err(format!("{} {}", r.state, r.message).trim().to_string())
+                }
+            }
+        };
+        crate::util::log(c.p, "concordd", &format!("apply failed, files put back, runtime ({fix:?}): {rt:?}"));
+        Ok(Some(match rt {
+            Ok(()) => Undo {
+                message: format!("{base}；已按原设置恢复核心运行"),
+                runtime: "restored",
+                runtime_error: String::new(),
+            },
+            Err(e) => Undo {
+                message: format!("{base}；但核心运行恢复失败：{e}，请重启核心"),
+                runtime: "failed",
+                runtime_error: e,
+            },
+        }))
+    }
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// the answer of an apply inside a transaction: the apply alone when it kept the change, else
+/// what was undone (message, restored, runtime) and the apply
+fn undo_extra(undo: Option<Undo>, a: &Applied) -> String {
+    match undo {
+        Some(u) => format!("\"message\":{},{},{}", json_str(&u.message), u.json(), a.json()),
+        None => a.json(),
+    }
+}
+
+/// fix14 #5: the answer of an apply whose PUT went unanswered with no time left to restart: the
+/// files are back, the running core was left alone and its state is not known
+fn unknown_undo(base: &str) -> Undo {
+    let e = "核心控制器无应答，未重新应用原设置，核心当前状态未知".to_string();
+    Undo { message: format!("{base}；{e}，请检查或重启核心"), runtime: "unknown", runtime_error: e }
+}
+
+/// A2 (r12): an a=options switch (IPV6 / SNIFFER / SUB_DNS): absent, 0 or 1, nothing else
+fn options_bool(v: &str) -> bool {
+    matches!(v, "" | "0" | "1")
+}
+
+/// R1-3 (r12): a runtime recovery step cut off at [`Limit::Recover`]: said with its limit, and that
+/// nothing starts the core after it (the script and what it started were killed)
+fn recover_timeout(what: &str) -> String {
+    format!("{what}超时（{} 秒），已终止，未再次启动核心", Limit::Recover.secs())
+}
+
+/// M1 (r12 §271): the API's recovery `service start` (RuntimeFix::Start) failed and its
+/// clean-up had to kill the core (service.rs start: start_core failed, stop_core forced, last_error
+/// the forced-kill text). NetProxy config_transaction.go:390-394: restoreRuntime returning
+/// ErrForcedTermination marks the transaction cleanup_failed. Only this recovery path marks: a
+/// plain `service start` whose clean-up kills the core does not (NetProxy lifecycle.go:604-616
+/// failServiceStart terminates it without markCleanupFailed)
+fn start_recovery_forced(code: i32, last_error: &str) -> bool {
+    code != 0 && crate::supervisor::is_forced(last_error)
+}
+
+/// R1 (r12): the answer of an apply whose core had to be killed: the files are back, the core is
+/// not started again (runtime "failed", the reason in runtime_error); NetProxy
+/// config_transaction.go:341-349 (config.unsafe_recovery)
+fn forced_undo(base: &str) -> Undo {
+    let e = crate::supervisor::CLEANUP_PAUSED.to_string();
+    Undo { message: format!("{base}；{e}"), runtime: "failed", runtime_error: e }
 }
 
 /// how long a request waits for the state lock before answering 409 (every holder now has a
@@ -199,20 +524,56 @@ macro_rules! lock {
 
 pub fn handle(p: &Paths, req: &Request) -> Response {
     if req.path != "/cgi-bin/api" {
-        if req.method == "GET" || req.method == "HEAD" {
-            return crate::http::static_file(p, &req.path);
+        if let Some(r) = static_gate(req) {
+            return r;
         }
-        return Response::new("405 Method Not Allowed", "text/plain", b"method not allowed\n".to_vec());
+        return crate::http::static_file(p, &req.path);
     }
     match api(p, req) {
         Ok(r) | Err(r) => r,
     }
 }
 
-fn api(p: &Paths, req: &Request) -> R {
+/// The access checks of /cgi-bin/api (Host, Origin, X-Token) and its methods, on the headers
+/// alone: http.rs runs this before it reads or allocates any body byte (API-1: a 16 MiB
+/// Content-Length from any local app used to be allocated before the token was looked at).
+/// NetProxy checks Host / Origin / the secret in ServeHTTP before a handler reads the body
+/// (httpapi/server.go:321, request.go:21-40). Some(answer) when the request is refused.
+pub fn gate(p: &Paths, req: &Request) -> Option<Response> {
+    if req.path != "/cgi-bin/api" {
+        return static_gate(req);
+    }
     let ini = Ini::load(&p.dir.join("settings.ini"));
+    access(p, req, &ini).err()
+}
+
+/// Everything but /cgi-bin/api is a static panel file: GET or HEAD, with no body. Anything else is
+/// answered on the headers alone (405 with Allow: GET, HEAD; 413 for a body, 411 / 400 for a
+/// chunked or bad length) and its body is never read: a POST to any path with a 16 MiB
+/// Content-Length used to be read whole before the 405 (bughunt #1).
+///
+/// HEAD (r12 review): allowed like GET and answered with the same status and headers (the same
+/// Content-Length) and no body (http.rs write_response). NetProxy serves its panel for GET and
+/// HEAD alike without the secret (httpapi/server.go:316-318) through http.ServeContent
+/// (httpapi/panel.go:56), which gives HEAD the GET headers without the body; a static file has no
+/// side effect, so HEAD is safe here, unlike on the API (access, API-10). Every other method still
+/// goes nowhere near a handler.
+fn static_gate(req: &Request) -> Option<Response> {
+    if req.method != "GET" && req.method != "HEAD" {
+        let mut r = Response::new("405 Method Not Allowed", "text/plain", b"method not allowed\n".to_vec());
+        r.headers.push(("Allow", "GET, HEAD".into()));
+        return Some(r);
+    }
+    match crate::http::body_len(req) {
+        Ok(0) => None,
+        Ok(_) => Some(Response::new("413 Payload Too Large", "text/plain", b"no body on static files\n".to_vec())),
+        Err(e) => e.answer(),
+    }
+}
+
+/// Ok(token) when the request may use the API
+fn access(p: &Paths, req: &Request, ini: &Ini) -> Result<String, Response> {
     let port = ini.num("WEB_PORT", 9091);
-    // ---- access checks
     let host = req.header("Host").unwrap_or("");
     if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
         return Err(fail("bad host", "403 Forbidden"));
@@ -224,10 +585,44 @@ fn api(p: &Paths, req: &Request) -> R {
     }
     let tok = token(p);
     let given = req.header("X-Token").unwrap_or("");
-    if tok.is_empty() || !ct_eq(given.as_bytes(), tok.as_bytes()) {
-        std::thread::sleep(Duration::from_secs(1));
-        return Err(fail("需要密码（token）", "401 Unauthorized"));
+    // bughunt2 #8: the held-back wrong-token answers are at their cap: turned away busy before the
+    // token is compared, so a flood gets no quicker verdict on its guesses
+    if crate::http::held_full() {
+        let mut r = fail("忙，请稍后重试", "503 Service Unavailable");
+        r.headers.push(("Retry-After", "1".into()));
+        return Err(r);
     }
+    if tok.is_empty() || !ct_eq(given.as_bytes(), tok.as_bytes()) {
+        // held back 1 s against guessing; http.rs waits it out after the connection slot is
+        // given back (bughunt2 #8: the sleep here used to hold one of the 32 slots)
+        let mut r = fail("需要密码（token）", "401 Unauthorized");
+        r.delay = WRONG_TOKEN_DELAY;
+        return Err(r);
+    }
+    // API-10: HEAD used to run the GET action (an update check, an eBPF probe) and drop the
+    // answer. NetProxy's management API does not take HEAD either, and in the same order: Host,
+    // then the secret (401 without it, server.go:320-324), then HEAD answered 405 with the
+    // route's Allow before any handler runs (server.go:326-329, unmatched :119-135; its test
+    // TestHeadNeverEntersResourcesOrEvents, server_test.go:274). Kept as it is (r12 review); the
+    // answer to a HEAD carries no body (http.rs).
+    //
+    // r12 interface review A4: every method other than GET and POST the same way (PUT / DELETE /
+    // PATCH / OPTIONS with the token used to run as a GET). NetProxy answers a method its route
+    // does not take 405 with the route's Allow (server.go:119-135, reached for HEAD at :326-329
+    // and for any other unmatched method through its mux); here the one route takes GET, POST.
+    // Checked on the headers (gate), so such a request's body is never read.
+    if req.method != "GET" && req.method != "POST" {
+        let mut r = fail("method not allowed", "405 Method Not Allowed");
+        r.headers.push(("Allow", "GET, POST".into()));
+        return Err(r);
+    }
+    Ok(tok)
+}
+
+fn api(p: &Paths, req: &Request) -> R {
+    let ini = Ini::load(&p.dir.join("settings.ini"));
+    // ---- access checks (also made by http.rs before the body is read: gate)
+    let tok = access(p, req, &ini)?;
     let a = qs(&req.query, "a");
     let id = qs(&req.query, "id");
     if !id.is_empty() && !valid_id(&id) {
@@ -261,6 +656,7 @@ fn api(p: &Paths, req: &Request) -> R {
         }
         "revisions" => revisions(&c),
         "kitecn_update" => kitecn_update(&c),
+        "appicon" => appicon(&c),
         "groupicon" => groupicon(&c),
         "update" => update(&c),
         "logs" => logs(&c),
@@ -478,13 +874,46 @@ fn profile_set(c: &Ctx) -> R {
     Ok(ok(""))
 }
 
+/// fix14-2 #2: the files of profile `dir` a put-yaml / put-rules / put-script writes (put-yaml
+/// also copies config.yaml to config.bak and stamps meta; put-script with a URL writes script_url
+/// then downloads script.js)
+fn profile_files(dir: &Path, op: &str) -> Vec<PathBuf> {
+    let names: &[&str] = match op {
+        "put-yaml" => &["config.yaml", "config.bak", "meta"],
+        "put-rules" => &["rules"],
+        "put-script" => &["script.js", "script_url"],
+        _ => &[],
+    };
+    names.iter().map(|n| dir.join(n)).collect()
+}
+
+/// a=profile_yaml / rules / script POST. fix14-2 #2: an edit of the profile the core runs is the
+/// same transaction as a=settings / a=options: the files it writes are snapshotted first, put back
+/// when the write stops half way or the apply does not keep it (REJECTED / ERROR / a timeout before
+/// the core took it), with the runtime as [`Txn::finish`] says. NetProxy host/config.go:254-257
+/// (beginConfigApply before any write), :325-326 (an apply error → rollbackConfigApply),
+/// config_transaction.go:361-400 (disk first, then the runtime). An edit of another profile is not
+/// applied and stays a plain write, as before.
 fn post_then_apply(c: &Ctx, args: &[&str]) -> R {
     let _g = lock!(c);
-    c.profiles(args, Some(&c.req.body))?;
-    if current_id(c.p) == c.id {
-        return Ok(ok(&c.apply_json()));
+    if !(valid_id(&c.id) && current_id(c.p) == c.id) {
+        c.profiles(args, Some(&c.req.body))?;
+        return Ok(ok(""));
     }
-    Ok(ok(""))
+    let files = profile_files(&c.p.prof.join(&c.id), args.first().copied().unwrap_or(""));
+    let refs: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+    let txn = Txn::begin(c, &refs)?;
+    if let Err(r) = c.profiles(args, Some(&c.req.body)) {
+        // a write that stopped half way (put-yaml: config.bak copied, config.yaml not written)
+        if let Err(e) = txn.restore_disk() {
+            crate::util::log(c.p, "concordd", &format!("profile write failed and the files were not put back: {e}"));
+            return Err(fail(&format!("写入配置失败，且恢复原文件失败：{e}"), "500 Internal Server Error"));
+        }
+        return Err(r);
+    }
+    let mut a = c.apply_run();
+    let undo = txn.finish(c, &mut a)?;
+    Ok(ok(&undo_extra(undo, &a)))
 }
 
 fn profile_yaml(c: &Ctx) -> R {
@@ -539,7 +968,6 @@ fn options(c: &Ctx) -> R {
     let of = c.p.ovr.join("options");
     if c.req.method == "POST" {
         let _g = lock!(c);
-        let _ = fs::create_dir_all(&c.p.ovr);
         let b = c.body_text().replace('\r', "");
         let field = |k: &str| -> String {
             b.lines()
@@ -554,7 +982,9 @@ fn options(c: &Ctx) -> R {
         if !matches!(lv.as_str(), "silent" | "error" | "warning" | "info" | "debug" | "") {
             return Err(bad("bad log level"));
         }
-        if !format!("{v6}{sn}").chars().all(|c| c == '0' || c == '1') {
+        // API-5: SUB_DNS (a settings.ini bool) was ignored when it was neither 0 nor 1. A2 (r12):
+        // each switch on its own is "", "0" or "1" (the joined check let IPV6=11 / SNIFFER=10 through)
+        if ![&v6, &sn, &sd].iter().all(|v| options_bool(v)) {
             return Err(bad("bad value"));
         }
         let body = format!(
@@ -562,23 +992,50 @@ fn options(c: &Ctx) -> R {
             if v6.is_empty() { "0" } else { &v6 },
             if sn.is_empty() { "1" } else { &sn }
         );
-        let _ = fs::write(&of, body);
-        if sd == "0" || sd == "1" {
-            let _ = ini_set(&c.p.dir.join("settings.ini"), "SUB_DNS", &sd);
+        // API-5: the same transaction as a=settings (decision: docs/open-questions.md "apply 事务"):
+        // both files snapshotted, the write checked first (d6, NetProxy config.go:169-197), put
+        // back with the runtime when the apply does not keep it, a failed write an error
+        let sp = c.p.dir.join("settings.ini");
+        let sd_line: Vec<(String, String)> =
+            if sd.is_empty() { Vec::new() } else { vec![("SUB_DNS".to_string(), sd.clone())] };
+        let txn = Txn::begin(c, &[of.as_path(), sp.as_path()])?;
+        let sd_changes = sd_line.iter().any(|(k, v)| changes_regen_key(&Ini::load(&sp), k, v));
+        if sd_changes || read_text(&of).as_deref() != Some(body.as_str()) {
+            check_before_save(c, &sp, &sd_line, Some(&body))?;
         }
-        return Ok(ok(&c.apply_json()));
+        // fix14-2 #2: each write's error is the answer (500, both files put back, nothing applied);
+        // override/ itself was created with its error ignored before
+        if let Err(e) =
+            fs::create_dir_all(&c.p.ovr).and_then(|()| crate::util::write_atomic(&of, body.as_bytes(), 0o600))
+        {
+            return Err(txn.write_failed("覆写选项 override/options", &e));
+        }
+        if sd_changes {
+            if let Err(e) = ini_set(&sp, "SUB_DNS", &sd) {
+                return Err(txn.write_failed("settings.ini（SUB_DNS）", &e));
+            }
+        }
+        let mut a = c.apply_run();
+        let undo = txn.finish(c, &mut a)?;
+        return Ok(ok(&undo_extra(undo, &a)));
     }
     let o = read_text(&of).unwrap_or_default();
     let g = |k: &str| kv_get(&o, k).unwrap_or_default();
     let sd = c.ini.raw("SUB_DNS").unwrap_or("").to_string();
+    // what the core really gets (gen.rs): an enabled eBPF path with IPv6 turns it on whatever IPV6
+    // says; the panel shows the switch on and locked then (settings::core_ipv6)
+    let (eff, forced) = crate::settings::core_ipv6(&g("IPV6"), &c.ini);
+    let b01 = |b: bool| if b { "1" } else { "0" };
     Ok(json(
         "200 OK",
         format!(
-            "{{\"LOG_LEVEL\":{},\"IPV6\":{},\"SNIFFER\":{},\"SUB_DNS\":{}}}",
+            "{{\"LOG_LEVEL\":{},\"IPV6\":{},\"SNIFFER\":{},\"SUB_DNS\":{},\"IPV6_EFFECTIVE\":\"{}\",\"IPV6_BY_EBPF\":\"{}\"}}",
             json_str(&g("LOG_LEVEL")),
             json_str(&g("IPV6")),
             json_str(&g("SNIFFER")),
-            json_str(&sd)
+            json_str(&sd),
+            b01(eff),
+            b01(forced)
         ),
     ))
 }
@@ -647,12 +1104,12 @@ fn settings(c: &Ctx) -> R {
     // rename). Reason: a value each key accepts on its own can still fail the generation (Root
     // user / per-app conflicts, a cgroup path) or the core, and used to be saved and then fail
     // apply, leaving settings.ini and the running profile apart.
+    // BUG-1 / N-4: what settings.ini holds before this write, put back when the apply of a regen
+    // change does not keep it (below); a file that cannot be read stops the write here
+    let txn = Txn::begin(c, &[sp.as_path()])?;
     if lines.iter().any(|(k, v)| changes_regen_key(&Ini::load(&sp), k, v)) {
-        check_before_save(c, &sp, &lines)?;
+        check_before_save(c, &sp, &lines, None)?;
     }
-    // BUG-1: what settings.ini held before this write, put back when the hot reload of a regen
-    // change is not taken (below)
-    let before = fs::read(&sp).ok();
     let (mut changed, mut regen, mut upd, mut dpi) = (Vec::new(), false, false, false);
     for (k, v) in &lines {
         if let Some(fixed) = def.virtual_value(k) {
@@ -667,8 +1124,10 @@ fn settings(c: &Ctx) -> R {
         if now.raw(k).is_some() && now.get(k) == *v {
             continue;
         }
-        if ini_set(&sp, k, v).is_err() {
-            return Err(fail("写入 settings.ini 失败", "500 Internal Server Error"));
+        if let Err(e) = ini_set(&sp, k, v) {
+            // fix14-2 #6: the keys written before this one go back too (the before snapshot), a
+            // 500 that says whether they did; nothing is applied
+            return Err(txn.write_failed(&format!("settings.ini（{k}）"), &e));
         }
         changed.push(k.clone());
         regen |= d.regen;
@@ -677,25 +1136,16 @@ fn settings(c: &Ctx) -> R {
     // a key the kite-ebpf listener is made from (regen): the profile is generated and applied, the
     // core closes the old listener and builds the new one (docs/ebpf-config.md §9); schema 6 has
     // no helper rules and no restart keys
-    let applied = if regen { Some(c.apply_json()) } else { None };
-    // BUG-1: an apply that is neither OK nor SAVED (REJECTED: the core took the profile but not its
-    // listeners and the running profile went back; ERROR) leaves the file as it was before this
-    // write, so the next start / boot does not generate the profile the core just refused.
-    // Decision: put settings.ini back to the snapshot and answer with `restored`. NetProxy
-    // reference: host/config.go:326 (apply failed → rollbackConfigApply), config_transaction.go:337-383
-    // (restoreConfigApply → transaction.restore(): the config file on disk back to its old content).
-    // Reason: the file and the running instance go forward or back together there; here the core
-    // was put back but settings.ini kept the new values, so the next `service start` failed with
-    // no fallback.
-    let mut restored = false;
-    if let Some(a) = &applied {
-        if !apply_kept(a) {
-            if restore_settings(&sp, before.as_deref()).is_err() {
-                return Err(fail("热重载未通过，且恢复 settings.ini 失败", "500 Internal Server Error"));
-            }
+    let mut applied = if regen { Some(c.apply_run()) } else { None };
+    // BUG-1 / N-2 / N-3: an apply that did not keep the new settings (REJECTED, ERROR, a timeout
+    // before the core took them) puts settings.ini back, then the running core (Txn::finish). The
+    // decision and its NetProxy reference: docs/open-questions.md "apply 事务".
+    let mut undo = None;
+    if let Some(a) = applied.as_mut() {
+        undo = txn.finish(c, a)?;
+        if undo.is_some() {
             changed.clear();
             upd = false;
-            restored = true;
         }
     }
     if upd {
@@ -709,31 +1159,25 @@ fn settings(c: &Ctx) -> R {
     if dpi {
         res = "iptables 数据面已在 r8-fix29 移除，数据面固定为 eBPF（DATAPLANE 设置已忽略）".into();
     }
-    if restored {
-        res = "热重载失败，已恢复原设置（本次修改未保存）".into();
+    if let Some(u) = &undo {
+        res = u.message.clone();
     }
     let mut extra = format!("\"changed\":{},\"message\":{}", json_str(&changed.join(" ")), json_str(&res));
-    if restored {
-        extra.push_str(",\"restored\":true");
+    if let Some(u) = &undo {
+        extra.push(',');
+        extra.push_str(&u.json());
     }
     if let Some(a) = applied {
         extra.push(',');
-        extra.push_str(&a);
+        extra.push_str(&a.json());
     }
     Ok(ok(&extra))
 }
 
-/// BUG-1: whether an apply answer (`apply_json`) left the new settings in force: OK (hot reload
-/// taken) or SAVED (core not running, used at the next start); REJECTED / ERROR / anything else is
-/// not (NetProxy host/config.go:325-326: any apply error rolls the transaction back)
-fn apply_kept(apply: &str) -> bool {
-    let st = apply.split("\"state\":\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("");
-    matches!(st.split_whitespace().next(), Some("OK" | "SAVED"))
-}
-
-/// BUG-1: settings.ini back to what it held before the write (NetProxy config_transaction.go:383
-/// transaction.restore()); a file that was not there is removed again
-fn restore_settings(sp: &Path, before: Option<&[u8]>) -> std::io::Result<()> {
+/// BUG-1: a file back to what it held before the write (NetProxy config_transaction.go:461-476
+/// restoreConfigSnapshot); a file that was not there (N-4: only NotFound, [`snapshot`]) is
+/// removed again
+fn restore_file(sp: &Path, before: Option<&[u8]>) -> std::io::Result<()> {
     match before {
         Some(b) => crate::util::write_atomic(sp, b, 0o600),
         None => match fs::remove_file(sp) {
@@ -751,19 +1195,30 @@ fn changes_regen_key(now: &Ini, k: &str, v: &str) -> bool {
 
 /// d6: the candidate settings.ini (run/settings.check.ini, the write applied the way `settings`
 /// applies it) through `service check-settings`
-fn check_before_save(c: &Ctx, sp: &Path, lines: &[(String, String)]) -> Result<(), Response> {
+///
+/// API-5: `options`, the override/options a=options would write (run/options.check, the second
+/// argument), checked with the settings
+fn check_before_save(c: &Ctx, sp: &Path, lines: &[(String, String)], options: Option<&str>) -> Result<(), Response> {
     let def = Def::get();
     let cand = c.p.run.join("settings.check.ini");
+    let ocand = c.p.run.join("options.check");
     let _ = fs::create_dir_all(&c.p.run);
     let text = read_text(sp).unwrap_or_default();
     let written = crate::util::write_atomic(&cand, text.as_bytes(), 0o600).is_ok()
-        && lines.iter().filter(|(k, _)| def.virtual_value(k).is_none()).all(|(k, v)| ini_set(&cand, k, v).is_ok());
+        && lines.iter().filter(|(k, _)| def.virtual_value(k).is_none()).all(|(k, v)| ini_set(&cand, k, v).is_ok())
+        && options.is_none_or(|o| crate::util::write_atomic(&ocand, o.as_bytes(), 0o600).is_ok());
     if !written {
         let _ = fs::remove_file(&cand);
+        let _ = fs::remove_file(&ocand);
         return Err(fail("写入 settings.ini 失败", "500 Internal Server Error"));
     }
-    let o = run_service(c.p, &[std::ffi::OsStr::new("check-settings"), cand.as_os_str()], true, Limit::Apply);
+    let mut args = vec![std::ffi::OsStr::new("check-settings"), cand.as_os_str()];
+    if options.is_some() {
+        args.push(ocand.as_os_str());
+    }
+    let o = run_service(c.p, &args[..], true, Limit::Apply);
     let _ = fs::remove_file(&cand);
+    let _ = fs::remove_file(&ocand);
     let o = in_time(o, "配置检查", Limit::Apply)?;
     let last = tail_lines(o.stdout.trim_end(), 1);
     match last.split_once(' ') {
@@ -790,7 +1245,9 @@ fn apps(p: &Paths) -> String {
     }
     let sys: std::collections::HashSet<String> =
         cat(&sp).lines().map(|l| l.split_whitespace().next().unwrap_or("").to_string()).collect();
-    let list = read_text(&p.pkg_list).unwrap_or_default();
+    let list_read = read_text(&p.pkg_list);
+    let list_ok = list_read.is_some();
+    let list = list_read.unwrap_or_default();
     // Android users besides the main one (work profile, app clones): the per-user selection
     // (`user:package` entries) needs to know which of them have each app
     let mut others: Vec<u32> = fs::read_dir(&p.user_dir)
@@ -802,9 +1259,11 @@ fn apps(p: &Paths) -> String {
         .collect();
     others.sort_unstable();
     let mut items = Vec::new();
+    let mut known = std::collections::HashSet::new();
     for l in list.lines() {
         let mut f = l.split_whitespace();
         let (Some(pk), Some(uid)) = (f.next(), f.next()) else { continue };
+        known.insert(pk.to_string());
         if !pk.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
             || !uid.bytes().all(|b| b.is_ascii_digit())
         {
@@ -820,6 +1279,9 @@ fn apps(p: &Paths) -> String {
             sys.contains(pk) as u8
         ));
     }
+    if list_ok {
+        icon_housekeeping(p, &known);
+    }
     format!("{{\"apps\":[{}]}}", items.join(","))
 }
 
@@ -830,11 +1292,266 @@ fn pm(args: &[&str]) -> String {
     crate::util::run_limited(c, None, Limit::Quick.dur()).stdout
 }
 
+// ------------------------------------------------------------------ icon slots
+/// At most `max` icon jobs (APK reads, downloads) at once, one per key. A request whose key is
+/// already being worked on, or that finds every slot taken, is answered at once (busy) instead of
+/// holding an HTTP thread and connection slot in a queue (API-2: one global lock queued every
+/// group icon download, 20 s each, and ~30 of them filled MAX_CONN so status / apply got 503).
+struct Slots {
+    max: usize,
+    busy: std::sync::Mutex<Vec<String>>,
+}
+
+struct Slot(&'static Slots, String);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut b = self.0.busy.lock().unwrap_or_else(|e| e.into_inner());
+        b.retain(|k| k != &self.1);
+    }
+}
+
+impl Slots {
+    const fn new(max: usize) -> Slots {
+        Slots { max, busy: std::sync::Mutex::new(Vec::new()) }
+    }
+    fn take(&'static self, key: &str) -> Option<Slot> {
+        let mut b = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        if b.len() >= self.max || b.iter().any(|k| k == key) {
+            return None;
+        }
+        b.push(key.to_string());
+        Some(Slot(self, key.to_string()))
+    }
+}
+
+/// downloads of proxy-group icons (network bound, each at most Limit::Icon)
+static GROUP_ICONS: Slots = Slots::new(4);
+/// APK icon reads (CPU and memory: resources.arsc is read whole, up to apk::ARSC_MAX = 16 MiB)
+static APP_ICONS: Slots = Slots::new(2);
+
+/// 404 "busy" with Retry-After: the panel asks again a little later (groupicon.tsx, access.tsx);
+/// nothing about the icon is remembered
+fn icon_busy() -> Response {
+    let mut r = fail("busy", "404 Not Found");
+    r.headers.push(("Retry-After", "2".into()));
+    r
+}
+
+// ------------------------------------------------------------------ app icons
+/// drop icons of uninstalled apps, anything older than 7 days, keep the folder under 8 MB; at
+/// most every 6 hours
+fn icon_housekeeping(p: &Paths, known: &std::collections::HashSet<String>) {
+    let ic = p.run.join("icons");
+    // no package list (packages.list unreadable or empty): nothing can be told to be uninstalled,
+    // so nothing is removed (bughunt #12: every icon used to go). NetProxy prunes its icon cache
+    // only after every user's app query succeeded (android-platform Main.java:119-124).
+    if known.is_empty() || !ic.is_dir() {
+        return;
+    }
+    let stamp = p.run.join("icons.stamp");
+    let now = crate::util::now_secs();
+    if mtime(&stamp).map(|t| now.saturating_sub(t) < 360 * 60).unwrap_or(false) {
+        return;
+    }
+    let _ = fs::write(&stamp, "");
+    let mut files: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
+    for e in fs::read_dir(&ic).into_iter().flatten().flatten() {
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        let mt = mtime(&path).unwrap_or(0);
+        // write_atomic's temporary file (pkg.tmp.concordd, pkg.png.tmp.concordd): an icon being
+        // written right now; removing it made that rename fail (bughunt #12). One left behind by
+        // a write that died goes after an hour (NetProxy also removes its *.png.*.tmp leftovers,
+        // Main.java:123, but only once its own writers are done).
+        if name.ends_with(".tmp.concordd") {
+            if now.saturating_sub(mt) > 3600 {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        let pkg = name.strip_suffix(".none").unwrap_or(&name);
+        let pkg = pkg.strip_suffix(".png").unwrap_or(pkg);
+        if !known.contains(pkg) || now.saturating_sub(mt) > 7 * 86400 {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        files.push((mt, fs::metadata(&path).map(|m| m.len()).unwrap_or(0), path));
+    }
+    files.sort();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    for (_, sz, path) in files {
+        if total <= 8 * 1024 * 1024 {
+            break;
+        }
+        let _ = fs::remove_file(&path);
+        total -= sz;
+    }
+}
+
+/// `?a=appicon&p=PACKAGE`: the app's launcher icon read from its APK (apk.rs), for managers
+/// whose WebUI cannot give it (`ksu://icon/<package>` is tried first by the panel, access.tsx).
+/// Cached in run/icons/<package>.png (or .png.none holding the APK's mtime when it has none, or 0
+/// for an unknown package) until packages.list or the APK changes; the cache is looked at first,
+/// and the APK lookup and read run in one of two slots (busy: 404 + Retry-After).
+fn appicon(c: &Ctx) -> R {
+    let pkg = c.q("p");
+    if pkg.is_empty()
+        || pkg.len() > 255
+        || !pkg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+        || pkg.starts_with('.')
+    {
+        return Err(bad("bad package"));
+    }
+    let ic = c.p.run.join("icons");
+    let _ = fs::create_dir_all(&ic);
+    let f = ic.join(format!("{pkg}.png"));
+    let none = ic.join(format!("{pkg}.png.none"));
+    // the cache first, on files alone (no `pm`, no /data/app walk): bughunt #11, apk_path used to
+    // run before it for every request, outside the slots. NetProxy serves a cached icon by its key
+    // and never looks a package up per request (httpapi/apps.go:100-114).
+    if !app_icon_fresh(c.p, &pkg, &f, &none) {
+        match APP_ICONS.take(&pkg) {
+            // apk_path (up to two `pm` runs) and the APK read, both within the slot
+            Some(_slot) => {
+                if !app_icon_fresh(c.p, &pkg, &f, &none) {
+                    refresh_app_icon(apk_path(c.p, &pkg).as_deref(), &f, &none);
+                }
+            }
+            // the icon from before the app's update is still better than none
+            None if nonempty(&f) => {}
+            None => return Err(icon_busy()),
+        }
+    }
+    let data = if nonempty(&f) { fs::read(&f).unwrap_or_default() } else { Vec::new() };
+    let Some(ct) = image_type(&data) else { return Err(fail("no icon", "404 Not Found")) };
+    let mut r = out("200 OK", ct, data);
+    r.headers.retain(|h| !(h.0 == "Cache-Control" && h.1 == "no-store"));
+    r.headers.push(("Cache-Control", "private, max-age=86400".into()));
+    Ok(r)
+}
+
+/// The cached answer for `pkg` holds: written after packages.list last changed (an install,
+/// update or removal rewrites it; NetProxy keys its icons by version and update time, Main.java:160)
+/// and, when the APK is in the last `pm list packages -f` (run/pkgapks, read only), not older
+/// than it. An unknown package's `.none` holds the same way: its negative answer is not looked
+/// up again until packages.list changes (bughunt #11).
+fn app_icon_fresh(p: &Paths, pkg: &str, f: &Path, none: &Path) -> bool {
+    let list = mtime(&p.pkg_list).unwrap_or(0);
+    let am = listed_apk(&cat(&p.run.join("pkgapks")), pkg).and_then(|a| mtime(&a));
+    if nonempty(f) {
+        let m = mtime(f).unwrap_or(0);
+        return m > list && am.is_none_or(|am| m >= am);
+    }
+    none.exists() && mtime(none).unwrap_or(0) > list && am.is_none_or(|am| cat(none).trim() == am.to_string())
+}
+
+/// Within an APP_ICONS slot: the icon read from `apk` into `f`, or `none` (holding the APK's
+/// mtime, 0 for a package with no APK) when it has none. An answer that still matches the APK is
+/// only stamped fresh, not read again.
+fn refresh_app_icon(apk: Option<&Path>, f: &Path, none: &Path) {
+    let am = apk.and_then(mtime).unwrap_or(0);
+    if nonempty(f) && mtime(f).unwrap_or(0) >= am {
+        touch(f);
+        return;
+    }
+    if none.exists() && cat(none).trim() == am.to_string() {
+        touch(none);
+        return;
+    }
+    match apk.and_then(crate::apk::icon) {
+        Some(b) => {
+            if crate::util::write_atomic(f, &b, 0o644).is_ok() {
+                let _ = fs::remove_file(none);
+            }
+        }
+        None => {
+            let _ = fs::remove_file(f);
+            let _ = crate::util::write_atomic(none, format!("{am}\n").as_bytes(), 0o644);
+        }
+    }
+}
+
+fn touch(f: &Path) {
+    let _ = fs::OpenOptions::new().write(true).open(f).and_then(|h| h.set_modified(std::time::SystemTime::now()));
+}
+
+/// `pkg`'s APK in a run/pkgapks text ("package path" lines)
+fn listed_apk(text: &str, pkg: &str) -> Option<std::path::PathBuf> {
+    text.lines().find_map(|l| l.split_once(' ').filter(|(k, _)| *k == pkg).map(|(_, v)| std::path::PathBuf::from(v)))
+}
+
+/// APK of an installed package: `pm list packages -f` once (cached in run/pkgapks until
+/// packages.list changes), `pm path` for one that is not in the list, /data/app last
+fn apk_path(p: &Paths, pkg: &str) -> Option<std::path::PathBuf> {
+    let cache = p.run.join("pkgapks");
+    let find = |t: &str| listed_apk(t, pkg);
+    let stale = || !cache.exists() || mtime(&p.pkg_list).unwrap_or(0) > mtime(&cache).unwrap_or(0);
+    let mut text = cat(&cache);
+    if stale() || find(&text).is_none() && crate::util::now_secs().saturating_sub(mtime(&cache).unwrap_or(0)) > 60 {
+        // one `pm` (a JVM, about a second) at a time; whoever waited reads what it wrote
+        static PM_LIST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = PM_LIST.lock().unwrap_or_else(|e| e.into_inner());
+        text = cat(&cache);
+        if stale() || find(&text).is_none() && crate::util::now_secs().saturating_sub(mtime(&cache).unwrap_or(0)) > 60 {
+            let o = pm(&["list", "packages", "-f"]);
+            let mut s = String::new();
+            for l in o.lines() {
+                let l = l.trim_end_matches('\r').trim_start_matches("package:");
+                if let Some((path, name)) = l.rsplit_once('=') {
+                    if path.ends_with(".apk") && !name.is_empty() && !name.contains(' ') {
+                        s.push_str(&format!("{name} {path}\n"));
+                    }
+                }
+            }
+            if !s.is_empty() {
+                text = s;
+            }
+            // (also when pm gave nothing: remember the attempt, no busy retries)
+            let _ = crate::util::write_atomic(&cache, text.as_bytes(), 0o644);
+        }
+    }
+    if let Some(a) = find(&text).filter(|a| a.is_file()) {
+        return Some(a);
+    }
+    let o = pm(&["path", pkg]);
+    if let Some(a) =
+        o.lines().find_map(|l| l.trim_end_matches('\r').strip_prefix("package:")).map(std::path::PathBuf::from)
+    {
+        if a.is_file() {
+            return Some(a);
+        }
+    }
+    // /data/app/<pkg>-*/base.apk, /data/app/~~*/<pkg>-*/base.apk
+    let app = Path::new("/data/app");
+    let pre = format!("{pkg}-");
+    for e in fs::read_dir(app).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with(&pre) {
+            let b = e.path().join("base.apk");
+            if b.is_file() {
+                return Some(b);
+            }
+        } else if n.starts_with("~~") {
+            for e2 in fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                if e2.file_name().to_string_lossy().starts_with(&pre) {
+                    let b = e2.path().join("base.apk");
+                    if b.is_file() {
+                        return Some(b);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 // ------------------------------------------------------------------ proxy-group icons
 /// `icon:` of a proxy group (an http(s) address, usually GitHub raw / jsDelivr): fetched once by
 /// `fetch::icon` with short time limits (through the core when it runs, then direct), kept in
 /// run/groupicons, served from this origin so the panel needs no outside access. A failure is
-/// remembered for an hour; the panel shows the group's first letter meanwhile.
+/// remembered for an hour; the panel shows the group's first letter meanwhile. Downloads run in
+/// parallel (at most four, one per address); busy: 404 + Retry-After at once.
 fn groupicon(c: &Ctx) -> R {
     let u = c.q("u");
     if !(u.starts_with("https://") || u.starts_with("http://"))
@@ -850,16 +1567,20 @@ fn groupicon(c: &Ctx) -> R {
     let none = dir.join(format!("{key}.none"));
     let now = crate::util::now_secs();
     if !nonempty(&f) && !(none.exists() && now.saturating_sub(mtime(&none).unwrap_or(0)) < 3600) {
-        static FETCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = FETCH.lock();
+        // one download per address, at most GROUP_ICONS.max at once; a request that finds its
+        // address being fetched or every slot busy is answered at once (API-2)
+        let Some(_slot) = GROUP_ICONS.take(&key) else { return Err(icon_busy()) };
+        // (one that finished just before this request took the slot)
         if !nonempty(&f) {
             let tmp = dir.join(format!("{key}.tmp"));
             let ok = crate::fetch::icon(c.p, &u, &tmp, std::time::Instant::now() + Limit::Icon.dur()).is_ok();
             let data = fs::read(&tmp).unwrap_or_default();
             let _ = fs::remove_file(&tmp);
             if ok && image_type(&data).is_some() {
-                let _ = fs::write(&f, &data);
-                let _ = fs::remove_file(&none);
+                // whole or not at all: a reader never sees half a picture
+                if crate::util::write_atomic(&f, &data, 0o644).is_ok() {
+                    let _ = fs::remove_file(&none);
+                }
             } else {
                 let _ = fs::write(&none, "");
             }
@@ -875,8 +1596,8 @@ fn groupicon(c: &Ctx) -> R {
     Ok(r)
 }
 
-/// Content type of an image by its first bytes (the formats the panel shows; was apk.rs)
-fn image_type(b: &[u8]) -> Option<&'static str> {
+/// Content type of an image by its first bytes (the formats the panel shows)
+pub(crate) fn image_type(b: &[u8]) -> Option<&'static str> {
     if b.starts_with(b"\x89PNG") {
         Some("image/png")
     } else if b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
@@ -975,11 +1696,29 @@ fn script_result(o: &Out, dflt: &str, tok: &str) -> R {
 /// the answer is the same 504 as for a script that timed out
 fn kitecn_update(c: &Ctx) -> R {
     c.post_only()?;
-    let _g = lock!(c);
+    // BUG-8: the download runs without the state lock (the list is written atomically); only the
+    // reload takes it. 问题 4: one download at a time is kitecn::update's own (a flock shared with
+    // the updater and the terminal): BUSY -> 409 at once.
     let l = Limit::Download;
     let t0 = std::time::Instant::now();
-    let r = crate::kitecn::update_now(c.p, t0 + l.dur());
+    let r = crate::kitecn::update(c.p, t0 + l.dur());
+    // 问题 2: a written list leaves its reload owed (run/kite-cn-reload.pending) until a holder of
+    // the state lock did it: here when the lock comes within LOCK_WAIT, else the updater (woken
+    // now) or the next press, which reloads even when the list did not change again (NetProxy
+    // worker/update.go:46-87: the subscription stays persisted with runtime_sync_pending and the
+    // next sync applies it)
     crate::updater::wake();
+    let r = match r {
+        Ok(changed) if changed || crate::kitecn::reload_pending(c.p) => {
+            let Some(_g) = STATE_LOCK.take(c.p, LOCK_WAIT) else {
+                return Err(fail("kite-cn 网段已下载，核心正忙，稍后自动重新加载", "409 Conflict"));
+            };
+            Ok(crate::kitecn::updated(c.p, crate::kitecn::apply_pending(c.p)))
+        }
+        Ok(_) => Ok(crate::kitecn::unchanged()),
+        Err(e) if e == crate::kitecn::BUSY => return Err(fail(&e, "409 Conflict")),
+        Err(e) => Err(e),
+    };
     match r {
         Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m)))),
         Err(_) if t0.elapsed() >= l.dur() => {
@@ -995,14 +1734,18 @@ fn update(c: &Ctx) -> R {
     match c.q("op").as_str() {
         // no state lock: a check changes nothing; it is bounded (update.rs)
         "check" | "" => Ok(json("200 OK", crate::update::check(c.p))),
+        // N-1 / API-7: a background job (update.rs job_start), no state lock held here (the
+        // installer's customize.sh stops the service with the lock it takes itself, and
+        // `concordd install` restarts this backend): 202 at once, then op=progress until it ends
         "module" => {
             c.post_only()?;
-            let _g = lock!(c);
-            match crate::update::module(c.p) {
-                Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m)))),
-                Err(e) => Err(fail(&e, "500 Internal Server Error")),
+            match crate::update::job_start(c.p) {
+                Ok(()) => Ok(json("202 Accepted", "{\"ok\":true,\"state\":\"running\"}".into())),
+                Err(e) => Err(fail(&e, "409 Conflict")),
             }
         }
+        // the job's step and result (run/upgrade.json, kept across the backend's restart)
+        "progress" => Ok(json("200 OK", crate::update::job_status(c.p))),
         _ => Err(bad("bad op")),
     }
 }
@@ -1200,16 +1943,440 @@ fn mode(c: &Ctx) -> R {
 mod tests {
     use super::*;
 
+    fn applied(st: &str, timed_out: bool, phase: &str) -> Applied {
+        Applied { state: st.into(), message: "m".into(), timed_out, phase: phase.into() }
+    }
+
+    #[test]
+    fn icon_slots_one_per_key_and_capped() {
+        static S: Slots = Slots::new(2);
+        let a = S.take("a").expect("free slot");
+        // the same address while it is being fetched: busy at once, no second download
+        assert!(S.take("a").is_none());
+        let b = S.take("b").expect("second slot");
+        // every slot taken: busy at once (no queue holding HTTP connections, API-2)
+        assert!(S.take("c").is_none());
+        drop(a);
+        let c = S.take("c").expect("slot given back");
+        drop((b, c));
+        assert!(S.take("a").is_some());
+        let r = icon_busy();
+        assert_eq!(r.status, "404 Not Found");
+        assert!(r.headers.iter().any(|h| h.0 == "Retry-After"));
+    }
+
+    #[test]
+    fn head_on_the_api_refused_before_any_action() {
+        let d = std::env::temp_dir().join(format!("concordd-head-{}", std::process::id()));
+        let _ = fs::create_dir_all(d.join("run"));
+        let p = Paths { dir: d.clone(), run: d.join("run"), token: d.join("token"), ..Paths::from_env() };
+        fs::write(&p.token, "t0ken\n").unwrap();
+        let tok = token(&p);
+        assert_eq!(tok, "t0ken");
+        let req = |m: &str, path: &str, t: &str| Request {
+            method: m.into(),
+            path: path.into(),
+            query: "a=update&op=check".into(),
+            headers: vec![("Host".into(), "127.0.0.1:9091".into()), ("X-Token".into(), t.into())],
+            body: Vec::new(),
+        };
+        // API-10: HEAD with the token: 405 from the gate (http.rs) and from handle, nothing run
+        let r = gate(&p, &req("HEAD", "/cgi-bin/api", &tok)).expect("refused");
+        assert_eq!(r.status, "405 Method Not Allowed");
+        assert_eq!(handle(&p, &req("HEAD", "/cgi-bin/api", &tok)).status, "405 Method Not Allowed");
+        // r12 A4: any other method than GET / POST with the token: 405 Allow: GET, POST from the
+        // gate and from handle, nothing run (they used to run as a GET)
+        for m in ["PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "get"] {
+            let r = gate(&p, &req(m, "/cgi-bin/api", &tok)).expect("refused");
+            assert_eq!(r.status, "405 Method Not Allowed", "{m}");
+            assert!(r.headers.iter().any(|h| h.0 == "Allow" && h.1 == "GET, POST"), "{m}");
+            assert_eq!(handle(&p, &req(m, "/cgi-bin/api", &tok)).status, "405 Method Not Allowed", "{m}");
+            // without the token: 401 first, as for HEAD
+            assert_eq!(gate(&p, &req(m, "/cgi-bin/api", "wrong")).expect("refused").status, "401 Unauthorized");
+        }
+        // GET with the token passes the gate; static files need no token
+        assert!(gate(&p, &req("GET", "/cgi-bin/api", &tok)).is_none());
+        assert!(gate(&p, &req("GET", "/index.html", "")).is_none());
+        // r12: HEAD on a static file passes the gate like GET (NetProxy httpapi/server.go:316-318),
+        // with or without a token; only the API refuses it
+        assert!(gate(&p, &req("HEAD", "/index.html", "")).is_none());
+        assert!(gate(&p, &req("HEAD", "/", &tok)).is_none());
+        // HEAD on the API without the token: 401 first, as NetProxy checks the secret before HEAD
+        // (server.go:320-329)
+        assert_eq!(gate(&p, &req("HEAD", "/cgi-bin/api", "wrong")).expect("refused").status, "401 Unauthorized");
+        // no Host: refused before the token is even looked at
+        let mut r = req("POST", "/cgi-bin/api", &tok);
+        r.headers.retain(|h| h.0 != "Host");
+        assert_eq!(gate(&p, &r).expect("refused").status, "403 Forbidden");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn wrong_token_answer_is_held_back_not_slept_in_the_slot() {
+        // bughunt2 #8: the gate no longer sleeps 1 s on a wrong token inside the connection slot;
+        // it returns the 401 at once with a 1 s delay that http.rs waits out after the slot is
+        // given back
+        let d = std::env::temp_dir().join(format!("concordd-badtok-{}", std::process::id()));
+        let _ = fs::create_dir_all(d.join("run"));
+        let p = Paths { dir: d.clone(), run: d.join("run"), token: d.join("token"), ..Paths::from_env() };
+        fs::write(&p.token, "t0ken\n").unwrap();
+        let req = |t: &str| hreq("GET", "/cgi-bin/api", &[("Host", "127.0.0.1:9091"), ("X-Token", t)]);
+        let t0 = std::time::Instant::now();
+        let r = gate(&p, &req("wrong")).expect("refused");
+        assert!(t0.elapsed() < Duration::from_millis(500), "{:?}", t0.elapsed());
+        assert_eq!(r.status, "401 Unauthorized");
+        assert_eq!(r.delay, WRONG_TOKEN_DELAY);
+        // the right token: no answer, nothing held
+        assert!(gate(&p, &req("t0ken")).is_none());
+        // other refusals are not held back
+        let r = gate(&p, &hreq("GET", "/cgi-bin/api", &[("X-Token", "t0ken")])).expect("refused");
+        assert_eq!((r.status, r.delay), ("403 Forbidden", Duration::ZERO));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn hreq(m: &str, path: &str, h: &[(&str, &str)]) -> Request {
+        Request {
+            method: m.into(),
+            path: path.into(),
+            query: String::new(),
+            headers: h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn static_files_get_only_refused_on_the_headers() {
+        // bughunt #1: a POST to a static path with a 16 MiB Content-Length is refused by the gate
+        // (http.rs runs it before any body byte is read), not read whole and then answered 405
+        let p = Paths::from_env();
+        let big = crate::http::MAX_BODY.to_string();
+        for m in ["POST", "PUT", "DELETE", "OPTIONS", "PATCH"] {
+            let r = gate(&p, &hreq(m, "/index.html", &[("Content-Length", &big)])).expect("refused");
+            assert_eq!(r.status, "405 Method Not Allowed", "{m}");
+            assert!(r.headers.iter().any(|h| h.0 == "Allow" && h.1 == "GET, HEAD"), "{m}");
+            assert_eq!(handle(&p, &hreq(m, "/index.html", &[])).status, "405 Method Not Allowed", "{m}");
+        }
+        // r12: HEAD is a GET without the body (NetProxy httpapi/server.go:316-318, panel.go:56
+        // http.ServeContent): it passes, and with a body it is refused like a GET with one
+        assert!(gate(&p, &hreq("HEAD", "/index.html", &[])).is_none());
+        let h = |hd: &[(&str, &str)]| gate(&p, &hreq("HEAD", "/app.js", hd)).map(|r| r.status);
+        assert_eq!(h(&[("Content-Length", "5")]), Some("413 Payload Too Large"));
+        assert_eq!(h(&[("Transfer-Encoding", "chunked")]), Some("411 Length Required"));
+        assert_eq!(h(&[("Content-Length", "0")]), None);
+        // a GET with a body: 413 on the headers; chunked 411; a bad length 400
+        let st = |h: &[(&str, &str)]| gate(&p, &hreq("GET", "/app.js", h)).map(|r| r.status);
+        assert_eq!(st(&[("Content-Length", "5")]), Some("413 Payload Too Large"));
+        assert_eq!(st(&[("Content-Length", &big)]), Some("413 Payload Too Large"));
+        assert_eq!(st(&[("Transfer-Encoding", "chunked")]), Some("411 Length Required"));
+        assert_eq!(st(&[("Content-Length", "x")]), Some("400 Bad Request"));
+        // a plain GET (or an explicit zero length) is served, no token needed
+        assert_eq!(st(&[]), None);
+        assert_eq!(st(&[("Content-Length", "0")]), None);
+    }
+
+    fn icon_dir(tag: &str) -> (std::path::PathBuf, Paths) {
+        let d = std::env::temp_dir().join(format!("concordd-icons-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("run/icons")).unwrap();
+        let p = Paths { dir: d.clone(), run: d.join("run"), pkg_list: d.join("packages.list"), ..Paths::from_env() };
+        (d, p)
+    }
+
+    fn set_age(f: &Path, secs_ago: u64) {
+        let t = std::time::SystemTime::now() - Duration::from_secs(secs_ago);
+        fs::OpenOptions::new().write(true).open(f).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn app_icon_cache_before_any_lookup() {
+        // bughunt #11: a cached icon is served on files alone: apk_path (pm list -f, pm path,
+        // the /data/app walk) is not run, so run/pkgapks is never written
+        let (d, p) = icon_dir("cache");
+        fs::write(&p.pkg_list, "com.a 10100 0 /data/user/0/com.a default:targetSdkVersion=34 3003\n").unwrap();
+        set_age(&p.pkg_list, 600);
+        let png = b"\x89PNG\r\n\x1a\nrest".to_vec();
+        let f = p.run.join("icons/com.a.png");
+        fs::write(&f, &png).unwrap();
+        let rq = Request { query: "a=appicon&p=com.a".into(), ..hreq("GET", "/cgi-bin/api", &[]) };
+        let c = Ctx { p: &p, req: &rq, ini: Ini::load(&d.join("settings.ini")), tok: String::new(), id: String::new() };
+        let r = appicon(&c).ok().expect("served");
+        assert_eq!((r.status, r.body), ("200 OK", png.clone()));
+        assert!(!p.run.join("pkgapks").exists(), "apk_path ran before the cache");
+        // packages.list changed after the icon was cached (an update): looked up again
+        let none = p.run.join("icons/com.a.png.none");
+        set_age(&f, 1200);
+        assert!(!app_icon_fresh(&p, "com.a", &f, &none));
+        // the APK as last listed (pkgapks, read only) newer than the icon: looked up again
+        set_age(&f, 0);
+        assert!(app_icon_fresh(&p, "com.a", &f, &none));
+        let apk = d.join("base.apk");
+        fs::write(&apk, "x").unwrap();
+        fs::write(p.run.join("pkgapks"), format!("com.a {}\n", apk.display())).unwrap();
+        set_age(&f, 300);
+        assert!(!app_icon_fresh(&p, "com.a", &f, &none));
+        // packages.list rewritten but the APK older than the icon: only stamped fresh in the
+        // slot, not read again (the bytes stay, no .none)
+        set_age(&apk, 900);
+        set_age(&f, 800);
+        assert!(!app_icon_fresh(&p, "com.a", &f, &none));
+        refresh_app_icon(Some(&apk), &f, &none);
+        assert!(app_icon_fresh(&p, "com.a", &f, &none));
+        assert_eq!(fs::read(&f).unwrap(), png);
+        assert!(!none.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unknown_package_negative_cached() {
+        // bughunt #11: a package with no APK gets a .none ("0") and is not looked up again (no pm
+        // per request) until packages.list changes
+        let (d, p) = icon_dir("neg");
+        fs::write(&p.pkg_list, "com.a 10100 0 x\n").unwrap();
+        set_age(&p.pkg_list, 600);
+        let f = p.run.join("icons/no.such.png");
+        let none = p.run.join("icons/no.such.png.none");
+        assert!(!app_icon_fresh(&p, "no.such", &f, &none));
+        refresh_app_icon(None, &f, &none);
+        assert_eq!(fs::read_to_string(&none).unwrap().trim(), "0");
+        assert!(!f.exists());
+        assert!(app_icon_fresh(&p, "no.such", &f, &none));
+        let rq = Request { query: "a=appicon&p=no.such".into(), ..hreq("GET", "/cgi-bin/api", &[]) };
+        let c = Ctx { p: &p, req: &rq, ini: Ini::load(&d.join("settings.ini")), tok: String::new(), id: String::new() };
+        assert_eq!(appicon(&c).err().expect("no icon").status, "404 Not Found");
+        assert!(!p.run.join("pkgapks").exists(), "looked up despite the negative cache");
+        // an install since: asked again
+        set_age(&none, 1200);
+        assert!(!app_icon_fresh(&p, "no.such", &f, &none));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn icon_housekeeping_keeps_writes_and_needs_a_list() {
+        // bughunt #12
+        let (d, p) = icon_dir("hk");
+        let ic = p.run.join("icons");
+        for n in ["com.a.png", "com.b.png", "com.b.png.none", "com.a.tmp.concordd", "com.c.png.tmp.concordd"] {
+            fs::write(ic.join(n), "x").unwrap();
+        }
+        set_age(&ic.join("com.c.png.tmp.concordd"), 2 * 3600);
+        // no package list: nothing removed, and the 6-hour stamp not spent
+        icon_housekeeping(&p, &std::collections::HashSet::new());
+        assert_eq!(fs::read_dir(&ic).unwrap().count(), 5);
+        assert!(!p.run.join("icons.stamp").exists());
+        // with a list: the uninstalled app's files go, a write in progress stays, an old leftover goes
+        let known: std::collections::HashSet<String> = ["com.a".to_string()].into_iter().collect();
+        icon_housekeeping(&p, &known);
+        let mut left: Vec<String> =
+            fs::read_dir(&ic).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["com.a.png", "com.a.tmp.concordd"]);
+        // apps() with packages.list unreadable: no housekeeping at all
+        let _ = fs::remove_file(p.run.join("icons.stamp"));
+        let _ = apps(&Paths { pkg_list: d.join("missing.list"), user_dir: d.join("users"), ..p.clone() });
+        assert!(!p.run.join("icons.stamp").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn settings_apply_kept_only_ok_saved() {
         // BUG-1 (NetProxy host/config.go:325-326: any apply error rolls back)
-        let a = |st: &str| format!("\"apply\":{{\"state\":{},\"message\":\"m\"}}", json_str(st));
-        assert!(apply_kept(&a("OK")));
-        assert!(apply_kept(&a("SAVED")));
-        assert!(!apply_kept(&a("REJECTED")));
-        assert!(!apply_kept(&a("ERROR")));
-        assert!(!apply_kept(&a("")));
-        assert!(!apply_kept("garbage"));
+        assert!(applied("OK", false, "committed").kept());
+        assert!(applied("SAVED", false, "saved").kept());
+        assert!(!applied("REJECTED", false, "untouched").kept());
+        assert!(!applied("ERROR", false, "").kept());
+        assert!(!applied("", false, "").kept());
+        assert_eq!(applied("OK", false, "").json(), "\"apply\":{\"state\":\"OK\",\"message\":\"m\"}");
+    }
+
+    #[test]
+    fn runtime_fix_by_phase_and_core_state() {
+        use RuntimeFix::*;
+        // kept: nothing to undo
+        assert_eq!(runtime_fix(true, false, "committed", true, true), None);
+        // N-3: timed out after the core took it (phase read, not guessed): the new settings stay
+        assert_eq!(runtime_fix(false, true, "committed", true, true), None);
+        assert_eq!(runtime_fix(false, true, "saved", false, false), None);
+        // N-3: timed out while generating: the core was never touched
+        assert_eq!(runtime_fix(false, true, "prepared", true, true), Some(Unchanged));
+        // N-3: timed out after the PUT, core still up: state unknown, the old settings applied again
+        assert_eq!(runtime_fix(false, true, "reload", true, true), Some(Reapply));
+        // N-3: timed out half way through a restart: the core is down, started on the old settings
+        assert_eq!(runtime_fix(false, true, "affected", true, false), Some(Start));
+        // N-2: refused, or put back with its listeners running: nothing to do for the core
+        assert_eq!(runtime_fix(false, false, "untouched", true, true), Some(Unchanged));
+        // N-2: put-back not taken: the old settings applied again
+        assert_eq!(runtime_fix(false, false, "affected", true, true), Some(Reapply));
+        // N-2: stopped after the put-back failed its listeners too / restart failed: started again
+        assert_eq!(runtime_fix(false, false, "affected", true, false), Some(Start));
+        // not running before: the files only (NetProxy journal.WasRunning)
+        assert_eq!(runtime_fix(false, false, "affected", false, false), Some(Unchanged));
+        assert_eq!(runtime_fix(false, true, "reload", false, true), Some(Unchanged));
+    }
+
+    #[test]
+    fn no_time_left_is_unknown_not_reapply() {
+        use RuntimeFix::*;
+        // fix14 #5: PUT unanswered, no time left to restart (phase unknown): the files only, no
+        // second full `service apply` under the lock
+        assert_eq!(runtime_fix(false, false, "unknown", true, true), Some(Unknown));
+        assert_eq!(runtime_fix(false, true, "unknown", true, true), Some(Unknown));
+        // the core is gone meanwhile: started on the restored settings as before
+        assert_eq!(runtime_fix(false, false, "unknown", true, false), Some(Start));
+        // not running before: the files only
+        assert_eq!(runtime_fix(false, false, "unknown", false, true), Some(Unchanged));
+        // still a reload left at "reload" (cut off after the PUT) is re-applied
+        assert_eq!(runtime_fix(false, true, "reload", true, true), Some(Reapply));
+        let u = unknown_undo("应用失败，已恢复原设置（本次修改未保存）");
+        assert_eq!(u.runtime, "unknown");
+        assert!(u.message.contains("核心当前状态未知"));
+        assert!(u.json().starts_with("\"restored\":true,\"runtime\":\"unknown\",\"runtime_error\":"));
+    }
+
+    #[test]
+    fn forced_kill_is_never_started_again() {
+        use RuntimeFix::*;
+        // R1 (r12): phase cleanup_failed (the core had to be killed) wins over every other case:
+        // the core is down now and was running before, which alone would have been Start
+        assert_eq!(runtime_fix(false, false, "cleanup_failed", true, false), Some(Forced));
+        assert_eq!(runtime_fix(false, true, "cleanup_failed", true, false), Some(Forced));
+        assert_eq!(runtime_fix(false, false, "cleanup_failed", true, true), Some(Forced));
+        // the same core state without the kill is still started again
+        assert_eq!(runtime_fix(false, false, "affected", true, false), Some(Start));
+        let u = forced_undo("应用失败，已恢复原设置（本次修改未保存）");
+        assert_eq!(u.runtime, "failed");
+        assert!(u.message.contains("自动恢复运行已暂停") && u.message.contains("请重启设备后重试"));
+        assert!(u.json().starts_with("\"restored\":true,\"runtime\":\"failed\",\"runtime_error\":"));
+    }
+
+    // M1 (r12 §271): a failed recovery start that had to kill the core is a forced kill in the
+    // transaction (NetProxy config_transaction.go:390-394 markCleanupFailed); any other failure,
+    // or a success, is not
+    #[test]
+    fn recovery_start_killed_is_forced() {
+        let killed = crate::supervisor::forced_message(true);
+        assert!(start_recovery_forced(1, &killed));
+        assert!(start_recovery_forced(2, &format!("启动失败：端口被占用；{killed}")));
+        // the start failed but its clean-up stopped the core normally
+        assert!(!start_recovery_forced(1, "启动失败：核心未就绪"));
+        assert!(!start_recovery_forced(1, ""));
+        // refused because of an earlier kill in this boot: already marked, not a new kill
+        assert!(!start_recovery_forced(1, crate::supervisor::CLEANUP_PAUSED));
+        // exit 0 never marks
+        assert!(!start_recovery_forced(0, &killed));
+    }
+
+    // B2 / A1 / A3 (r12): the panel waits at least the daemon's worst case for each action that
+    // takes the state lock and runs scripts under their limits (panel/src/api.ts timeoutFor,
+    // BACKEND_WORST_SECS). The panel used to give up first: mode 165 s < 170 s, profile_add 300 s <
+    // 350 s, profile_update 300 / 420 s < 350 / 470 s, kitecn_update 210 s < 350 s, script with a
+    // url 270 s < 440 s, core op=stop 75 s < 80 s
+    #[test]
+    fn panel_waits_at_least_the_daemons_worst_case() {
+        let ts = include_str!("../../../panel/src/api.ts");
+        let num = |name: &str| -> u64 {
+            let pre = format!("export const {name} = ");
+            let l = ts.lines().find_map(|l| l.strip_prefix(pre.as_str())).unwrap_or_else(|| panic!("{name} missing"));
+            l.trim_end_matches(';').trim().parse().unwrap_or_else(|_| panic!("{name}: {l}"))
+        };
+        // the panel's copies are the daemon's limits
+        let consts = [
+            ("LOCK_WAIT_SECS", LOCK_WAIT.as_secs()),
+            ("APPLY_LIMIT_SECS", Limit::Apply.secs()),
+            ("RECOVER_LIMIT_SECS", Limit::Recover.secs()),
+            ("DOWNLOAD_LIMIT_SECS", Limit::Download.secs()),
+            ("UPDATE_ALL_LIMIT_SECS", Limit::UpdateAll.secs()),
+            ("START_LIMIT_SECS", Limit::Start.secs()),
+            ("STOP_LIMIT_SECS", Limit::Stop.secs()),
+            ("QUICK_LIMIT_SECS", Limit::Quick.secs()),
+        ];
+        for (n, v) in consts {
+            assert_eq!(num(n), v, "{n}");
+        }
+        let margin = num("WAIT_MARGIN_SECS");
+        assert!(margin > 0);
+        // BACKEND_WORST_SECS.<action>: `A + 2 * B + C`, evaluated from the panel's own constants
+        let block = ts.split("export const BACKEND_WORST_SECS = {").nth(1).expect("BACKEND_WORST_SECS");
+        let block = block.split("} as const;").next().unwrap();
+        let eval = |action: &str| -> u64 {
+            let pre = format!("  {action}: ");
+            let e =
+                block.lines().find_map(|l| l.strip_prefix(pre.as_str())).unwrap_or_else(|| panic!("{action} missing"));
+            e.trim_end_matches(',')
+                .split('+')
+                .map(|t| {
+                    let t = t.trim();
+                    match t.split_once('*') {
+                        Some((k, n)) => k.trim().parse::<u64>().unwrap() * num(n.trim()),
+                        None => num(t),
+                    }
+                })
+                .sum()
+        };
+        // the daemon's worst case: the state lock, then each step at its limit
+        let daemon = |steps: &[Limit]| LOCK_WAIT.as_secs() + steps.iter().map(|l| l.secs()).sum::<u64>();
+        use Limit::*;
+        for (action, worst) in [
+            ("mode", daemon(&[Apply])),
+            ("profile_add", daemon(&[Download, Apply])),
+            ("profile_update", daemon(&[Download, Apply])),
+            ("profile_update_all", daemon(&[UpdateAll, Apply])),
+            // kitecn.rs update_now: the download, then its reload under Limit::Apply
+            ("kitecn_update", daemon(&[Download, Apply])),
+            // profile.rs put-script fetches the url (Limit::Download), then post_then_apply
+            ("script_url", daemon(&[Download, Apply, Recover])),
+            ("settings", daemon(&[Apply, Apply, Recover])),
+            ("profile_edit", daemon(&[Apply, Recover])),
+            ("core_stop", daemon(&[Stop, Quick])),
+            ("core_start", daemon(&[Start, Quick])),
+        ] {
+            let panel = eval(action) + margin;
+            assert!(panel >= worst, "{action}: panel waits {panel} s < daemon {worst} s");
+            assert!(ts.contains(&format!("s(BACKEND_WORST_SECS.{action})")), "{action}: timeoutFor uses it");
+        }
+        assert!(ts.contains("const s = (sec: number) => (sec + WAIT_MARGIN_SECS) * 1000;"));
+    }
+
+    // A2 (r12): every a=options switch on its own (IPV6=11 / SNIFFER=10 / a repeated key are refused)
+    #[test]
+    fn options_switches_are_single_bits() {
+        for ok in ["", "0", "1"] {
+            assert!(options_bool(ok), "{ok:?}");
+        }
+        for bad in ["11", "10", "2", "01", "1\n1", " 1", "true"] {
+            assert!(!options_bool(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn recovery_timeout_is_said_with_its_limit() {
+        // R1-3 (r12): NetProxy's rollback budget (config_transaction.go:339), said in the answer
+        assert_eq!(Limit::Recover.secs(), 90);
+        assert_eq!(recover_timeout("启动"), "启动超时（90 秒），已终止，未再次启动核心");
+        assert!(recover_timeout("重新应用原设置").contains("未再次启动核心"));
+    }
+
+    #[test]
+    fn snapshot_only_not_found_is_no_file() {
+        // N-4: NetProxy config_transaction.go:169-176 (os.IsNotExist only)
+        let d = std::env::temp_dir().join(format!("concordd-n4-{}", std::process::id()));
+        let _ = fs::create_dir_all(d.join("dir"));
+        fs::write(d.join("f"), b"A=1\n").unwrap();
+        assert_eq!(snapshot(&d.join("f")).unwrap(), Some(b"A=1\n".to_vec()));
+        assert_eq!(snapshot(&d.join("missing")).unwrap(), None);
+        // a read error that is not NotFound (here EISDIR) is an error, not "no file": the write
+        // is refused and nothing would be deleted on restore
+        assert!(snapshot(&d.join("dir")).is_err());
+        assert!(d.join("dir").is_dir());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn undo_answer_keys() {
+        // N-5: the panel reads restored (files put back) and runtime (the core) apart
+        let u = Undo { message: "x".into(), runtime: "failed", runtime_error: "e".into() };
+        assert_eq!(u.json(), "\"restored\":true,\"runtime\":\"failed\",\"runtime_error\":\"e\"");
+        let u = Undo { message: "x".into(), runtime: "unchanged", runtime_error: String::new() };
+        assert_eq!(u.json(), "\"restored\":true,\"runtime\":\"unchanged\"");
     }
 
     #[test]
@@ -1222,13 +2389,83 @@ mod tests {
         fs::write(&sp, &old).unwrap();
         ini_set(&sp, "EBPF_LOCAL_DATA_PLANE", "cgroup").unwrap();
         assert_ne!(fs::read(&sp).unwrap(), old);
-        restore_settings(&sp, Some(&old)).unwrap();
+        restore_file(&sp, Some(&old)).unwrap();
         assert_eq!(fs::read(&sp).unwrap(), old);
         // no file before the write: none after the restore
-        restore_settings(&sp, None).unwrap();
+        restore_file(&sp, None).unwrap();
         assert!(!sp.exists());
-        restore_settings(&sp, None).unwrap();
+        restore_file(&sp, None).unwrap();
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn write_failed_puts_every_file_back() {
+        // fix14-2 #2 / #6 (NetProxy host/config.go:280-282: a failed write rolls the transaction
+        // back): options writes override/options then SUB_DNS, settings key after key; a write
+        // that fails half way puts back the ones before it and answers 500 with restored
+        let d = std::env::temp_dir().join(format!("concordd-fx2-wf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let (sp, of) = (d.join("settings.ini"), d.join("options"));
+        let ini0 = b"SUB_UA=\"a\"\nAUTO_START=\"1\"\n".to_vec();
+        fs::write(&sp, &ini0).unwrap();
+        // override/options did not exist before the write: it is removed again
+        let txn = Txn::of(&[of.as_path(), sp.as_path()], false).unwrap();
+        crate::util::write_atomic(&of, b"LOG_LEVEL=debug\n", 0o600).unwrap();
+        ini_set(&sp, "SUB_UA", "b").unwrap();
+        // the next key cannot be written (its temporary file is taken by a directory)
+        let tmp = sp.with_extension("tmp.concordd");
+        fs::create_dir_all(&tmp).unwrap();
+        let e = ini_set(&sp, "AUTO_START", "0").unwrap_err();
+        fs::remove_dir_all(&tmp).unwrap();
+        let r = txn.write_failed("settings.ini（AUTO_START）", &e);
+        assert_eq!(r.status, "500 Internal Server Error");
+        let b = String::from_utf8(r.body).unwrap();
+        assert!(b.contains("\"restored\":true"), "{b}");
+        assert!(b.contains("写入 settings.ini（AUTO_START） 失败，已恢复原设置"), "{b}");
+        assert_eq!(fs::read(&sp).unwrap(), ini0);
+        assert!(!of.exists());
+        // the put-back itself fails: restored false, and it says why
+        let txn = Txn::of(&[sp.as_path()], false).unwrap();
+        ini_set(&sp, "SUB_UA", "c").unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        let r = txn.write_failed("settings.ini（SUB_UA）", &"x");
+        fs::remove_dir_all(&tmp).unwrap();
+        let b = String::from_utf8(r.body).unwrap();
+        assert!(b.contains("\"restored\":false") && b.contains("且恢复原设置失败"), "{b}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn profile_edit_files_and_undo_answer() {
+        // fix14-2 #2: post_then_apply snapshots what each put writes (NetProxy config.go:254-257:
+        // the snapshots before any write)
+        let d = Path::new("/p/id1");
+        assert_eq!(profile_files(d, "put-yaml"), vec![d.join("config.yaml"), d.join("config.bak"), d.join("meta")]);
+        assert_eq!(profile_files(d, "put-rules"), vec![d.join("rules")]);
+        assert_eq!(profile_files(d, "put-script"), vec![d.join("script.js"), d.join("script_url")]);
+        assert!(profile_files(d, "select").is_empty());
+        // a rejected apply: the rules file back to what it held
+        let t = std::env::temp_dir().join(format!("concordd-fx2-pf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        fs::create_dir_all(&t).unwrap();
+        fs::write(t.join("rules"), b"DOMAIN,a,DIRECT\n").unwrap();
+        let files = profile_files(&t, "put-rules");
+        let refs: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let txn = Txn::of(&refs, false).unwrap();
+        fs::write(t.join("rules"), b"DOMAIN,b,DIRECT\n").unwrap();
+        txn.restore_disk().unwrap();
+        assert_eq!(fs::read(t.join("rules")).unwrap(), b"DOMAIN,a,DIRECT\n");
+        let _ = fs::remove_dir_all(&t);
+        // the answer: the apply alone when kept, else message + restored + runtime + apply
+        let a = applied("OK", false, "committed");
+        assert_eq!(undo_extra(None, &a), a.json());
+        let u = Undo { message: "m2".into(), runtime: "unchanged", runtime_error: String::new() };
+        let r = applied("REJECTED", false, "untouched");
+        assert_eq!(
+            undo_extra(Some(u), &r),
+            format!("\"message\":\"m2\",\"restored\":true,\"runtime\":\"unchanged\",{}", r.json())
+        );
     }
 
     #[test]
@@ -1279,7 +2516,10 @@ mod tests {
             st.starts_with("200") && b.starts_with("{\"ok\":true,\"mode\":\"configured\",\"raw\":false,"),
             "{st} {b}"
         );
-        assert!(b.contains(&format!("\"report\":{report}")) && b.contains("\"text\":\"结论: eBPF 能力预检通过"), "{b}");
+        assert!(
+            b.contains(&format!("\"report\":{report}")) && b.contains("\"text\":\"结论: 可用（eBPF 能力预检通过）"),
+            "{b}"
+        );
         let (st, b) = call(&p, "a=ebpf_diag&scope=bogus");
         assert!(st.starts_with("500") && b.contains("\"code\":\"ebpf.status_failed\""), "{st} {b}");
         let report = go_report("unsupported");
@@ -1292,6 +2532,14 @@ mod tests {
             "{b}"
         );
         assert!(b.contains(&format!("\"content\":{}", json_str(&report))), "{b}");
+        // review diag-1/2, host/ebpf.go:53-55: an inconclusive report is 422 ebpf.unsupported, and
+        // its text says 无法确认, never 可用
+        let report = go_report("inconclusive");
+        let p = stub_core(&report, "x\n", 1);
+        let (st, b) = call(&p, "a=ebpf_diag");
+        assert!(st.starts_with("422") && b.contains("\"code\":\"ebpf.unsupported\""), "{st} {b}");
+        assert!(b.contains("\"text\":\"结论: 无法确认：1 项必要检查查不出"), "{b}");
+        assert!(!b.contains("结论: 可用"), "{b}");
         // response.go:34-35, contract/result.go:40-41: a run past the time limit is 504 api.timeout
         let r = match ebpf_diag_answer(Err(crate::ebpfdiag::DiagError::Aborted("操作超时".into()))) {
             Ok(r) | Err(r) => r,

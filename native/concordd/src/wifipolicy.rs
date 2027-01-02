@@ -5,9 +5,11 @@
 //! - Only while WIFI_POLICY_ENABLED=1 concordd listens to the kernel's rtnetlink (link, address,
 //!   route, rule) and nl80211 (mlme) events; no polling, no `cmd` / `dumpsys` fallback. Reading
 //!   kernel state is not running `ip` / `iptables` / `tc` (§12.5).
-//! - It judges the actual default uplink: the table of Android's default-network rule (fwmark
-//!   0/0xffff, the lowest priority) or the main table elsewhere, and that table's default route's
-//!   interface. A Wi-Fi station uplink: its SSID (nl80211); blacklist hit, or whitelist miss → the
+//! - It judges the actual default uplink the way NetProxy does (`rtnl::pick_uplink`): the tables
+//!   of Android's default-network rules (fwmark 0/0xffff) in priority order, or the main table
+//!   elsewhere, and in them the first default route by metric whose interface is up and not a
+//!   tun / tuntap / wireguard / loopback (nor kite's concord6 or `sbt…`): 464XLAT's `v4-wlan0`
+//!   is skipped for the Wi-Fi's own `wlan0`. A Wi-Fi station uplink: its SSID (nl80211); blacklist hit, or whitelist miss → the
 //!   actual mode becomes `direct`; else the default mode. Not a Wi-Fi (mobile data, Ethernet):
 //!   WIFI_PROXY_ON_NON_WIFI=1 → default mode, 0 → direct. The hotspot is never the uplink. An
 //!   unknown network (no default route, a station whose SSID cannot be read) keeps what it was;
@@ -16,9 +18,14 @@
 //! - A change goes through mode.rs (§12.3): direct takes the eBPF DNS off for that time (a
 //!   regeneration and reload only when that changes the listener), leaving restores the default
 //!   mode and the saved DNS preferences. The core keeps running; no node is picked.
+//! - A pass that could not finish (the state lock busy past 60 s, or the switch failed) is not
+//!   dropped: it stays pending and is retried after 1 min, doubling up to 1 h (NetProxy
+//!   worker.go:25-26 / :297-330 transient retry), or sooner on a network event or `wake`. A busy
+//!   lock only repeats the judgment; the core is switched again only when a switch itself failed
+//!   (`Pending::switch`, fix14 #6).
 //! - SSIDs are masked in the log (status shows them to the panel, which needs them for the lists).
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::mode::{self, State};
 use crate::settings::Ini;
@@ -227,12 +234,23 @@ pub fn wake() {
     }
 }
 
-fn drain(fd: i32) {
+/// Read everything queued on an event socket. false: the socket broke (an error other than
+/// "nothing more" / a dropped-events overflow / an interrupt), so it is resubscribed (bughunt2 #3).
+fn drain(fd: i32) -> bool {
     let mut b = [0u8; 16384];
     loop {
         let n = unsafe { libc::recv(fd, b.as_mut_ptr() as *mut libc::c_void, b.len(), libc::MSG_DONTWAIT) };
-        if n <= 0 {
-            break;
+        if n > 0 {
+            continue;
+        }
+        if n == 0 {
+            return true;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            // ENOBUFS: the kernel dropped events; the pass that follows looks at the network anyway
+            Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK || e == libc::ENOBUFS => return true,
+            _ => return false,
         }
     }
 }
@@ -253,16 +271,290 @@ fn wait(fds: &[i32], ms: i32) -> Vec<bool> {
     p.iter().map(|x| x.revents & libc::POLLIN != 0).collect()
 }
 
+// ------------------------------------------------------------------ retry (API-4)
+
+/// NetProxy dfa0788 worker/worker.go:25-26 `workerTransientRetryBase` / `workerTransientRetryMax`
+pub const RETRY_BASE: Duration = Duration::from_secs(60);
+pub const RETRY_MAX: Duration = Duration::from_secs(3600);
+
+/// The wait before retry `attempt` (1 = the first retry): NetProxy worker.go:330-350
+/// `workerRetryDelay` for a transient failure (the base, doubled per attempt, capped at the max).
+pub fn retry_delay(attempt: u32) -> Duration {
+    let mut d = RETRY_BASE;
+    for _ in 1..attempt.max(1) {
+        if d >= RETRY_MAX {
+            break;
+        }
+        if d > RETRY_MAX / 2 {
+            d = RETRY_MAX;
+            break;
+        }
+        d *= 2;
+    }
+    d.min(RETRY_MAX)
+}
+
+// ------------------------------------------------------------------ event subscriptions (bughunt2 #3)
+
+/// The first wait before subscribing again: NetProxy dfa0788 worker/network.go:195
+/// (`runNetworkEventSource`, `retry := time.Second`)
+pub const SUB_RETRY_FIRST: Duration = Duration::from_secs(1);
+/// The longest wait, and how long a subscription must have lived for the wait to start over at
+/// [`SUB_RETRY_FIRST`]: NetProxy worker/network.go:16 `networkEventRetryInterval`, :207-216
+pub const SUB_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// When an event socket is next subscribed: NetProxy worker/network.go:194-219
+/// `runNetworkEventSource` (1 s, doubled per failure, capped at 30 s; back to 1 s once a
+/// subscription had lived 30 s).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resub {
+    delay: Duration,
+    /// Some: subscribed since then
+    up_since: Option<Instant>,
+    /// down: the next attempt is due then
+    due: Instant,
+}
+
+impl Resub {
+    /// Not subscribed yet; the first attempt is due now
+    pub fn new(now: Instant) -> Resub {
+        Resub { delay: SUB_RETRY_FIRST, up_since: None, due: now }
+    }
+    /// An attempt succeeded
+    pub fn up(&mut self, now: Instant) {
+        self.up_since = Some(now);
+    }
+    /// An attempt failed, or a live subscription broke: the next attempt waits
+    pub fn failed(&mut self, now: Instant) {
+        if let Some(t) = self.up_since.take() {
+            if now.saturating_duration_since(t) >= SUB_RETRY_MAX {
+                self.delay = SUB_RETRY_FIRST;
+            }
+        }
+        self.due = now + self.delay;
+        self.delay = (self.delay * 2).min(SUB_RETRY_MAX);
+    }
+    pub fn is_up(&self) -> bool {
+        self.up_since.is_some()
+    }
+    /// Down and the next attempt is due
+    pub fn is_due(&self, now: Instant) -> bool {
+        self.up_since.is_none() && now >= self.due
+    }
+    /// ms until the next attempt (None: subscribed, nothing to retry)
+    pub fn due_ms(&self, now: Instant) -> Option<i32> {
+        if self.up_since.is_some() {
+            return None;
+        }
+        Some(ms_until(now, self.due))
+    }
+}
+
+fn ms_until(now: Instant, at: Instant) -> i32 {
+    let d = at.saturating_duration_since(now);
+    // round up so the poll does not wake a hair early and spin
+    i32::try_from((d.as_micros() + 999) / 1000).unwrap_or(i32::MAX)
+}
+
+/// The sooner of poll timeouts (-1: no timeout)
+pub fn sooner(a: i32, b: Option<i32>) -> i32 {
+    match b {
+        None => a,
+        Some(b) if a < 0 => b,
+        Some(b) => a.min(b),
+    }
+}
+
+/// How long the events must stay quiet before the policy judges (a connect is link + address +
+/// route + rule, a burst of events in a few hundred milliseconds)
+pub const SETTLE_MS: i32 = 800;
+/// B4: the longest a burst is let settle, from its first event. Events that never stay quiet for
+/// SETTLE_MS (RAs or addresses changing all the time, a flapping VPN or hotspot, nl80211 MLME
+/// events while scanning) would otherwise put off the judgement, and a pending retry, for as long
+/// as they last; at this limit the policy judges once anyway.
+pub const SETTLE_MAX: Duration = Duration::from_secs(4);
+
+/// How long to wait for the next event of a burst that began at `first`, at `now`: SETTLE_MS, or
+/// what is left of SETTLE_MAX when that is less; None once SETTLE_MAX has passed (judge now).
+pub fn settle_wait_ms(first: Instant, now: Instant) -> Option<i32> {
+    let left = SETTLE_MAX.checked_sub(now.saturating_duration_since(first)).filter(|d| !d.is_zero())?;
+    Some(ms_until(now, now + left).min(SETTLE_MS))
+}
+
+/// Let a burst of events that began at `first` settle. Each round `round(now, wait)` reads the
+/// events that came (now: the clock's reading for it) and, with Some(ms), waits up to ms for
+/// another, answering whether one came; with None (SETTLE_MAX has passed) it waits for nothing
+/// and the burst ends. It ends as well once a wait passes with no event.
+pub fn settle(first: Instant, now: &mut dyn FnMut() -> Instant, round: &mut dyn FnMut(Instant, Option<i32>) -> bool) {
+    loop {
+        let t = now();
+        let ms = settle_wait_ms(first, t);
+        if !round(t, ms) || ms.is_none() {
+            break;
+        }
+    }
+}
+
+/// One event socket the thread keeps open while the policy is on (rtnetlink or nl80211's mlme)
+pub struct Sub {
+    name: &'static str,
+    open: fn() -> Option<i32>,
+    fd: Option<i32>,
+    back: Resub,
+    /// the current failure streak was logged
+    warned: bool,
+}
+
+impl Sub {
+    pub fn new(name: &'static str, open: fn() -> Option<i32>, now: Instant) -> Sub {
+        Sub { name, open, fd: None, back: Resub::new(now), warned: false }
+    }
+    /// the fd to poll (-1: none)
+    pub fn fd(&self) -> i32 {
+        self.fd.unwrap_or(-1)
+    }
+    /// Subscribe when down and due. true: a subscription was made now (the caller looks at the
+    /// network once more, as NetProxy's source notifies right after subscribing:
+    /// worker/network_events_unix.go:100).
+    pub fn ensure(&mut self, now: Instant, log: &mut dyn FnMut(&str)) -> bool {
+        if self.fd.is_some() || !self.back.is_due(now) {
+            return false;
+        }
+        match (self.open)() {
+            Some(fd) => {
+                self.fd = Some(fd);
+                self.back.up(now);
+                if self.warned {
+                    log(&format!("订阅 {} 已恢复", self.name));
+                }
+                self.warned = false;
+                true
+            }
+            None => {
+                self.back.failed(now);
+                if !self.warned {
+                    log(&format!("订阅 {} 失败，按退避重试（1 秒起，最长 30 秒）", self.name));
+                }
+                self.warned = true;
+                false
+            }
+        }
+    }
+    /// The socket broke: close it, subscribe again after the backoff
+    pub fn broke(&mut self, now: Instant, log: &mut dyn FnMut(&str)) {
+        self.close_fd();
+        self.back.failed(now);
+        if !self.warned {
+            log(&format!("{} 事件订阅中断，按退避重新订阅", self.name));
+        }
+        self.warned = true;
+    }
+    /// The policy went off: close and start over next time it is on
+    pub fn reset(&mut self, now: Instant) {
+        self.close_fd();
+        self.back = Resub::new(now);
+        self.warned = false;
+    }
+    pub fn due_ms(&self, now: Instant) -> Option<i32> {
+        self.back.due_ms(now)
+    }
+    fn close_fd(&mut self) {
+        if let Some(fd) = self.fd.take() {
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
+impl Drop for Sub {
+    fn drop(&mut self) {
+        self.close_fd();
+    }
+}
+
+/// One round's opening while the policy is on: subscribe first, then judge (bughunt2 #3;
+/// NetProxy worker/network.go:103-107 starts the event source before the first evaluation at
+/// :154), so a change between the look and the subscription is not lost.
+pub fn open_then_pass(subs: &mut [Sub], now: Instant, log: &mut dyn FnMut(&str), pass: &mut dyn FnMut()) {
+    for s in subs.iter_mut() {
+        s.ensure(now, log);
+    }
+    pass();
+}
+
+/// How a pass ended (fix14 #6: a busy lock is not a failed switch)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Outcome {
+    /// judged, and the core is where the decision wants it
+    Settled,
+    /// the state lock stayed busy: nothing was judged; only the judgment is repeated
+    LockBusy,
+    /// judged, but bringing the core to the decision failed: the switch is repeated
+    SwitchFailed,
+}
+
+/// What the thread keeps between passes: whether the first pass is still to settle, how many
+/// passes in a row left their decision pending, and whether a switch itself is owed (a failed
+/// `mode::switch`; a busy lock never sets it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pending {
+    pub first: bool,
+    pub attempt: u32,
+    pub switch: bool,
+}
+
+impl Default for Pending {
+    fn default() -> Pending {
+        Pending { first: true, attempt: 0, switch: false }
+    }
+}
+
+impl Pending {
+    /// A pass ended: anything but Settled keeps the decision pending (and the first pass's
+    /// default for an unknown network); SwitchFailed also owes the switch, LockBusy keeps what
+    /// was owed before.
+    pub fn done(&mut self, o: Outcome) {
+        match o {
+            Outcome::Settled => {
+                self.first = false;
+                self.attempt = 0;
+                self.switch = false;
+            }
+            Outcome::LockBusy => self.attempt = self.attempt.saturating_add(1),
+            Outcome::SwitchFailed => {
+                self.attempt = self.attempt.saturating_add(1);
+                self.switch = true;
+            }
+        }
+    }
+
+    /// The poll timeout until the retry is due (ms; -1: nothing pending, wait for an event)
+    pub fn poll_ms(&self) -> i32 {
+        if self.attempt == 0 {
+            -1
+        } else {
+            i32::try_from(retry_delay(self.attempt).as_millis()).unwrap_or(i32::MAX)
+        }
+    }
+}
+
 /// Apply what the policy decided now (takes the state lock). `first`: the first look since the
-/// daemon started (an unknown network then means the default mode).
-pub fn evaluate(p: &Paths, first: bool) {
+/// daemon started (an unknown network then means the default mode). `retry_switch`: an earlier
+/// switch failed, so the core is brought to the actual mode even when the decision itself did not
+/// change (`mode::switch` only acts on a difference). A pass that only found the lock busy owes
+/// no switch (fix14 #6): its retry judges again and switches only on a change.
+pub fn evaluate(p: &Paths, first: bool, retry_switch: bool) -> Outcome {
+    evaluate_within(p, first, retry_switch, Duration::from_secs(60))
+}
+
+/// [`evaluate`] waiting at most `lock_wait` for the state lock
+fn evaluate_within(p: &Paths, first: bool, retry_switch: bool, lock_wait: Duration) -> Outcome {
     let ini = Ini::load(&p.settings_ini());
     let pol = Policy::from_ini(&ini);
     let seen = if pol.enabled { observe() } else { Seen::default() };
     let want = decide(&pol, &seen).or(first.then_some(false));
-    let Some(_g) = crate::util::STATE_LOCK.take(p, Duration::from_secs(60)) else {
-        crate::util::log(p, "wifi-policy", "状态锁一直被占用，本次没有判定");
-        return;
+    let Some(_g) = crate::util::STATE_LOCK.take(p, lock_wait) else {
+        crate::util::log(p, "wifi-policy", "状态锁一直被占用，本次没有判定，稍后重试");
+        return Outcome::LockBusy;
     };
     let mut st = State::load(&p.run);
     let before = st.clone();
@@ -273,13 +565,16 @@ pub fn evaluate(p: &Paths, first: bool) {
     if let Some(w) = want {
         st.policy_direct = w;
     }
-    if !changed {
-        if st != before {
-            st.save(&p.run);
-        }
-        return;
+    if st != before {
+        st.save(&p.run);
     }
-    st.save(&p.run);
+    if !changed && !retry_switch {
+        return Outcome::Settled;
+    }
+    if !changed {
+        crate::util::log(p, "wifi-policy", "重试上次未完成的模式切换");
+        return switch_now(p, &ini);
+    }
     let why = match (&seen.ssid, seen.wifi, st.policy_direct) {
         (Some(s), true, true) => format!("Wi-Fi「{}」命中策略，切到 direct", mask_ssid(s)),
         (Some(s), true, false) => format!("Wi-Fi「{}」不在策略范围，恢复默认模式", mask_ssid(s)),
@@ -287,6 +582,12 @@ pub fn evaluate(p: &Paths, first: bool) {
         _ => "恢复默认模式".to_string(),
     };
     crate::util::log(p, "wifi-policy", &why);
+    switch_now(p, &ini)
+}
+
+/// `mode::switch` with the plain apply (caller holds the state lock); a failure is noted in the
+/// state and leaves the pass unsettled with the switch owed.
+fn switch_now(p: &Paths, ini: &Ini) -> Outcome {
     let apply = || -> Result<(), String> {
         let o = crate::util::run_service(p, &["apply"], true, crate::util::Limit::Apply);
         let last = crate::util::tail_lines(o.stdout.trim_end(), 1);
@@ -298,10 +599,14 @@ pub fn evaluate(p: &Paths, first: bool) {
             Err(last.splitn(2, ' ').nth(1).unwrap_or(&last).to_string())
         }
     };
-    if let Err(e) = mode::switch(p, &ini, &apply) {
-        let mut st = State::load(&p.run);
-        st.note = format!("切换核心模式失败：{e}");
-        st.save(&p.run);
+    match mode::switch(p, ini, &apply) {
+        Ok(_) => Outcome::Settled,
+        Err(e) => {
+            let mut st = State::load(&p.run);
+            st.note = format!("切换核心模式失败：{e}（稍后重试）");
+            st.save(&p.run);
+            Outcome::SwitchFailed
+        }
     }
 }
 
@@ -315,47 +620,91 @@ pub fn start(p: std::sync::Arc<Paths>) {
     }
     let _ = WAKE_FD.set(efd);
     std::thread::spawn(move || {
-        let mut first = true;
+        let mut pend = Pending::default();
+        // when the pending decision's retry is due (None: nothing pending)
+        let mut retry_at: Option<Instant> = None;
+        let pass = |pend: &mut Pending, retry_at: &mut Option<Instant>| {
+            let o = evaluate(&p, pend.first, pend.switch);
+            pend.done(o);
+            *retry_at = None;
+            if o != Outcome::Settled {
+                let d = retry_delay(pend.attempt);
+                *retry_at = Some(Instant::now() + d);
+                crate::util::log(
+                    &p,
+                    "wifi-policy",
+                    &format!("本次判定未完成，{} 秒后重试（第 {} 次）", d.as_secs(), pend.attempt),
+                );
+            }
+        };
+        let lp = p.clone();
+        let mut log = move |m: &str| crate::util::log(&lp, "wifi-policy", m);
+        // the event sockets outlive a wake while the policy stays on (bughunt2 #3): they are not
+        // torn down and rebuilt around every pass
+        let now = Instant::now();
+        let mut subs = [Sub::new("rtnetlink", rtnl::events, now), Sub::new("nl80211", nl80211::mlme_events, now)];
         loop {
-            evaluate(&p, first);
-            first = false;
             let ini = Ini::load(&p.settings_ini());
             if !mode::policy_on(&ini) {
-                // off: nothing to listen to until the settings change
-                while !wait(&[efd], -1)[0] {}
-                read_wake(efd);
+                for s in subs.iter_mut() {
+                    s.reset(Instant::now());
+                }
+                pass(&mut pend, &mut retry_at);
+                // off: nothing to listen to until the settings change (or a pending retry is due)
+                if pend.attempt == 0 {
+                    while !wait(&[efd], -1)[0] {}
+                    read_wake(efd);
+                } else if wait(&[efd], pend.poll_ms())[0] {
+                    read_wake(efd);
+                }
                 continue;
             }
-            let rt = rtnl::events();
-            let nl = nl80211::mlme_events();
-            if rt.is_none() {
-                crate::util::log(&p, "wifi-policy", "订阅 rtnetlink 失败，网络变化不会被察觉（设置变化时仍会判定）");
-            }
-            let fds = [efd, rt.unwrap_or(-1), nl.unwrap_or(-1)];
+            open_then_pass(&mut subs, Instant::now(), &mut log, &mut || pass(&mut pend, &mut retry_at));
             loop {
-                let r = wait(&fds, -1);
+                let now = Instant::now();
+                let mut ms = retry_at.map_or(-1, |t| ms_until(now, t));
+                for s in &subs {
+                    ms = sooner(ms, s.due_ms(now));
+                }
+                let fds = [efd, subs[0].fd(), subs[1].fd()];
+                let r = wait(&fds, ms);
                 if r[0] {
                     read_wake(efd);
                     break;
                 }
+                let mut look = false;
                 if r[1] || r[2] {
-                    // let a burst of events settle (a connect is link + address + route + rule)
-                    loop {
-                        for &fd in &fds[1..] {
-                            if fd >= 0 {
-                                drain(fd);
+                    // let a burst of events settle (a connect is link + address + route + rule),
+                    // for SETTLE_MAX at most from its first event (B4)
+                    settle(Instant::now(), &mut Instant::now, &mut |now, ms| {
+                        for s in subs.iter_mut() {
+                            if s.fd() >= 0 && !drain(s.fd()) {
+                                s.broke(now, &mut log);
                             }
                         }
-                        let more = wait(&fds[1..], 800);
-                        if !more.iter().any(|x| *x) {
-                            break;
+                        let ev = [subs[0].fd(), subs[1].fd()];
+                        match ms {
+                            Some(ms) if ev.iter().any(|&fd| fd >= 0) => wait(&ev, ms).iter().any(|x| *x),
+                            _ => false,
                         }
-                    }
-                    evaluate(&p, false);
+                    });
+                    look = true;
                 }
-            }
-            for fd in [rt, nl].into_iter().flatten() {
-                unsafe { libc::close(fd) };
+                // a socket down and due: subscribe again; a new subscription looks once more,
+                // since what changed while it was down was not heard
+                let now = Instant::now();
+                for s in subs.iter_mut() {
+                    if s.ensure(now, &mut log) {
+                        look = true;
+                    }
+                }
+                // the pending decision's retry is due
+                if matches!(retry_at, Some(t) if Instant::now() >= t) {
+                    look = true;
+                }
+                if look {
+                    pass(&mut pend, &mut retry_at);
+                }
             }
         }
     });
@@ -399,9 +748,26 @@ pub mod rtnl {
     const FRA_OIFNAME: u16 = 17;
     const FRA_UID_RANGE: u16 = 20;
     const FR_ACT_TO_TBL: u8 = 1;
+    const RTM_NEWLINK: u16 = 16;
+    const RTM_GETLINK: u16 = 18;
     const RTA_OIF: u16 = 4;
+    const RTA_PRIORITY: u16 = 6;
     const RTA_TABLE: u16 = 15;
     const RTN_UNICAST: u8 = 1;
+    const IFLA_IFNAME: u16 = 3;
+    const IFLA_LINKINFO: u16 = 18;
+    const IFLA_INFO_KIND: u16 = 1;
+    const IFF_UP: u32 = 0x1;
+    const IFF_LOOPBACK: u32 = 0x8;
+    /// the main table: plain Linux has no Android default-network rule
+    const RT_TABLE_MAIN: u32 = 254;
+    /// the fake IPv6 dummy the core's listener adds (core-ebpf tc `fake6_runtime::FAKE6_IFNAME`)
+    const FAKE6_IFNAME: &str = "concord6";
+    /// the host end of a socket_assign delivery pair: `sbt` + 8 lowercase hex (core-ebpf probe
+    /// `default_iface::is_tc_delivery_interface`, sing-ebpf `runtime.IsTCDeliveryInterface`;
+    /// concordd does not link that crate)
+    const TC_DELIVERY_PREFIX: &str = "sbt";
+    const TC_DELIVERY_SUFFIX_LEN: usize = 8;
 
     fn align4(n: usize) -> usize {
         (n + 3) & !3
@@ -455,11 +821,14 @@ pub mod rtnl {
         pub uid_range: bool,
     }
 
-    /// Android's default network: the lowest-priority `fwmark 0x0/0xffff` rule that looks up a
-    /// table (netd RULE_PRIORITY_DEFAULT_NETWORK, `from all fwmark 0x0/0xffff iif lo lookup
-    /// wlan0`), no uid range (VPN), no oif; None elsewhere (then the main table)
-    pub fn default_table(rules: &[Rule]) -> Option<u32> {
-        rules
+    /// Android's default-network rules (netd RULE_PRIORITY_DEFAULT_NETWORK, `from all fwmark
+    /// 0x0/0xffff iif lo lookup wlan0`): every `fwmark 0x0/0xffff` rule that looks up a table,
+    /// no uid range (VPN), no oif, in priority order (equal priorities keep the dump's order),
+    /// each table once. NetProxy dfa0788 worker/network_route_unix.go:36-54 (rules of both
+    /// families sorted by priority, `Mask == 0xFFFF && Mark == 0 && Table > 0`, tried one by
+    /// one). Empty elsewhere (then the main table).
+    pub fn default_tables(rules: &[Rule]) -> Vec<u32> {
+        let mut v: Vec<&Rule> = rules
             .iter()
             .filter(|r| {
                 r.action == FR_ACT_TO_TBL
@@ -469,8 +838,90 @@ pub mod rtnl {
                     && !r.uid_range
                     && !matches!(r.table, 0 | 253 | 254 | 255)
             })
-            .min_by_key(|r| r.priority)
-            .map(|r| r.table)
+            .collect();
+        v.sort_by_key(|r| r.priority);
+        let mut out: Vec<u32> = Vec::new();
+        for r in v {
+            if !out.contains(&r.table) {
+                out.push(r.table);
+            }
+        }
+        out
+    }
+
+    /// The first of `default_tables` (the lowest-priority default-network rule's table)
+    pub fn default_table(rules: &[Rule]) -> Option<u32> {
+        default_tables(rules).first().copied()
+    }
+
+    /// One route as the uplink choice needs it
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Route {
+        pub table: u32,
+        pub dst_len: u8,
+        pub kind: u8,
+        /// RTA_OIF (0: none, e.g. a multipath route)
+        pub oif: u32,
+        /// RTA_PRIORITY (the metric; 0 when absent)
+        pub priority: u32,
+    }
+
+    /// One link as the uplink choice needs it
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Link {
+        pub index: u32,
+        pub name: String,
+        pub up: bool,
+        pub loopback: bool,
+        /// IFLA_INFO_KIND (`tun`, `wireguard`, `dummy`, ...; empty for a plain device)
+        pub kind: String,
+    }
+
+    /// The host end of a socket_assign delivery pair (see TC_DELIVERY_PREFIX)
+    pub fn is_tc_delivery_interface(name: &str) -> bool {
+        name.strip_prefix(TC_DELIVERY_PREFIX)
+            .is_some_and(|s| s.len() == TC_DELIVERY_SUFFIX_LEN && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')))
+    }
+
+    /// A link that can be the uplink: NetProxy network_route_unix.go:81-84 (a name, up, not
+    /// `tun` / `tuntap` / `wireguard`, not loopback: 464XLAT's `v4-wlan0` is a tun), and in kite
+    /// also not the core's own concord6 dummy or an `sbt…` delivery pair.
+    pub fn usable(l: &Link) -> bool {
+        !l.name.is_empty()
+            && l.up
+            && !l.loopback
+            && !matches!(l.kind.as_str(), "tun" | "tuntap" | "wireguard")
+            && l.name != FAKE6_IFNAME
+            && !is_tc_delivery_interface(&l.name)
+    }
+
+    /// The default uplink's name: NetProxy network_route_unix.go:36-88
+    /// `ReadActiveNetworkInterface`. Each default-network table in rule order (the main table
+    /// when there is none); in it the default routes (dst_len 0) of both families sorted by
+    /// priority (stable: IPv4 before IPv6 at equal metric, as a FAMILY_ALL dump gives them); the
+    /// first whose outgoing link is `usable`. Only unicast routes count (a blackhole /
+    /// unreachable default is no uplink).
+    pub fn pick_uplink(rules: &[Rule], routes: &[Route], links: &[Link]) -> Option<String> {
+        let mut tables = default_tables(rules);
+        if tables.is_empty() {
+            tables.push(RT_TABLE_MAIN);
+        }
+        for table in tables {
+            let mut rs: Vec<&Route> =
+                routes.iter().filter(|r| r.table == table && r.dst_len == 0 && r.kind == RTN_UNICAST).collect();
+            rs.sort_by_key(|r| r.priority);
+            for r in rs {
+                if r.oif == 0 {
+                    continue;
+                }
+                if let Some(l) = links.iter().find(|l| l.index == r.oif) {
+                    if usable(l) {
+                        return Some(l.name.clone());
+                    }
+                }
+            }
+        }
+        None
     }
 
     struct Sock(i32);
@@ -501,14 +952,15 @@ pub mod rtnl {
     /// A dump request (`ty`, family) and every answer message until DONE
     fn dump(ty: u16, family: u8, hdr: usize) -> Option<Vec<(u16, Vec<u8>, Vec<(u16, Vec<u8>)>)>> {
         let s = socket()?;
-        let mut m = Vec::with_capacity(16 + 12);
-        let len = 16 + 12;
+        // the request's body is the family header itself (rtmsg / fib_rule_hdr 12, ifinfomsg 16)
+        let len = 16 + hdr;
+        let mut m = Vec::with_capacity(len);
         m.extend_from_slice(&(len as u32).to_ne_bytes());
         m.extend_from_slice(&ty.to_ne_bytes());
         m.extend_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
         m.extend_from_slice(&1u32.to_ne_bytes());
         m.extend_from_slice(&0u32.to_ne_bytes());
-        let mut body = [0u8; 12];
+        let mut body = vec![0u8; hdr];
         body[0] = family;
         m.extend_from_slice(&body);
         let r = unsafe { libc::send(s.0, m.as_ptr() as *const libc::c_void, m.len(), 0) };
@@ -549,32 +1001,70 @@ pub mod rtnl {
             .collect()
     }
 
-    /// The ifindex of `table`'s default route (dst_len 0, unicast) in one family
-    fn default_route_oif(family: u8, table: u32) -> Option<u32> {
-        dump(RTM_GETROUTE, family, 12)?
-            .into_iter()
-            .filter(|(t, h, _)| *t == RTM_NEWROUTE && h.len() == 12 && h[1] == 0 && h[7] == RTN_UNICAST)
-            .find(|(_, h, a)| u32_of(a, RTA_TABLE).unwrap_or(u32::from(h[4])) == table)
-            .and_then(|(_, _, a)| u32_of(&a, RTA_OIF))
+    /// The default routes (dst_len 0) of every table in one family
+    fn default_routes(family: u8) -> Option<Vec<Route>> {
+        Some(
+            dump(RTM_GETROUTE, family, 12)?
+                .into_iter()
+                .filter(|(t, h, _)| *t == RTM_NEWROUTE && h.len() == 12 && h[1] == 0)
+                .map(|(_, h, a)| route_of(&h, &a))
+                .collect(),
+        )
     }
 
-    fn ifname(idx: u32) -> Option<String> {
-        let mut b = [0 as libc::c_char; libc::IF_NAMESIZE];
-        let r = unsafe { libc::if_indextoname(idx, b.as_mut_ptr()) };
-        if r.is_null() {
+    /// A route from its rtmsg and attributes
+    pub fn route_of(h: &[u8], a: &[(u16, Vec<u8>)]) -> Route {
+        Route {
+            table: u32_of(a, RTA_TABLE).unwrap_or(u32::from(h[4])),
+            dst_len: h[1],
+            kind: h[7],
+            oif: u32_of(a, RTA_OIF).unwrap_or(0),
+            priority: u32_of(a, RTA_PRIORITY).unwrap_or(0),
+        }
+    }
+
+    /// A link from its ifinfomsg and attributes (None: too short)
+    pub fn link_of(h: &[u8], a: &[(u16, Vec<u8>)]) -> Option<Link> {
+        let index = i32::from_ne_bytes(h.get(4..8)?.try_into().ok()?);
+        let flags = u32::from_ne_bytes(h.get(8..12)?.try_into().ok()?);
+        let cstr = |d: &[u8]| String::from_utf8_lossy(d.split(|b| *b == 0).next().unwrap_or(&[])).into_owned();
+        let name = a.iter().find(|(t, _)| *t == IFLA_IFNAME).map(|(_, d)| cstr(d)).unwrap_or_default();
+        let kind = a
+            .iter()
+            .find(|(t, _)| *t == IFLA_LINKINFO)
+            .and_then(|(_, d)| super::nl80211::nested(d).into_iter().find(|(t, _)| *t == IFLA_INFO_KIND))
+            .map(|(_, d)| cstr(&d))
+            .unwrap_or_default();
+        Some(Link {
+            index: u32::try_from(index).unwrap_or(0),
+            name,
+            up: flags & IFF_UP != 0,
+            loopback: flags & IFF_LOOPBACK != 0,
+            kind,
+        })
+    }
+
+    fn links() -> Option<Vec<Link>> {
+        Some(
+            dump(RTM_GETLINK, libc::AF_UNSPEC as u8, 16)?
+                .into_iter()
+                .filter(|(t, h, _)| *t == RTM_NEWLINK && h.len() == 16)
+                .filter_map(|(_, h, a)| link_of(&h, &a))
+                .collect(),
+        )
+    }
+
+    /// The interface of the default uplink (`pick_uplink`), None when there is none (offline, or
+    /// unreadable)
+    pub fn default_uplink() -> Option<String> {
+        let mut rs = rules(libc::AF_INET as u8);
+        rs.extend(rules(libc::AF_INET6 as u8));
+        let (v4, v6) = (default_routes(libc::AF_INET as u8), default_routes(libc::AF_INET6 as u8));
+        if v4.is_none() && v6.is_none() {
             return None;
         }
-        Some(unsafe { std::ffi::CStr::from_ptr(b.as_ptr()) }.to_string_lossy().into_owned())
-    }
-
-    /// The interface of the default uplink, None when there is none (offline, or unreadable)
-    pub fn default_uplink() -> Option<String> {
-        let table = default_table(&rules(libc::AF_INET as u8))
-            .or_else(|| default_table(&rules(libc::AF_INET6 as u8)))
-            .unwrap_or(254);
-        let idx =
-            default_route_oif(libc::AF_INET as u8, table).or_else(|| default_route_oif(libc::AF_INET6 as u8, table))?;
-        ifname(idx)
+        let routes: Vec<Route> = v4.into_iter().chain(v6).flatten().collect();
+        pick_uplink(&rs, &routes, &links()?)
     }
 
     /// A NETLINK_ROUTE socket joined to the link, address, route and rule groups (the caller owns
@@ -850,6 +1340,70 @@ pub mod nl80211 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn settle_waits_for_quiet_but_never_past_its_limit() {
+        // B4: SETTLE_MS for the next event, what is left of SETTLE_MAX near its end, none after it
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(settle_wait_ms(t0, t0), Some(SETTLE_MS));
+        assert_eq!(settle_wait_ms(t0, t0 + ms(3000)), Some(SETTLE_MS));
+        assert_eq!(settle_wait_ms(t0, t0 + ms(3500)), Some(500));
+        assert_eq!(settle_wait_ms(t0, t0 + ms(3999)), Some(1));
+        assert_eq!(settle_wait_ms(t0, t0 + SETTLE_MAX), None);
+        assert_eq!(settle_wait_ms(t0, t0 + ms(60_000)), None);
+    }
+
+    /// `settle` on a clock the test moves: an event comes every `every` ms for `for_ms` ms from
+    /// the first; returns (when the burst ended, rounds, the longest wait asked for)
+    fn settle_on(every: u64, for_ms: u64) -> (Duration, u32, i32) {
+        use std::cell::Cell;
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let (mut rounds, mut longest) = (0u32, 0i32);
+        settle(t0, &mut || clock.get(), &mut |now, wait| {
+            assert_eq!(now, clock.get());
+            rounds += 1;
+            let Some(w) = wait else { return false };
+            longest = longest.max(w);
+            let gone = now.duration_since(t0).as_millis() as u64;
+            // the next event: at the next multiple of `every`, while the events last
+            let next = (gone / every + 1) * every;
+            if next < for_ms && next - gone <= w as u64 {
+                clock.set(t0 + Duration::from_millis(next));
+                true
+            } else {
+                clock.set(now + Duration::from_millis(w as u64));
+                false
+            }
+        });
+        (clock.get().duration_since(t0), rounds, longest)
+    }
+
+    #[test]
+    fn settle_ends_a_burst_that_goes_quiet() {
+        // three events 100 ms apart, then quiet: judged SETTLE_MS after the last one
+        let (end, rounds, longest) = settle_on(100, 300);
+        assert_eq!(end, Duration::from_millis(200 + SETTLE_MS as u64));
+        assert_eq!(rounds, 3);
+        assert_eq!(longest, SETTLE_MS);
+    }
+
+    #[test]
+    fn settle_judges_at_its_limit_while_events_never_stop() {
+        // an event every 250 ms for an hour (never quiet for SETTLE_MS): judged at SETTLE_MAX
+        let (end, rounds, _) = settle_on(250, 3_600_000);
+        assert_eq!(end, SETTLE_MAX);
+        // 0, 250, …, 3750 ms, then the round at 4000 ms that reads the last events and ends
+        assert_eq!(rounds, 17);
+        // every 300 ms: the wait at 3900 ms is cut to the 100 ms left, no event in it, judged
+        let (end, rounds, _) = settle_on(300, 3_600_000);
+        assert_eq!(end, SETTLE_MAX);
+        assert_eq!(rounds, 14);
+        // events faster than a millisecond apart: the same limit
+        let (end, _, _) = settle_on(1, 3_600_000);
+        assert_eq!(end, SETTLE_MAX);
+    }
+
     fn l(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
@@ -997,6 +1551,308 @@ mod tests {
         assert_eq!(default_table(&[r(100, 1030, 0, 0xffff, true)]), None);
         // plain Linux: no such rule (the main table is used)
         assert_eq!(default_table(&[r(0, 255, 0, 0, false), r(32766, 254, 0, 0, false)]), None);
+    }
+
+    fn link(index: u32, name: &str, up: bool, kind: &str) -> rtnl::Link {
+        rtnl::Link { index, name: name.into(), up, loopback: false, kind: kind.into() }
+    }
+    fn route(table: u32, oif: u32, priority: u32) -> rtnl::Route {
+        rtnl::Route { table, dst_len: 0, kind: 1, oif, priority }
+    }
+    fn dnet(priority: u32, table: u32) -> rtnl::Rule {
+        rtnl::Rule { priority, table, action: 1, fwmark: 0, fwmask: 0xffff, oif: false, uid_range: false }
+    }
+
+    #[test]
+    fn uplink_464xlat_wifi_is_wlan0() {
+        // DP-3: IPv6-only Wi-Fi with 464XLAT. wlan0's table has clatd's IPv4 default over the tun
+        // `v4-wlan0` (metric 0, dumped first) and the IPv6 default over wlan0 (metric 1024):
+        // NetProxy network_route_unix.go:82 skips the tun, so the uplink is wlan0.
+        let rules = vec![dnet(22000, 1021)];
+        let routes = vec![route(1021, 30, 0), route(1021, 20, 1024)];
+        let links = vec![link(1, "lo", true, ""), link(20, "wlan0", true, ""), link(30, "v4-wlan0", true, "tun")];
+        assert_eq!(rtnl::pick_uplink(&rules, &routes, &links), Some("wlan0".into()));
+        // a plain IPv4 Wi-Fi still gives wlan0 through its IPv4 default
+        assert_eq!(rtnl::pick_uplink(&rules, &[route(1021, 20, 0)], &links), Some("wlan0".into()));
+    }
+
+    #[test]
+    fn uplink_skips_unusable_links_and_sorts_routes() {
+        use rtnl::*;
+        let rules = vec![dnet(22000, 1021)];
+        let mut lo = link(1, "lo", true, "");
+        lo.loopback = true;
+        let links = vec![
+            lo,
+            link(2, "rmnet_data0", true, ""),
+            link(3, "wlan0", false, ""),
+            link(4, "concord6", true, "dummy"),
+            link(5, "sbt0123abcd", true, "veth"),
+            link(6, "wg0", true, "wireguard"),
+            link(7, "tun9", true, "tuntap"),
+            link(8, "eth0", true, ""),
+        ];
+        // every route over an unusable link is skipped; the usable one wins whatever its metric
+        let routes = vec![
+            route(1021, 1, 0),
+            route(1021, 3, 1),
+            route(1021, 4, 2),
+            route(1021, 5, 3),
+            route(1021, 6, 4),
+            route(1021, 7, 5),
+            route(1021, 0, 6),  // multipath: no oif
+            route(1021, 99, 7), // gone
+            route(1021, 2, 900),
+        ];
+        assert_eq!(pick_uplink(&rules, &routes, &links), Some("rmnet_data0".into()));
+        // routes by metric, not by dump order
+        assert_eq!(pick_uplink(&rules, &[route(1021, 2, 100), route(1021, 8, 10)], &links), Some("eth0".into()));
+        // a blackhole / unreachable default and a non-default route are no uplink
+        let mut bh = route(1021, 8, 0);
+        bh.kind = 6;
+        let mut net = route(1021, 8, 0);
+        net.dst_len = 24;
+        assert_eq!(pick_uplink(&rules, &[bh, net], &links), None);
+        // a route in another table does not count
+        assert_eq!(pick_uplink(&rules, &[route(1030, 8, 0)], &links), None);
+        assert!(is_tc_delivery_interface("sbt0123abcd"));
+        assert!(!is_tc_delivery_interface("sbt0123abc"));
+        assert!(!is_tc_delivery_interface("sbt0123ABCD"));
+        assert!(!usable(&link(4, "concord6", true, "")));
+    }
+
+    #[test]
+    fn uplink_tables_in_rule_order() {
+        use rtnl::*;
+        let links = vec![link(2, "rmnet_data0", true, ""), link(3, "wlan0", true, ""), link(8, "eth0", true, "")];
+        // rules out of order: the lower priority's table first; a table with no usable default
+        // falls through to the next rule's (NetProxy tries the rules one by one)
+        let rules = vec![dnet(23000, 1030), dnet(22000, 1021), dnet(22500, 1021)];
+        assert_eq!(default_tables(&rules), vec![1021, 1030]);
+        assert_eq!(default_table(&rules), Some(1021));
+        assert_eq!(pick_uplink(&rules, &[route(1030, 2, 0), route(1021, 3, 0)], &links), Some("wlan0".into()));
+        let down = vec![link(2, "rmnet_data0", true, ""), link(3, "wlan0", false, "")];
+        assert_eq!(pick_uplink(&rules, &[route(1030, 2, 0), route(1021, 3, 0)], &down), Some("rmnet_data0".into()));
+        // plain Linux (no default-network rule): the main table
+        let main = vec![Rule { fwmask: 0, ..dnet(32766, 254) }];
+        assert_eq!(pick_uplink(&main, &[route(254, 8, 100), route(1021, 3, 0)], &links), Some("eth0".into()));
+        assert_eq!(pick_uplink(&[], &[route(254, 8, 100)], &links), Some("eth0".into()));
+    }
+
+    #[test]
+    fn rtnl_link_and_route_parse() {
+        // RTM_NEWLINK: ifinfomsg (index 30, IFF_UP) + IFLA_IFNAME "v4-wlan0" + IFLA_LINKINFO {KIND "tun"}
+        let mut a = Vec::new();
+        nl80211::attr(3, b"v4-wlan0\0", &mut a);
+        let mut info = Vec::new();
+        nl80211::attr(1, b"tun\0", &mut info);
+        nl80211::attr(18 | 0x8000, &info, &mut a);
+        let len = 16 + 16 + a.len();
+        let mut m = Vec::new();
+        m.extend_from_slice(&(len as u32).to_ne_bytes());
+        m.extend_from_slice(&16u16.to_ne_bytes());
+        m.extend_from_slice(&[0; 10]);
+        m.extend_from_slice(&[0, 0, 0, 0]);
+        m.extend_from_slice(&30i32.to_ne_bytes());
+        m.extend_from_slice(&(0x1u32 | 0x40).to_ne_bytes());
+        m.extend_from_slice(&0u32.to_ne_bytes());
+        m.extend_from_slice(&a);
+        let v = rtnl::messages(&m, 16);
+        assert_eq!(v.len(), 1);
+        let l = rtnl::link_of(&v[0].1, &v[0].2).unwrap();
+        assert_eq!(l, link(30, "v4-wlan0", true, "tun"));
+        assert!(!rtnl::usable(&l));
+        assert_eq!(rtnl::link_of(&[0; 8], &[]), None);
+        // RTM_NEWROUTE: rtmsg (AF_INET6, dst_len 0, table 1021 in RTA_TABLE, unicast) + OIF 20 + PRIORITY 1024
+        let h = [10u8, 0, 0, 0, 252, 3, 0, 1, 0, 0, 0, 0];
+        let a = vec![
+            (15u16, 1021u32.to_ne_bytes().to_vec()),
+            (4, 20u32.to_ne_bytes().to_vec()),
+            (6, 1024u32.to_ne_bytes().to_vec()),
+        ];
+        assert_eq!(rtnl::route_of(&h, &a), route(1021, 20, 1024));
+    }
+
+    #[test]
+    fn subscription_backoff_like_netproxy() {
+        // bughunt2 #3: NetProxy worker/network.go:194-219 — 1 s doubling to 30 s; back to 1 s
+        // once a subscription had lived 30 s
+        let t0 = Instant::now();
+        let mut r = Resub::new(t0);
+        assert!(r.is_due(t0));
+        assert_eq!(r.due_ms(t0), Some(0));
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            r.failed(t0);
+            waits.push(r.due_ms(t0).unwrap());
+        }
+        assert_eq!(waits, [1000, 2000, 4000, 8000, 16000, 30000, 30000]);
+        assert!(!r.is_due(t0));
+        assert!(r.is_due(t0 + Duration::from_secs(30)));
+        // up only briefly: the backoff keeps growing from where it was
+        r.up(t0);
+        assert!(r.is_up() && !r.is_due(t0 + Duration::from_secs(99)));
+        assert_eq!(r.due_ms(t0), None);
+        r.failed(t0 + Duration::from_secs(5));
+        assert_eq!(r.due_ms(t0 + Duration::from_secs(5)), Some(30000));
+        // up for 30 s: starts over at 1 s
+        let t1 = t0 + Duration::from_secs(100);
+        r.up(t1);
+        r.failed(t1 + SUB_RETRY_MAX);
+        assert_eq!(r.due_ms(t1 + SUB_RETRY_MAX), Some(1000));
+        // the poll takes the sooner timeout; -1 is none
+        assert_eq!(sooner(-1, None), -1);
+        assert_eq!(sooner(-1, Some(1000)), 1000);
+        assert_eq!(sooner(60_000, Some(1000)), 1000);
+        assert_eq!(sooner(500, Some(1000)), 500);
+        assert_eq!(sooner(500, None), 500);
+    }
+
+    #[test]
+    fn subscribe_before_judging_and_retry_a_failed_subscription() {
+        // bughunt2 #3: the socket is opened before the pass (NetProxy network.go:103-107 then
+        // :154); a failed subscription is retried after the backoff, logged once per streak, and a
+        // new subscription asks for one more look
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        static ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        static FAILS_LEFT: AtomicUsize = AtomicUsize::new(2);
+        fn open_ok() -> Option<i32> {
+            ORDER.lock().unwrap().push("open");
+            let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+            (fd >= 0).then_some(fd)
+        }
+        fn open_flaky() -> Option<i32> {
+            if FAILS_LEFT.load(Ordering::SeqCst) > 0 {
+                FAILS_LEFT.fetch_sub(1, Ordering::SeqCst);
+                return None;
+            }
+            let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+            (fd >= 0).then_some(fd)
+        }
+        let t0 = Instant::now();
+        let mut logs: Vec<String> = Vec::new();
+        let mut log = |m: &str| logs.push(m.to_string());
+
+        let mut subs = [Sub::new("rtnetlink", open_ok, t0)];
+        open_then_pass(&mut subs, t0, &mut log, &mut || ORDER.lock().unwrap().push("pass"));
+        assert_eq!(*ORDER.lock().unwrap(), ["open", "pass"]);
+        assert!(subs[0].fd() >= 0);
+        // already up: a later round does not reopen it
+        open_then_pass(&mut subs, t0, &mut log, &mut || ORDER.lock().unwrap().push("pass"));
+        assert_eq!(*ORDER.lock().unwrap(), ["open", "pass", "pass"]);
+
+        let mut s = Sub::new("nl80211", open_flaky, t0);
+        assert!(!s.ensure(t0, &mut log));
+        assert_eq!((s.fd(), s.due_ms(t0)), (-1, Some(1000)));
+        // not due yet: no attempt
+        assert!(!s.ensure(t0 + Duration::from_millis(500), &mut log));
+        assert_eq!(FAILS_LEFT.load(Ordering::SeqCst), 1);
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(!s.ensure(t1, &mut log));
+        assert_eq!(s.due_ms(t1), Some(2000));
+        let t2 = t1 + Duration::from_secs(2);
+        assert!(s.ensure(t2, &mut log), "the subscription made now asks for a look");
+        assert!(s.fd() >= 0 && s.due_ms(t2).is_none());
+        // a broken socket: closed, subscribed again after the backoff
+        s.broke(t2, &mut log);
+        assert_eq!((s.fd(), s.due_ms(t2)), (-1, Some(4000)));
+        assert!(s.ensure(t2 + Duration::from_secs(4), &mut log));
+        // policy off: closed, and the next on starts over now
+        s.reset(t2);
+        assert_eq!((s.fd(), s.due_ms(t2)), (-1, Some(0)));
+        drop(log);
+        assert_eq!(logs.len(), 4, "{logs:?}");
+        assert!(logs[0].contains("nl80211") && logs[0].contains("失败"));
+        assert!(logs[1].contains("已恢复"));
+        assert!(logs[2].contains("中断"));
+        assert!(logs[3].contains("已恢复"));
+    }
+
+    #[test]
+    fn retry_backoff_like_netproxy() {
+        // API-4: NetProxy worker.go:25-26 / workerRetryDelay (transient): 1 min doubling, 1 h cap
+        let s = |n| retry_delay(n).as_secs();
+        assert_eq!([s(0), s(1), s(2), s(3), s(6), s(7), s(8), s(u32::MAX)], [60, 60, 120, 240, 1920, 3600, 3600, 3600]);
+        let mut p = Pending::default();
+        assert_eq!(p, Pending { first: true, attempt: 0, switch: false });
+        assert_eq!(p.poll_ms(), -1);
+        // the switch failed: pending, the first pass's default kept, the switch owed
+        p.done(Outcome::SwitchFailed);
+        assert_eq!(p, Pending { first: true, attempt: 1, switch: true });
+        assert_eq!(p.poll_ms(), 60_000);
+        p.done(Outcome::SwitchFailed);
+        assert_eq!(p.poll_ms(), 120_000);
+        // settled: nothing pending, back to waiting for events only
+        p.done(Outcome::Settled);
+        assert_eq!(p, Pending { first: false, attempt: 0, switch: false });
+        assert_eq!(p.poll_ms(), -1);
+        p.attempt = u32::MAX;
+        p.done(Outcome::LockBusy);
+        assert_eq!(p.attempt, u32::MAX);
+        assert_eq!(p.poll_ms(), 3_600_000);
+    }
+
+    #[test]
+    fn lock_busy_retries_the_judgment_not_the_switch() {
+        // fix14 #6: a busy lock owes no switch (the retry only judges again); a failed switch
+        // stays owed across a later busy lock, and only Settled clears it
+        let mut p = Pending::default();
+        p.done(Outcome::LockBusy);
+        assert_eq!(p, Pending { first: true, attempt: 1, switch: false });
+        assert_eq!(p.poll_ms(), 60_000);
+        p.done(Outcome::LockBusy);
+        assert_eq!(p, Pending { first: true, attempt: 2, switch: false });
+        p.done(Outcome::SwitchFailed);
+        p.done(Outcome::LockBusy);
+        assert_eq!(p, Pending { first: true, attempt: 4, switch: true });
+        p.done(Outcome::Settled);
+        assert_eq!(p, Pending { first: false, attempt: 0, switch: false });
+    }
+
+    #[test]
+    fn lock_busy_pass_is_lock_busy() {
+        // fix14 #6: the lock held elsewhere: LockBusy, nothing judged or switched (state untouched)
+        let d = std::env::temp_dir().join(format!("concordd-wifipolicy-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let p = Paths::at(d.clone(), |_, v| std::path::PathBuf::from(v));
+        std::fs::create_dir_all(&p.run).unwrap();
+        let st = State { policy_direct: true, note: "n".into(), ..State::default() };
+        st.save(&p.run);
+        // run/api.lock held by another live process (pid 1 always is)
+        std::fs::create_dir_all(p.run.join("api.lock")).unwrap();
+        std::fs::write(p.run.join("api.lock/pid"), "1\n").unwrap();
+        assert_eq!(evaluate_within(&p, false, true, Duration::ZERO), Outcome::LockBusy);
+        assert_eq!(State::load(&p.run), st);
+        assert!(p.run.join("api.lock").is_dir());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn evaluate_retry_settles_and_clears_the_failure_note() {
+        // API-4: a pass left pending (a failed switch) is retried even though the decision did
+        // not change; with no core running the switch is saved for the next start: settled.
+        let d = std::env::temp_dir().join(format!("concordd-wifipolicy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let p = Paths::at(d.clone(), |_, v| std::path::PathBuf::from(v));
+        std::fs::create_dir_all(&p.run).unwrap();
+        let st = State {
+            policy_direct: true, note: "切换核心模式失败：x（稍后重试）".into(), ..State::default()
+        };
+        st.save(&p.run);
+        // policy off (no settings.ini): the default mode is wanted
+        assert_eq!(evaluate(&p, false, true), Outcome::Settled);
+        let st = State::load(&p.run);
+        assert!(!st.policy_direct);
+        assert_eq!(st.note, "");
+        // nothing pending and nothing changed: settled without a switch
+        assert_eq!(evaluate(&p, false, false), Outcome::Settled);
+        // the decision unchanged but a switch still pending: retried (the retry branch), settled
+        let st = State { note: "切换核心模式失败：x（稍后重试）".into(), ..State::default() };
+        st.save(&p.run);
+        assert_eq!(evaluate(&p, false, true), Outcome::Settled);
+        assert_eq!(State::load(&p.run).note, "");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

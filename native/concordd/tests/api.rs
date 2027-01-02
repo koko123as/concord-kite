@@ -235,7 +235,7 @@ fn api() {
     copy(fx.join("nodes.yaml"), d.join("profiles/pb/config.yaml"));
     write(d.join("profiles/order"), "pa\npb\n");
     write(d.join("profiles/current"), "pa\n");
-    // logs, resources, revisions
+    // logs, resources, revisions, app icons (cached: no APK needed)
     write(d.join("run/concord.log"), "core line 1\ncore line 2\ncore line 3\n");
     write(d.join("run/Country.mmdb"), vec![0u8; 1000]);
     write(d.join("run/GeoSite.dat"), vec![0u8; 2500]);
@@ -247,6 +247,10 @@ fn api() {
     write(d.join("revisions/1766100000.meta"), "how=start\nprofile=\n");
     copy(d.join("revisions/1766100000.yaml"), d.join("run/profile.gen.yaml"));
     write(d.join("run/rev.cur"), "1766100000\n");
+    write(d.join("run/icons/com.a.png"), b"\x89PNG\r\n\x1a\nfakepng");
+    write(d.join("run/icons/com.b.png.none"), "");
+    write(d.join("run/icons/com.w.png"), "RIFFxxxxWEBP");
+    write(d.join("run/icons.stamp"), "");
     write(d.join("run/ui/index.html"), "<!doctype html><title>panel</title>\n");
     write(d.join("run/ui/assets/app.js"), "console.log(1)\n");
     let orig_ini = read(&ini);
@@ -442,6 +446,11 @@ esac
         ("resources", "a=resources"),
         ("revisions", "a=revisions"),
         ("apps", "a=apps"),
+        ("appicon-png", "a=appicon&p=com.a"),
+        ("appicon-webp", "a=appicon&p=com.w"),
+        ("appicon-none", "a=appicon&p=com.b"),
+        ("appicon-bad", "a=appicon&p=../x"),
+        ("appicon-noapk", "a=appicon&p=com.c"),
         ("update-check", "a=update&op=check"),
     ] {
         a.get(&mut c, n, &q(s));
@@ -625,6 +634,36 @@ esac
                 format!("settings: {kv}: {}", cl.replace('\n', " | ")),
             );
         }
+        // N-2 (NetProxy config_transaction.go:361-400 restoreConfigApply: the disk, then the
+        // runtime): the core ran, the put-back was not taken (phase affected): settings.ini goes
+        // back and the restored settings are applied again
+        let ini_n2 = read(&ini);
+        write(&calls, "");
+        write(t.join("apply.reject.once"), "");
+        write(t.join("apply.phase"), "affected\n");
+        a.post(&mut c, "settings-apply-reapply", &q("a=settings"), "FAKE6_PREFER=ipv4");
+        rm(t.join("apply.phase"));
+        c.check(
+            read(&ini) == ini_n2,
+            "settings: N-2 settings.ini restored",
+            "settings: N-2 settings.ini kept the write",
+        );
+        c.check(
+            read(&calls).matches("service apply").count() == 2,
+            "settings: N-2 the restored settings applied again (runtime restored)",
+            read(&calls),
+        );
+        // refused, core untouched (phase untouched): the file only, no second apply
+        write(&calls, "");
+        write(t.join("apply.reject.once"), "");
+        write(t.join("apply.phase"), "untouched\n");
+        a.post(&mut c, "settings-apply-untouched", &q("a=settings"), "FAKE6_PREFER=ipv4");
+        rm(t.join("apply.phase"));
+        c.check(
+            read(&ini) == ini_n2 && read(&calls).matches("service apply").count() == 1,
+            "settings: N-2 untouched core: file restored, not applied again",
+            read(&calls),
+        );
     }
     drop(fake);
     rm(t.join("core.running"));
@@ -644,6 +683,50 @@ esac
         format!("options: {opts}"),
     );
     a.get(&mut c, "options-after", &q("a=options"));
+    if daemon {
+        // API-5: a=options is one transaction with a=settings: SUB_DNS validated, the write
+        // checked first (d6), both files put back when the apply does not keep it
+        let (opts0, ini0) = (read(d.join("override/options")), read(&ini));
+        a.post(&mut c, "options-bad-subdns", &q("a=options"), "LOG_LEVEL=info\nIPV6=0\nSNIFFER=1\nSUB_DNS=2");
+        // A2 (r12): each switch on its own is "", 0 or 1 (IPV6=11 / SNIFFER=10 went through the
+        // joined check before); nothing written
+        a.post(&mut c, "options-bad-v6-multi", &q("a=options"), "LOG_LEVEL=info\nIPV6=11\nSNIFFER=1");
+        a.post(&mut c, "options-bad-sniffer", &q("a=options"), "LOG_LEVEL=info\nIPV6=0\nSNIFFER=10");
+        c.check(
+            read(d.join("override/options")) == opts0,
+            "options: A2 multi-digit switches write nothing",
+            read(d.join("override/options")),
+        );
+        write(&calls, "");
+        write(t.join("check.fail"), "");
+        a.post(&mut c, "options-check-fail", &q("a=options"), "LOG_LEVEL=warning\nIPV6=0\nSNIFFER=1");
+        let _ = std::fs::remove_file(t.join("check.fail"));
+        c.check(
+            read(d.join("override/options")) == opts0 && !has(&calls, "service apply"),
+            "options: API-5 failed check writes and applies nothing",
+            read(&calls),
+        );
+        c.has(
+            &calls,
+            "service check-settings .*settings.check.ini .*options.check",
+            "options: API-5 checked with the candidate",
+        );
+        write(&calls, "");
+        write(t.join("apply.reject"), "");
+        let sd = if has(&ini, "^SUB_DNS=\"1\"$") { "0" } else { "1" };
+        a.post(
+            &mut c,
+            "options-apply-rejected",
+            &q("a=options"),
+            &format!("LOG_LEVEL=warning\nIPV6=1\nSNIFFER=1\nSUB_DNS={sd}"),
+        );
+        let _ = std::fs::remove_file(t.join("apply.reject"));
+        c.check(
+            read(d.join("override/options")) == opts0 && read(&ini) == ini0,
+            "options: API-5 rejected apply restores options and settings.ini",
+            format!("options: {}", read(d.join("override/options"))),
+        );
+    }
 
     // profiles (concordd's profile module does the work)
     a.post(&mut c, "profile-select-missing", &q("a=profile_select&id=zz"), "");
@@ -654,6 +737,19 @@ esac
     a.post(&mut c, "rules-post", &q("a=rules&id=pb"), "DOMAIN,x.example,DIRECT\n# comment\njunk");
     let rules = read(d.join("profiles/pb/rules"));
     c.check(rules.trim_end_matches('\n') == "DOMAIN,x.example,DIRECT", "rules: stored", format!("rules: {rules}"));
+    if daemon {
+        // fix14-2 #2 (NetProxy host/config.go:325-326 → config_transaction.go:361-400): an edit of
+        // the current profile whose apply is REJECTED puts the file back, like a=settings
+        let rules0 = read(d.join("profiles/pb/rules"));
+        write(t.join("apply.reject"), "");
+        a.post(&mut c, "rules-post-rejected", &q("a=rules&id=pb"), "DOMAIN,y.example,DIRECT");
+        let _ = std::fs::remove_file(t.join("apply.reject"));
+        c.check(
+            read(d.join("profiles/pb/rules")) == rules0,
+            "rules: fix14-2 #2 rejected apply restores the rules file",
+            format!("rules: kept {}", read(d.join("profiles/pb/rules"))),
+        );
+    }
     a.post(&mut c, "profile-yaml-bad", &q("a=profile_yaml&id=pb"), "hello: world");
     a.req(
         &mut c,

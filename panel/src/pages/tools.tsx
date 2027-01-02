@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart } from '../api';
+import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart, upgradeModule, UPGRADE_WAIT_MS } from '../api';
 import { refreshStatus, useRunning } from '../data';
 import { back, go } from '../router';
 import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
@@ -245,7 +245,7 @@ function NetworkPage() {
         <EnumSetting k="EBPF_FAKEIP_ICMP" title="FakeIP ICMP" options={FAKEIP_ICMP_OPTS} fallback="off" />
       </Section>
       <Section title="IPv6" icon="ipv6">
-        <Bool k="IPV6_FAKE" title="虚拟 IPv6" sub="实验性：没有 IPv6 的网络上建 concord6 虚拟网卡" />
+        <Bool k="IPV6_FAKE" title="虚拟 IPv6" sub="实验性：没有 IPv6 的网络上建 concord6 虚拟网卡，只给应用用；IPv6 节点需要真实 IPv6 网络" />
         <Fake6Prefer />
       </Section>
       <Fake6Status />
@@ -338,6 +338,7 @@ function DnsPage() {
 function OverridePage() {
   const o = useOptions();
   const savingOpt = usePending().includes('正在保存覆写');
+  const v6Forced = o?.IPV6_BY_EBPF === '1';
   const levels = ['silent', 'error', 'warning', 'info', 'debug'];
   const pickLevel = async () => {
     const v = await optionsSheet({ title: '日志等级', options: levels.map((l) => ({ value: l, label: l })), value: o?.LOG_LEVEL || 'info' });
@@ -347,7 +348,14 @@ function OverridePage() {
     <Page title="覆写" sub>
       <Section title="常规" icon="settings">
         <ListItem title="日志等级" value={o?.LOG_LEVEL || 'info'} chevron disabled={!o} onClick={pickLevel} />
-        <SwitchItem title="IPv6" subtitle="核心解析和连接 IPv6" value={o?.IPV6 === '1'} disabled={!o || savingOpt} onChange={(v) => saveOptions({ IPV6: v ? '1' : '0' })} />
+        {/* the backend says what the core really gets: an eBPF path with IPv6 forces it on (api.rs options) */}
+        <SwitchItem
+          title="IPv6"
+          subtitle={v6Forced ? '核心解析和连接 IPv6 · 已由 eBPF IPv6 接管开启' : '核心解析和连接 IPv6'}
+          value={v6Forced || o?.IPV6 === '1'}
+          disabled={!o || savingOpt || v6Forced}
+          onChange={(v) => saveOptions({ IPV6: v ? '1' : '0' })}
+        />
         <SwitchItem title="域名嗅探" subtitle="从连接里识别域名（TLS / HTTP / QUIC）" value={o?.SNIFFER !== '0'} disabled={!o || savingOpt} onChange={(v) => saveOptions({ SNIFFER: v ? '1' : '0' })} />
       </Section>
     </Page>
@@ -415,8 +423,8 @@ function UpdatePage() {
   const check = () => (checking ? Promise.resolve() : keep(keptCheck, '正在检查更新', () => getJson<UpdateCheck>('update', { op: 'check' })));
   const upgrading = pending.includes('正在升级模块');
   const upgrade = async () => {
-    if (!(await confirmDialog({ title: '升级模块', message: '下载新版模块并安装（核心随模块更新），重启手机后生效。', confirmText: '升级' }))) return;
-    const r = await run('正在升级模块', () => post('update', { op: 'module' }));
+    if (!(await confirmDialog({ title: '升级模块', message: '下载新版模块并安装（核心随模块更新），安装后立即生效：代理会短暂停止，面板后台会重启。', confirmText: '升级' }))) return;
+    const r = await run('正在升级模块', () => upgradeModule(), UPGRADE_WAIT_MS + 30000);
     if (r?.ok) toast(r.message || '完成', 'success');
     refreshStatus();
     check();

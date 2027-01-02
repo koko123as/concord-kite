@@ -1,44 +1,38 @@
 // Proxy-group icons (the `icon:` of a proxy-groups entry, which the core's /proxies returns), as
 // FlClash shows them next to the group name. An http(s) icon is fetched by the module
 // (api groupicon: downloaded once with short time limits, cached on the device, served from
-// this origin, so the panel needs no outside access and never waits long); a data: icon is used
-// as it is. Without an icon, or while / when it cannot be loaded, the group's first letter.
+// this origin, so the panel needs no outside access and never waits long; at most 4 at once and
+// a busy answer waited out, iconload.ts); a data: icon is used as it is. Without an icon, or
+// while / when it cannot be loaded, the group's first letter.
 import { useEffect, useState } from 'preact/hooks';
-import { getImage } from '../api';
+import { dropIcon, knownIcon, loadIcon } from './iconload';
 
-const cache = new Map<string, string>(); // icon -> object / data URL, '' = could not be loaded
-const inflight = new Map<string, Promise<string>>();
-
-function load(icon: string): Promise<string> {
+function resolve(icon: string): Promise<string> {
   if (/^data:image\//i.test(icon)) return Promise.resolve(icon);
   if (!/^https?:\/\//i.test(icon)) return Promise.resolve('');
-  let p = inflight.get(icon);
-  if (!p) {
-    p = getImage('groupicon', { u: icon }).then(({ blob }) => (blob ? URL.createObjectURL(blob) : ''));
-    inflight.set(icon, p);
-    p.then((u) => {
-      cache.set(icon, u);
-      inflight.delete(icon);
-    });
-  }
-  return p;
+  return loadIcon('groupicon', icon, { u: icon });
+}
+
+function known(icon: string): string {
+  if (/^data:image\//i.test(icon)) return icon;
+  return (icon && knownIcon('groupicon', icon)) || '';
 }
 
 export function GroupIcon(props: { name: string; icon?: string }) {
   const icon = (props.icon || '').trim();
-  const [src, setSrc] = useState<string>(() => (icon ? cache.get(icon) || '' : ''));
+  const [src, setSrc] = useState<string>(() => known(icon));
   useEffect(() => {
     if (!icon) {
       setSrc('');
       return;
     }
-    const c = cache.get(icon);
-    if (c !== undefined) {
+    const c = known(icon);
+    if (c || knownIcon('groupicon', icon) !== undefined) {
       setSrc(c);
       return;
     }
     let live = true;
-    load(icon).then((u) => live && setSrc(u));
+    resolve(icon).then((u) => live && setSrc(u));
     return () => {
       live = false;
     };
@@ -51,7 +45,7 @@ export function GroupIcon(props: { name: string; icon?: string }) {
         alt=""
         data-icon={icon}
         onError={() => {
-          cache.set(icon, '');
+          if (/^https?:\/\//i.test(icon)) dropIcon('groupicon', icon);
           setSrc('');
         }}
       />

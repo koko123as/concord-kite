@@ -258,6 +258,14 @@ def main():
         shot("02d-dashboard-narrow-error-open", full=True)
         os.remove(os.path.join(DATA, "run/last_error"))
         check(wait_for(lambda: page.locator(".error-card").count() == 0 and page.locator(".status-card .chip", has_text="运行中").count() > 0), "narrow: error cleared -> card gone, 运行中 again")
+        # N-5: a core stopped by a failed apply / rollback / reload (concordd service.rs stopped_error:
+        # `<what>失败，核心已停止：…`) is named after its cause in the error card's title, not 启动失败 / 上次错误
+        with open(os.path.join(DATA, "run/last_error"), "w", encoding="utf-8") as f:
+            f.write("应用失败，核心已停止：监听器没有启动：listener kite-ebpf is not started: e2e\n")
+        check(wait_for(lambda: page.locator(".error-card", has_text="应用失败，核心已停止").count() > 0), "N-5: error card titled 应用失败，核心已停止 (last_error prefix)")
+        check(page.locator(".error-card", has_text="启动失败").count() == 0, "N-5: a stop caused by an apply is not called 启动失败")
+        os.remove(os.path.join(DATA, "run/last_error"))
+        check(wait_for(lambda: page.locator(".error-card").count() == 0), "N-5: error cleared -> card gone")
         page.set_viewport_size({"width": 390, "height": 844})
 
         # ------------------------------------------------------------ proxies
@@ -644,13 +652,58 @@ def main():
         page.locator(".sheet .row", has_text="debug").click()
         check(wait_for(lambda: "LOG_LEVEL=debug" in read(os.path.join(DATA, "override/options"))), "settings: 覆写 / 日志等级 (options LOG_LEVEL)")
         idle()
+        # an enabled eBPF path with IPv6 (local and shared IPv6 are on here) turns the core's IPv6 on
+        # whatever options IPV6 says (gen.rs): the backend says so (options IPV6_BY_EBPF) and the
+        # switch shows on, locked, with the reason
+        v6_class = lambda: row("IPv6").get_attribute("class") or ""
+        v6_on = lambda: "on" in (row("IPv6").locator(".switch").get_attribute("class") or "")
+        check(
+            wait_for(lambda: "已由 eBPF IPv6 接管开启" in row("IPv6").inner_text() and "disabled" in v6_class() and v6_on(), 10),
+            "settings: 覆写 / IPv6 on and locked while eBPF IPv6 forces it (options IPV6_BY_EBPF)",
+        )
+        row("IPv6").click(force=True)
+        page.wait_for_timeout(500)
+        check("IPV6=1" not in read(os.path.join(DATA, "override/options")), "settings: 覆写 / the locked IPv6 switch writes nothing")
+        # without an eBPF IPv6 path the switch is the options value again and saves IPV6
+        sp = os.path.join(DATA, "settings.ini")
+        saved_ini = read(sp)
+        no_v6 = saved_ini
+        for k in ("EBPF_LOCAL_IPV6", "EBPF_SHARED_IPV6"):
+            if re.search(rf"^{k}=", no_v6, re.M):
+                no_v6 = re.sub(rf"^{k}=.*$", f'{k}="0"', no_v6, flags=re.M)
+            else:
+                no_v6 += f'{k}="0"\n'
+        with open(sp, "w") as f:
+            f.write(no_v6)
+        back()
+        open_tool("覆写")
+        check(
+            wait_for(lambda: "已由 eBPF" not in row("IPv6").inner_text() and "disabled" not in v6_class() and not v6_on(), 10),
+            "settings: 覆写 / IPv6 follows options IPV6 without an eBPF IPv6 path",
+        )
         row("IPv6").click()
         check(wait_for(lambda: "IPV6=1" in read(os.path.join(DATA, "override/options"))), "settings: 覆写 / IPv6 (options IPV6)")
         idle()
+        with open(sp, "w") as f:
+            f.write(saved_ini)
         row("域名嗅探").click()
         check(wait_for(lambda: "SNIFFER=0" in read(os.path.join(DATA, "override/options"))), "settings: 覆写 / 域名嗅探 (options SNIFFER)")
         idle()
         check("LOG_LEVEL=debug" in read(os.path.join(DATA, "override/options")), "settings: options keep the other values")
+        # N-5: an options apply that was undone answers the files (restored) and the core's runtime
+        # (runtime, runtime_error) apart (api.rs Txn::finish / Undo); the toast shows both. The
+        # answer is a stand-in: the mock core takes every profile
+        undone = {"ok": True, "message": "应用失败，已恢复原设置（本次修改未保存）；但核心运行恢复失败：e2e-runtime-error，请重启核心",
+                  "restored": True, "runtime": "failed", "runtime_error": "e2e-runtime-error",
+                  "apply": {"state": "REJECTED", "message": "核心已接受配置，但监听器没有启动：e2e"}}
+        opt_route = re.compile(r"/cgi-bin/api\?a=options")
+        page.route(opt_route, lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(undone)) if route.request.method == "POST" else route.continue_())
+        row("域名嗅探").click()
+        check(wait_for(lambda: page.locator(".banner", has_text="设置文件：已还原").count() > 0), "N-5: undone options apply: toast says the files were restored")
+        check(page.locator(".banner", has_text="核心运行：恢复失败：e2e-runtime-error").count() > 0, "N-5: undone options apply: toast says the runtime apart, with its error")
+        page.unroute(opt_route)
+        idle()
+        check("SNIFFER=0" in read(os.path.join(DATA, "override/options")), "N-5: the stand-in answer wrote nothing (options unchanged)")
         # HEALTH_TUNE / HEALTH_MIN_INTERVAL / KEEPALIVE_TUNE / SKIP_BAD_NODES retired in b3 (NetProxy
         # has none, MIGRATION.md): their rows are gone
         check(all(row(t).count() == 0 for t in ["健康检查优化", "最短检查间隔", "保活优化", "跳过无效节点"]), "settings: 覆写 has no retired rows (HEALTH_TUNE, HEALTH_MIN_INTERVAL, KEEPALIVE_TUNE, SKIP_BAD_NODES)")
@@ -676,7 +729,8 @@ def main():
         page.locator(".dialog .btn", has_text="升级").click()
         check(wait_for(lambda: calls_has("ksud module install")), "update: module upgrade (update op=module) installs the verified zip")
         check(calls_has("curl https://x.invalid/m.zip.sha256"), "update: module upgrade fetched the zip's sha256")
-        check(banner("重启手机后生效"), "update: module upgrade says a reboot applies it")
+        # N-1: a background job the panel follows (op=progress); the install applies at once
+        check(banner("并已生效"), "update: module upgrade (background job) says it is applied, no reboot needed")
         idle()
         shot("19-update")
         back()
@@ -687,6 +741,20 @@ def main():
         check(not re.search(r"^DATAPLANE=", read(os.path.join(DATA, "settings.ini")), re.M), "settings: no DATAPLANE written")
 
         # ------------------------------------------------------------ access control
+        # every a=appicon answer (package, status): the panel asks once per app, at most two at once
+        appicon_answers = []
+
+        def on_appicon(r):
+            m = re.search(r"[?&]p=([^&#]+)", r.url)
+            if "/cgi-bin/api?" in r.url and re.search(r"[?&]a=appicon(?:[&#]|$)", r.url) and m:
+                appicon_answers.append((m.group(1), r.status))
+
+        page.on("response", on_appicon)
+        # (what the panel asked, and what never got an answer: tells a panel that did not ask from
+        # a module that did not answer)
+        appicon_asked, appicon_failed = [], []
+        page.on("request", lambda r: "a=appicon" in r.url and appicon_asked.append(r.url.split("?", 1)[-1]))
+        page.on("requestfailed", lambda r: "a=appicon" in r.url and appicon_failed.append(f"{r.url.split('?', 1)[-1]}: {r.failure}"))
         open_tool("访问控制")
         page.wait_for_selector(".row >> text=com.example.chat")
         page.locator(".seg", has_text="白名单模式").click()
@@ -700,10 +768,28 @@ def main():
         page.locator(".save-bar .btn", has_text="保存").click()
         check(wait_for(lambda: ini("APP_MODE") == "bypass" and ini("BYPASS_PACKAGES") == "com.example.video" and ini("PROXY_PACKAGES") == "com.example.chat"), "access: blacklist saved, whitelist kept")
         idle()
-        # app icons and labels are no longer read from the APKs (apk.rs deleted in b3, NetProxy has
-        # none): every row shows the placeholder, no a=appicon request
-        check(page.locator("img.app-icon[src^='blob:']").count() == 0 and "a=appicon" not in json.dumps(failed_requests + bad_responses), "access: no icons from the APKs (a=appicon gone), placeholders only")
+        # app icons (r12): no ksu object in this browser, so the module reads them from the test
+        # APKs (a=appicon, apk.rs): chat's PNG and video's adaptive-icon WebP are shown as images
+        icon_ok = """p => { const i = document.querySelector(`img.app-icon[data-pkg="${p}"]`);
+            return !!i && i.src.startsWith('blob:') && i.complete && i.naturalWidth > 0 }"""
+        check(wait_for(lambda: page.evaluate(icon_ok, "com.example.chat") and page.evaluate(icon_ok, "com.example.video")), "access: app icons from the APKs (a=appicon: chat PNG, video adaptive WebP)")
         row("显示系统应用").click()
+        # an app without a bitmap icon (settings: framework icon): 404 "no icon" -> the placeholder.
+        # The page is asked first on every try: Playwright's sync API delivers the "response"
+        # events (appicon_answers) only while a Playwright call runs, never during wait_for's
+        # time.sleep, so with the list check first (short-circuit) the 404 that had already come
+        # was not seen until the wait was over (runs 53287975657 / 53292302460 / 53294238990).
+        # 25 s: the panel gives up an a=appicon request after 20 s (api.ts timeoutFor default GET).
+        settings_ok = wait_for(lambda: page.evaluate("""() => { const i = document.querySelector('img.app-icon[data-pkg="com.android.settings"]');
+            return !!i && i.src.startsWith('data:image/svg') }""") and ("com.android.settings", 404) in appicon_answers, 25)
+        settings_img = page.evaluate("""() => { const i = document.querySelector('img.app-icon[data-pkg="com.android.settings"]');
+            return i ? i.getAttribute('src').slice(0, 40) + ' ' + JSON.stringify(i.getBoundingClientRect()) : 'no img' }""")
+        check(settings_ok, f"access: app without an icon -> 404 -> placeholder (answers {appicon_answers}, asked {appicon_asked}, failed {appicon_failed}, img {settings_img})")
+        # one request per app (dedupe + the session cache), none refused as busy (two at once at most)
+        per_pkg = {}
+        for pkg, _ in appicon_answers:
+            per_pkg[pkg] = per_pkg.get(pkg, 0) + 1
+        check(all(n == 1 for n in per_pkg.values()) and len(per_pkg) == 3, "access: a=appicon once per app " + str(appicon_answers))
         check(wait_for(lambda: page.evaluate("""() => { const r = [...document.querySelectorAll('.row')].filter(x => x.querySelector('.checkbox'));
             return r.length >= 3 && r.every(x => { const i = x.querySelector('img.app-icon'); const s = i && getComputedStyle(i);
               return i && i.getAttribute('src') && s.visibility !== 'hidden' && s.display !== 'none' && i.complete && i.naturalWidth > 0 }) }""")), "access: every row has a visible icon or the placeholder")

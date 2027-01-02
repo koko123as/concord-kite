@@ -215,12 +215,23 @@ fn api_service(args: &[String]) -> i32 {
             return 127;
         }
         "status" => out(if running.exists() { "running pid 4242\n" } else { "stopped\n" }),
-        // BUG-1: `$STUB_DIR/apply.reject` answers like a hot reload whose listeners did not start
-        "apply" => out(if flag("apply.reject") {
-            "REJECTED 核心已接受配置，但监听器没有启动：stub（已回退到上一份配置）\n"
-        } else {
-            "SAVED 核心未运行，启动时生效\n"
-        }),
+        // BUG-1: `$STUB_DIR/apply.reject` answers like a hot reload whose listeners did not start;
+        // N-2: `apply.reject.once` does so once (the recovery apply after it succeeds), and
+        // `apply.phase` is copied to run/apply.phase (how far service apply got)
+        "apply" => {
+            if let Ok(ph) = fs::read(rec_file("apply.phase")) {
+                let _ = fs::write(cfg_path("STUB_DATA").join("run/apply.phase"), ph);
+            }
+            let once = flag("apply.reject.once");
+            if once {
+                let _ = fs::remove_file(rec_file("apply.reject.once"));
+            }
+            out(if once || flag("apply.reject") {
+                "REJECTED 核心已接受配置，但监听器没有启动：stub（已回退到上一份配置）\n"
+            } else {
+                "SAVED 核心未运行，启动时生效\n"
+            })
+        }
         "start" | "restart" => {
             let _ = fs::write(&running, "");
             out("core started\n")
@@ -334,6 +345,8 @@ fn daemon_curl(args: &[String]) -> i32 {
         .find(|a| {
             a.ends_with("update.json")
                 || a.ends_with("update.json.sha256")
+                || a.ends_with("/m.zip")
+                || a.ends_with("/m.zip.sha256")
                 || a.contains("/releases")
                 || a.ends_with("-aarch64-unknown-linux-musl")
         })
@@ -367,7 +380,16 @@ fn daemon_curl(args: &[String]) -> i32 {
         }
         _ => {}
     }
-    let ok = if u.ends_with("-aarch64-unknown-linux-musl") {
+    let ok = if u.ends_with("/m.zip") || u.ends_with("/m.zip.sha256") {
+        // the module zip update.json names and its sha256: $STUB_DIR/gh/m.zip(.sha256)
+        match fs::read(rec_file(&format!("gh/{}", u.rsplit('/').next().unwrap_or("")))) {
+            Ok(b) => write_out(&o, &b),
+            Err(_) => {
+                err("curl: (22) The requested URL returned error: 404\n");
+                return 22;
+            }
+        }
+    } else if u.ends_with("-aarch64-unknown-linux-musl") {
         // a core release asset: $STUB_DIR/gh.asset
         match fs::read(rec_file("gh.asset")) {
             Ok(b) => write_out(&o, &b),
