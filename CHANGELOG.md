@@ -6,7 +6,10 @@
   QUIC 类节点会话不重置，eBPF 入站的 `interface_updated`（generation、UDP NAT purge、reply socket、cgroup reset）和
   `local.fake6` 的切网重算也从不执行。现在 kite-ebpf listener 的默认接口监视器（提到 listener 级，TC 接口监视器共用同一对）
   在默认接口真的变化时调用 `EngineHooks::reset_network`（sing-box e04d310 route/network.go:720-735）；启动首检、默认接口不变、
-  默认路由消失时不调。不改核心补丁。
+  默认路由消失时不调。核心补丁行为不变（0002 只加了一个测试）。
+- 修复：eBPF 规则集工作线程创建失败（系统线程数耗尽）时不再让核心 panic，eBPF 监听器按启动失败正常回滚并报错。
+- 修复：核心 `GET /ebpf` 诊断在一次内部 panic 之后不再永久失败，深度诊断不再一直报「unknown」；诊断内部出错时回 500 和原因，不再回 404
+  （404 只表示没有这个诊断路由）。
 
 ## r12（2027-01-02）
 
