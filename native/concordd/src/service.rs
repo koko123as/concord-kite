@@ -270,6 +270,16 @@ impl<'a> Svc<'a> {
     fn phase(&self, ph: &str) {
         let _ = fs::write(self.run().join(APPLY_PHASE_FILE), format!("{ph}\n"));
     }
+    /// R1 (r12): the core had to be killed while a profile change ran (util.rs "forced kill in a
+    /// transaction"): phase cleanup_failed, so the API's runtime recovery starts nothing
+    /// (api.rs RuntimeFix::Forced), and run/cleanup_failed with this boot's id, so `service start`
+    /// is refused until the device reboots. NetProxy config_transaction.go:332-335
+    /// markCleanupFailed
+    fn mark_cleanup_failed(&mut self) {
+        self.phase("cleanup_failed");
+        let _ = fs::write(self.run().join(crate::util::CLEANUP_FAILED_FILE), format!("{}\n", crate::util::boot_id()));
+        self.log("ERROR: core killed during a profile change, not started again until the device reboots");
+    }
 
     // ------------------------------------------------------------------ profile
     /// run/profile.gen.yaml from the current profile; USE_GOOD starts from the last accepted one
@@ -623,6 +633,14 @@ impl<'a> Svc<'a> {
         // then writes its own reason). A running core is left alone, and with it its error.
         if !self.is_running() {
             let _ = fs::remove_file(self.errf());
+            // R1 (r12): a core killed during a profile change is not started again in this boot
+            // (NetProxy lifecycle.go:118 startService → recoverConfigApply → ErrForcedTermination)
+            if crate::util::start_blocked(self.p) {
+                let m = crate::supervisor::CLEANUP_PAUSED;
+                let _ = fs::write(self.errf(), format!("{m}\n"));
+                self.log(&format!("ERROR: start refused: {m}"));
+                return 1;
+            }
         }
         // no capability preflight before the start (NetProxy probes only on request, host/ebpf.go
         // ProbeEBPF = ?a=ebpf_diag): a kernel that cannot run the data plane makes the core's
@@ -790,7 +808,13 @@ impl<'a> Svc<'a> {
                     self.say(&format!("OK 已重启核心{w}"));
                     0
                 } else {
-                    self.say(&format!("ERROR 重启失败：{}", cat(&self.errf())));
+                    // R1 (r12): the restart's stop had to kill the core (it then starts nothing,
+                    // lifecycle.go:100-103): the transaction ends there, nothing starts it again
+                    let e = cat(&self.errf());
+                    if crate::supervisor::is_forced(&e) {
+                        self.mark_cleanup_failed();
+                    }
+                    self.say(&format!("ERROR 重启失败：{e}"));
                     1
                 }
             }
@@ -975,6 +999,10 @@ impl<'a> Svc<'a> {
         let Some(why) = still else { return String::new() };
         // a core that had to be killed keeps stop_core's forced-termination text (review §258)
         let forced = if self.stop_core() { String::new() } else { cat(&self.errf()).trim().to_string() };
+        // R1 (r12): killed, not stopped: nothing starts it again in this boot
+        if crate::supervisor::is_forced(&forced) {
+            self.mark_cleanup_failed();
+        }
         let _ = fs::write(self.errf(), stopped_error(what, &why, &forced));
         self.log(&format!("ERROR: the profile put back did not start its listeners either ({why}), core stopped"));
         if forced.is_empty() {
@@ -1267,7 +1295,8 @@ const FAULT_SETTLE: Duration = Duration::from_millis(300);
 /// touched) → reload (PUT sent) → committed (taken) | untouched (refused, or put back with its
 /// listeners running) | affected (put-back not taken, core stopped or restarted) | saved (core not
 /// running) | unknown (PUT unanswered and no time left to restart: the core left as it is, whether
-/// it took the profile is not known). NetProxy: the transaction journal's phase,
+/// it took the profile is not known) | cleanup_failed (R1: the core had to be killed, stop timeout
+/// then SIGKILL; it is not started again until the device reboots). NetProxy: the transaction journal's phase,
 /// config_transaction.go:191 / :369.
 pub const APPLY_PHASE_FILE: &str = "apply.phase";
 

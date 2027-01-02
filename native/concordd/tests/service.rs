@@ -672,6 +672,34 @@ fn service() {
     stub_with(d.join("bin/concord"), "core-loader", &core_cfg);
     rm(&le);
 
+    // ---- R1 (r12): run/cleanup_failed of this boot (a core killed while a profile change ran)
+    // refuses `service start` until the device reboots; an earlier boot's marker does not
+    // (NetProxy dfa0788 lifecycle.go:118 startService → recoverConfigApply, config_transaction.go
+    // :363-368 cleanup_failed in the same boot → ErrForcedTermination). Outside the golden.
+    let cf = d.join("run/cleanup_failed");
+    let boot = read("/proc/sys/kernel/random/boot_id").trim().to_string();
+    std::fs::write(&cf, format!("{boot}\n")).unwrap();
+    let runs_before = read(s.t.join("calls")).lines().filter(|l| l.contains(" run ")).count();
+    let r = s.svc(&["start"]);
+    let runs_after = read(s.t.join("calls")).lines().filter(|l| l.contains(" run ")).count();
+    c.check(
+        r.rc == 1 && !s.core_up() && runs_after == runs_before && read(&le).contains("自动恢复运行已暂停"),
+        "forced kill during a profile change: start refused in the same boot, no core started",
+        format!("rc {} up {} core runs {runs_before} -> {runs_after} last_error {}", r.rc, s.core_up(), read(&le)),
+    );
+    if !boot.is_empty() {
+        std::fs::write(&cf, "an-earlier-boot\n").unwrap();
+        let r = s.svc(&["start"]);
+        c.check(
+            r.rc == 0 && s.core_up(),
+            "cleanup marker of an earlier boot: start goes on",
+            format!("rc {} {}", r.rc, r.out),
+        );
+        let _ = s.svc(&["stop"]);
+    }
+    rm(&cf);
+    rm(&le);
+
     // ---- the daemon has no watcher process (new: nothing to record). These checks replace the
     // r9 guard's seven (restart after SIGKILL, back-off wake-up, one guard only): serve is started
     // directly in its own session with oom_score_adj -1000, and nothing restarts it.

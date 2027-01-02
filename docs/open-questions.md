@@ -494,3 +494,24 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   FAKE6_PREFER=ipv4 下本就走 IPv4」；改 settings.def 要同步 `tests/entries/golden.txt` 的 settings.def 哈希（含 tests/entries.sh
   set_ini 派生行），单独一个小提交、跑含 build 的 run。面板「虚拟 IPv6」说明如有同样措辞一并改（待查）。
 - 不改代码，无新单测。
+
+## R1（r12）：应用事务里核心被强制终止后不再拉起：已定
+
+- 决定：`service apply` / `rollback` / `reload` 改配置期间，核心停止超时（STOP_TIMEOUT 10 s）后被 SIGKILL（强制终止），
+  或事务里 `restart` 的停止一步被强制终止时，concordd 写 `run/apply.phase = cleanup_failed` 与 `run/cleanup_failed`（本次开机的
+  boot_id）。之后：
+  1. API 的事务恢复（`api.rs` `runtime_fix` → `RuntimeFix::Forced`）只还原设置文件，**不** start、**不** re-apply；应答
+     `restored:true, runtime:"failed"`，`runtime_error` 为「核心在应用配置时被强制终止，无法确认入站及路由清理，自动恢复运行已暂停，请重启设备后重试」。
+  2. 同一次开机内任何 `service start`（面板启动、restart、重试）都被拒绝（`service.rs` `start` → `util::start_blocked`），
+     last_error 同上；重启设备后 `concordd boot`（`util::clean_stale_run`）删掉上次开机的标记。boot_id 缺失时按 NetProxy 视为同一次开机。
+  3. 事务外的手动 `service stop` 被强制终止只让这次停止失败（status 1，已有行为），不写标记，之后仍可启动——与 NetProxy 一致。
+- NetProxy 引用（dfa0788 `src/netproxyd/internal/host/`）：`config_transaction.go`:332-335 `markCleanupFailed`（phase
+  cleanup_failed + BootID）、:341-349 `rollbackConfigApply`（`ErrForcedTermination`：只恢复磁盘，「内核被强制终止，自动恢复运行已暂停，
+  请重启设备后重试」，`config.unsafe_recovery`）、:363-368 `restoreConfigApply`（cleanup_failed 且同一 boot 或无 boot id →
+  `ErrForcedTermination`）；`lifecycle.go`:114-120 `startService` 先 `recoverConfigApply`（:118），所以同一次开机的启动也失败；
+  `lifecycle.go`:89-91 只有存在事务时 stop 的强制终止才 `markCleanupFailed`；:100-103 restart 停止失败不启动；
+  `lifecycle_process.go`:132 `ErrForcedTermination`、:134-157 `terminateService`。
+- 理由：被 SIGKILL 的核心来不及拆掉自己的 eBPF 程序、入站监听与路由，新核心在旁边起来会抢同样的端口和挂载点，结果不可预期；
+  NetProxy 用同样的文案要求重启设备。此前 `Txn::finish` 看到「之前在跑、现在没跑」就 `RuntimeFix::Start`，正好在强制终止后把核心拉了起来。
+- 单测：`api.rs` `forced_kill_is_never_started_again`；`util.rs` `cleanup_marker_blocks_its_own_boot_only`；
+  `supervisor.rs` `forced_text_is_recognised`；集成 `tests/service.rs`（同 boot 标记拒绝启动且不起核心、旧 boot 标记照常启动）。

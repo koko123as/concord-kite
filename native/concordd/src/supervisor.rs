@@ -222,10 +222,27 @@ pub enum Stopped {
     Forced { gone: bool },
 }
 
+/// The words every forced-termination text starts with ([`forced_message`]); [`is_forced`] reads
+/// them back from run/last_error (NetProxy `errors.Is(err, ErrForcedTermination)`)
+pub const FORCED_TEXT: &str = "核心已强制终止";
+
+/// R1 (r12): whether an error text reports a core that had to be killed (NetProxy
+/// `errors.Is(err, ErrForcedTermination)`, config_transaction.go:341 / :377 / :392)
+pub fn is_forced(text: &str) -> bool {
+    text.contains(FORCED_TEXT)
+}
+
+/// R1 (r12): the text of a profile change whose core had to be killed: the files are back, the
+/// core is not started again until the device reboots. NetProxy dfa0788
+/// config_transaction.go:341-349 (config.unsafe_recovery 「旧配置已恢复；内核被强制终止，自动恢复运行已暂停，
+/// 请重启设备后重试」)
+pub const CLEANUP_PAUSED: &str =
+    "核心在应用配置时被强制终止，无法确认入站及路由清理，自动恢复运行已暂停，请重启设备后重试";
+
 /// NetProxy `ErrForcedTermination` (lifecycle_process.go:132), with `waitServiceExit`'s error
 /// when the killed core had not gone a second later.
 pub fn forced_message(gone: bool) -> String {
-    let mut m = String::from("核心已强制终止，无法确认入站及路由清理，请重启设备后重试");
+    let mut m = format!("{FORCED_TEXT}，无法确认入站及路由清理，请重启设备后重试");
     if !gone {
         m.push_str("（强制终止后核心仍未退出）");
     }
@@ -351,6 +368,17 @@ mod tests {
     }
 
     /// lifecycle.go:24 serviceStopTimeout, ErrForcedTermination's text
+    #[test]
+    fn forced_text_is_recognised() {
+        // R1 (r12): both forced texts are read back as forced, a supervisor error is not
+        assert!(is_forced(&forced_message(true)));
+        assert!(is_forced(&forced_message(false)));
+        assert!(is_forced(&format!("监听器没有启动：x\n{}", forced_message(true))));
+        assert!(!is_forced("supervisor: core not running"));
+        assert!(!is_forced(""));
+        assert!(CLEANUP_PAUSED.contains("自动恢复运行已暂停") && CLEANUP_PAUSED.contains("请重启设备后重试"));
+    }
+
     #[test]
     fn stop_timeout_and_forced_text_are_netproxys() {
         assert_eq!(STOP_TIMEOUT, Duration::from_secs(10));

@@ -234,6 +234,48 @@ pub fn clean_stale_run(p: &Paths) {
     if lock.exists() && !pid_matches(holder, &[self_exe(p).as_path()]) {
         let _ = fs::remove_dir_all(&lock);
     }
+    // R1 (r12): a core killed during a profile change blocks its start until the device reboots;
+    // the marker of an earlier boot goes
+    let cf = p.run.join(CLEANUP_FAILED_FILE);
+    if !cleanup_blocks(read_text(&cf).as_deref(), &now) {
+        let _ = fs::remove_file(&cf);
+    }
+}
+
+// ------------------------------------------------------------------ forced kill in a transaction (R1)
+// Decision (r12 R1): a core that had to be killed (SIGKILL after the stop timeout) while an apply,
+// a rollback or a reload changed its profile is not started again, neither by the transaction's
+// runtime recovery (api.rs RuntimeFix::Forced) nor by a later `service start`, until the device
+// has rebooted: run/cleanup_failed holds the boot it happened in.
+// NetProxy dfa0788: config_transaction.go:332-335 markCleanupFailed (phase cleanup_failed + boot
+// id), :341-349 rollbackConfigApply (ErrForcedTermination: the files restored, runtime recovery
+// paused, config.unsafe_recovery), :363-368 restoreConfigApply (cleanup_failed in the same boot,
+// or with no boot id to compare: ErrForcedTermination), lifecycle.go:114-120 startService
+// (recoverConfigApply first, :118, so a start in that boot fails too), lifecycle.go:100-103 (restart:
+// a failed stop starts nothing).
+// Reason: the killed core's inbounds, eBPF programs and routes may still be in place; a new core
+// started beside them takes the same ports and hooks (NetProxy ErrForcedTermination 「无法确认入站及路由
+// 清理，请重启设备后重试」). A forced stop outside a profile change (`service stop`) blocks nothing, as in
+// NetProxy (markCleanupFailed only with a transaction, lifecycle.go:89-91).
+
+/// run/cleanup_failed: the boot id of a forced kill during a profile change (R1)
+pub const CLEANUP_FAILED_FILE: &str = "cleanup_failed";
+
+/// R1: whether the marker (its content, None when absent) still blocks a start in boot `now`:
+/// the same boot, or no boot id on either side to tell (NetProxy restoreConfigApply :363-368)
+pub fn cleanup_blocks(marker: Option<&str>, now: &str) -> bool {
+    match marker {
+        None => false,
+        Some(b) => {
+            let b = b.trim();
+            b.is_empty() || now.is_empty() || b == now
+        }
+    }
+}
+
+/// R1: `service start` is refused (run/cleanup_failed of this boot)
+pub fn start_blocked(p: &Paths) -> bool {
+    cleanup_blocks(read_text(&p.run.join(CLEANUP_FAILED_FILE)).as_deref(), &boot_id())
 }
 
 /// A socket of /proc/net/<files> bound to local port `port` in state `st` (the local-address
@@ -709,6 +751,18 @@ pub fn protect_pid(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // R1 (r12): a forced kill during a profile change blocks the start in its own boot only
+    // (NetProxy config_transaction.go:363-368)
+    #[test]
+    fn cleanup_marker_blocks_its_own_boot_only() {
+        assert!(!cleanup_blocks(None, "b1"));
+        assert!(cleanup_blocks(Some("b1\n"), "b1"));
+        assert!(!cleanup_blocks(Some("b1\n"), "b2"));
+        // no boot id to compare: blocked, as NetProxy
+        assert!(cleanup_blocks(Some(""), "b1"));
+        assert!(cleanup_blocks(Some("b1"), ""));
+    }
 
     // API-3: a step takes its own cap, at most what is left less what must still run after it
     #[test]

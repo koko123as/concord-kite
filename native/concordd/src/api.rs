@@ -231,6 +231,11 @@ enum RuntimeFix {
     /// cannot be recovered safely the disk is restored, runtime recovery is not attempted and
     /// the result is reported as partial)
     Unknown,
+    /// R1 (r12): the core had to be killed during the apply (phase cleanup_failed: SIGKILL after
+    /// the stop timeout): the files only, nothing is started or re-applied, the answer says the
+    /// runtime recovery is paused until the device reboots (NetProxy config_transaction.go:341-349
+    /// rollbackConfigApply with ErrForcedTermination)
+    Forced,
 }
 
 /// N-2 / N-3: None when the new settings stay (the apply kept them, or ran out of time after the
@@ -241,6 +246,10 @@ enum RuntimeFix {
 fn runtime_fix(kept: bool, timed_out: bool, phase: &str, was_running: bool, running_now: bool) -> Option<RuntimeFix> {
     if kept || (timed_out && matches!(phase, "committed" | "saved")) {
         return None;
+    }
+    // R1 (r12): a killed core is never started again by the recovery, whatever else holds
+    if phase == "cleanup_failed" {
+        return Some(RuntimeFix::Forced);
     }
     Some(if !was_running {
         RuntimeFix::Unchanged
@@ -382,6 +391,10 @@ impl Txn {
                 crate::util::log(c.p, "concordd", "apply failed, files put back, core state unknown (not re-applied)");
                 return Ok(Some(unknown_undo(&base)));
             }
+            RuntimeFix::Forced => {
+                crate::util::log(c.p, "concordd", "apply failed, files put back, core was killed: not started again");
+                return Ok(Some(forced_undo(&base)));
+            }
             RuntimeFix::Start => {
                 let o = run_service(c.p, &["start"], true, Limit::Start);
                 if o.timed_out {
@@ -397,6 +410,9 @@ impl Txn {
                 let r = c.apply_run();
                 if r.kept() && !r.timed_out {
                     Ok(())
+                } else if r.phase == "cleanup_failed" {
+                    // R1 (r12): the re-apply had to kill the core: it stays down
+                    Err(crate::supervisor::CLEANUP_PAUSED.to_string())
                 } else {
                     Err(format!("{} {}", r.state, r.message).trim().to_string())
                 }
@@ -436,6 +452,14 @@ fn undo_extra(undo: Option<Undo>, a: &Applied) -> String {
 fn unknown_undo(base: &str) -> Undo {
     let e = "核心控制器无应答，未重新应用原设置，核心当前状态未知".to_string();
     Undo { message: format!("{base}；{e}，请检查或重启核心"), runtime: "unknown", runtime_error: e }
+}
+
+/// R1 (r12): the answer of an apply whose core had to be killed: the files are back, the core is
+/// not started again (runtime "failed", the reason in runtime_error); NetProxy
+/// config_transaction.go:341-349 (config.unsafe_recovery)
+fn forced_undo(base: &str) -> Undo {
+    let e = crate::supervisor::CLEANUP_PAUSED.to_string();
+    Undo { message: format!("{base}；{e}"), runtime: "failed", runtime_error: e }
 }
 
 /// how long a request waits for the state lock before answering 409 (every holder now has a
@@ -1563,6 +1587,22 @@ mod tests {
         assert_eq!(u.runtime, "unknown");
         assert!(u.message.contains("核心当前状态未知"));
         assert!(u.json().starts_with("\"restored\":true,\"runtime\":\"unknown\",\"runtime_error\":"));
+    }
+
+    #[test]
+    fn forced_kill_is_never_started_again() {
+        use RuntimeFix::*;
+        // R1 (r12): phase cleanup_failed (the core had to be killed) wins over every other case:
+        // the core is down now and was running before, which alone would have been Start
+        assert_eq!(runtime_fix(false, false, "cleanup_failed", true, false), Some(Forced));
+        assert_eq!(runtime_fix(false, true, "cleanup_failed", true, false), Some(Forced));
+        assert_eq!(runtime_fix(false, false, "cleanup_failed", true, true), Some(Forced));
+        // the same core state without the kill is still started again
+        assert_eq!(runtime_fix(false, false, "affected", true, false), Some(Start));
+        let u = forced_undo("应用失败，已恢复原设置（本次修改未保存）");
+        assert_eq!(u.runtime, "failed");
+        assert!(u.message.contains("自动恢复运行已暂停") && u.message.contains("请重启设备后重试"));
+        assert!(u.json().starts_with("\"restored\":true,\"runtime\":\"failed\",\"runtime_error\":"));
     }
 
     #[test]
