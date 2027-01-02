@@ -32,10 +32,17 @@ export function groupDelayLimit(members: number): number {
   return Math.max(1, Math.ceil(members / GROUP_DELAY_CONCURRENCY)) * TEST_TIMEOUT + DELAY_SLACK;
 }
 
-/** how long a controller request may take: one node's delay test up to TEST_TIMEOUT (a group's
- * is given by the caller, groupDelayLimit), a provider's health check tests its nodes; everything
- * else answers at once */
+/** r14 A5R-12: a proxy provider's health check (GET /providers/proxies/:name/healthcheck) answers
+ * only once the core has tested all its nodes (concord routes.rs: provider.health_check().await),
+ * however many there are: waited for as long as NetProxy waits for a delay test (2 minutes,
+ * PolicyViewModel.kt:282) */
+export const PROVIDER_CHECK_LIMIT = 120000;
+
+/** how long a controller request may take: one node's delay test (or one provider node's health
+ * check) up to TEST_TIMEOUT (a group's is given by the caller, groupDelayLimit), a provider's
+ * health check PROVIDER_CHECK_LIMIT; everything else answers at once */
 function limitFor(path: string): number {
+  if (/^\/providers\/proxies\/[^/]+\/healthcheck$/.test(path)) return PROVIDER_CHECK_LIMIT;
   return /\/delay\?|\/healthcheck$/.test(path) ? TEST_TIMEOUT + DELAY_SLACK : /^\/providers\/.*$/.test(path) ? 60000 : 15000;
 }
 
