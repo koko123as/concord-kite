@@ -32,6 +32,18 @@ export function dnsModeText(d: { local: string; shared: string } | undefined): s
   return `本机 ${n(d.local)} · 共享 ${n(d.shared)}`;
 }
 
+/** Whether status.lastError reports a listener the core did not start or a server that failed
+ * (concordd service.rs listener_faults: `listener <name> is not started: …`, `Start <x> server
+ * error: …`, written to run/last_error as is or as `监听器没有启动：…`). Only the error card's title
+ * reads it, and only while the core is stopped (a start that failed on its listeners). While the
+ * core runs, the same text is what an apply / reload / rollback the core refused left behind, with
+ * the running profile put back (review §251): the core is fine, so the badge stays 运行中 and the
+ * card says 上次错误. */
+export function listenerFault(lastError: string | undefined | null): boolean {
+  const e = lastError || '';
+  return /监听器没有启动/.test(e) || /(^|\n|: )listener \S+ is not started: /.test(e) || /(^|\n|: )Start \S+ server error: /.test(e);
+}
+
 /** A soft 8-lobed cookie, the shape FlClash's start button takes while running. */
 function cookiePath(r = 50, lobes = 8, depth = 0.08): string {
   const pts: string[] = [];
@@ -391,17 +403,43 @@ function ConnCard() {
   );
 }
 
+/** Errors longer than this many characters (or with more lines) start folded to four lines. */
+const ERROR_FOLD = 160;
+export function errorFolds(msg: string): boolean {
+  return msg.length > ERROR_FOLD || msg.split('\n').length > 4;
+}
+
 function ErrorCard() {
   const st = useStore((s) => s.status);
   const se = useStore((s) => s.statusError);
+  const running = !!st?.running;
   const msg = se || st?.lastError || '';
+  const [open, setOpen] = useState(false);
   if (!msg) return null;
+  const title = se ? '无法连接模块' : !running && listenerFault(msg) ? '启动失败' : '上次错误';
+  const folds = errorFolds(msg);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(msg);
+      toast('已复制', 'success');
+    } catch {
+      toast('复制失败', 'error');
+    }
+  };
   return (
     <Card class="error-card span4">
-      <InfoHeader icon="info" title={se ? '无法连接模块' : '上次错误'}>
+      <InfoHeader icon="info" title={title}>
+        <IconButton icon="copy" label="复制错误" onClick={copy} />
         <IconButton icon="chevronRight" label="诊断" onClick={() => go('tools', 'diag')} />
       </InfoHeader>
-      <div class="error-text">{msg}</div>
+      <div class={`error-text ${folds && !open ? 'folded' : ''}`}>{msg}</div>
+      {folds && (
+        <div class="error-actions">
+          <button class="btn btn-text error-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+            {open ? '收起' : '展开全部'}
+          </button>
+        </div>
+      )}
     </Card>
   );
 }

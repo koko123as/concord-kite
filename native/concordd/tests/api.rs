@@ -535,6 +535,19 @@ esac
             "settings: EBPF_LOCAL_BYPASS_CN not written",
         );
         c.has(&calls, "service apply", "settings: EBPF_LOCAL_BYPASS_CN change re-generates the profile");
+        // BUG-1 (NetProxy host/config.go:326 → config_transaction.go:337-383 restore): a regen
+        // write whose hot reload is REJECTED (listeners did not start) puts settings.ini back
+        let ini_b1 = read(&ini);
+        write(&calls, "");
+        write(t.join("apply.reject"), "");
+        a.post(&mut c, "settings-apply-rejected", &q("a=settings"), "EBPF_LOCAL_BYPASS_CN=1\nSUB_UA=b1-ua");
+        let _ = std::fs::remove_file(t.join("apply.reject"));
+        c.has(&calls, "service apply", "settings: BUG-1 regen write applies");
+        c.check(
+            read(&ini) == ini_b1,
+            "settings: BUG-1 rejected apply restores settings.ini",
+            "settings: BUG-1 settings.ini kept the rejected write",
+        );
         // WIFI_BLACKLIST (was WIFI_DIRECT_SSIDS): no quote / $ / backtick / backslash (settings.ini
         // quotes it), 32 bytes per SSID; a change neither regenerates nor touches the data plane
         // (the Wi-Fi policy is woken and reads it)
@@ -569,9 +582,12 @@ esac
     }
     write(&calls, "");
     write(t.join("core.running"), "");
-    // a real sleep binary named like the core (status reads /proc/PID/cmdline)
-    copy(first_real("sleep", &t), t.join("bin/concord-fake"));
-    let fake = Bg::spawn(Command::new(t.join("bin/concord-fake")).arg("300"));
+    // a real sleep binary as the core, bin/concord (BUG-3: status takes the pid file's process
+    // only when /proc/PID/exe is bin/concord, NetProxy service/control.go:381-406; it used to read
+    // /proc/PID/cmdline for "concord")
+    copy(first_real("sleep", &t), d.join("bin/concord"));
+    chmod(d.join("bin/concord"), 0o755);
+    let fake = Bg::spawn(Command::new(d.join("bin/concord")).arg("300"));
     write(d.join("run/concord.pid"), format!("{}\n", fake.pid()));
     a.req(&mut c, "status-running", "GET", &q("a=status"), "", "pid");
     // schema 6: no key re-applies helper rules (BLOCK_IPV6, the last dp key, is retired: the panel
@@ -613,6 +629,7 @@ esac
     drop(fake);
     rm(t.join("core.running"));
     rm(d.join("run/concord.pid"));
+    rm(d.join("bin/concord"));
     a.post(&mut c, "settings-crlf", &q("a=settings"), "AUTO_START=0\r");
     c.check(has(&ini, "^AUTO_START=\"0\"$"), "settings: CRLF body", "settings: CRLF body");
 

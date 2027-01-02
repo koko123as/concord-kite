@@ -758,8 +758,82 @@ CI：release.yml core 作业删「eBPF object (aarch64)」「Inspect the eBPF ob
 | `stackcheck::tests::{written_then_read_is_clean, read_of_unwritten_bytes_is_reported, a_byte_written_on_one_path_only_is_unwritten, helpers_through_a_derived_stack_pointer, getsockopt_writes_its_optval, bpf_to_bpf_calls_and_unknown_sizes, spilled_stack_pointer_is_followed}` | 栈检查分析本身 | `xtask/src/stackcheck.rs` 已有同名同体用例（xtask 是同一分析的副本） |
 | `stackcheck::tests::{embedded_object_has_no_reads_of_unwritten_stack, embedded_cgroup_programs_have_no_reads_of_unwritten_stack}` | 根 crate 嵌入的旧单对象 `core-ebpf.bpf.o` 无读未写栈 | 无（对象随 `ebpf/` 退役）；现行对象（ebpf-progs 21 个 + loader fixtures）由 `tools/bpf-objects-check.sh` 的 `xtask stackcheck --functions` 检查 |
 | `fake6::tests::fake_address_rules` | fake6 地址规则（根 crate 只转调 `core_ebpf_config::inbound::fake6_addr_ok`） | 原样迁到 `config` `inbound::tests::fake6_address_rule_cases` |
-| `fake6::tests::{real_global_addresses, tables_of_networks_without_ipv6, plain_linux_main_table_and_down_links, cleanup_removes_exactly_what_was_added, ula_fake_address, permanent_errors}` | kited 的 dummy 网卡 / 每网络默认路由 | 无（kited 数据面退役；现行 fake6 路由由 runtime-core / tc 侧实现，不在本库） |
+| `fake6::tests::{real_global_addresses, tables_of_networks_without_ipv6, plain_linux_main_table_and_down_links, cleanup_removes_exactly_what_was_added, ula_fake_address, permanent_errors}` | kited 的 dummy 网卡 / 每网络默认路由 | kited 数据面退役时 runtime-core / tc 侧并无实现（fix/cgroup-mark-fallback 确认）；现由 tc `fake6_runtime` F1–F8 承接（`f1_real_global_addresses`、`f2_wanted_tables`、`f6_close_routes_then_link` 等，规划规则同 kited，上行改由路由推出） |
 | `config::tests::*`（10 个：`local_plane_in_the_section` … `a_bad_direct_file_leaves_both_lists_out`） | 顶层 `ebpf:` 段解析、reload 判定、direct-cn 文件 | 无（顶层 `ebpf:` 段已不存在，AGENTS.md；listener 配置由 `config` crate `options` / `inbound` / `factory` 用例覆盖） |
 | `lib.rs` tests（14 个：`cgroup_plane_options`、`cgroup_feature_line`、`defaults_match_concord_kite`、`flags`、`direct_tables_*`、`cn_exclude_file_from_the_section`、`direct_changes_are_compared_per_family`、`direct_cn_falls_back_to_the_bypass_list`、`a_missing_direct_file_never_fails_the_options`、`backoff_and_pace`、`repeated_log_lines_are_held_back`、`stale_exit_flag`、`bad_flags`） | kited 命令行 / 选项 / 日志限流 | 无（kited 进程与其参数退役） |
 | `steer::tests::*`（10 个）、`sys::tests::*`（10 个）、`netlink::tests::*`（6 个）、`cgroup::tests::*`（4 个）、`caps::tests::*`（5 个）、`cidr::tests::*`（6 个）、`cnx::tests::*`（3 个）、`probe::tests::probe_reports_the_capabilities`、`sink::tests::events_keep_kiteds_shape_and_the_last_32` | kited 的 tc filter / 网卡选择 / netlink / cgroup 挂载 / 能力探测 / CIDR / CN 表 / 事件 | 无（kited 数据面退役；现行对应实现各有用例：tc filter 与 slot → `tc`，cgroup 挂载 → `config::cgroup_mount`，能力探测 → `probe`，CIDR 前缀 → `config::prefix`——推断为同意图，未逐条比对） |
 | `tests/settings.rs` 检查「core-ebpf: DEFAULT_BYPASS generated from settings.def」（`native/core-ebpf/build.rs` 含 `settings.def`） | 保留地址表没有第二份拷贝 | 同处改为检查 `native/core-ebpf/build.rs` 与 `src/` 不存在（根 crate 的第二个消费者已退役；kite-bypass 读 RESERVED4/6 的检查不变） |
+
+## concordd：状态接口 `fake6` 去掉 kited 时代的读取（wip/feat/r30-c2-fake6，第三十轮 c2，r10 之后）
+
+决定：删（不改接数据源）。`a=status` 的 `fake6` 只留设置投影 `enabled` / `prefer` / `configured`，去掉 `address`、`state`、
+`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`；concordd 不再读 `run/kited/state.json`、`run/ebpf.features`、
+`run/ebpf.probe.json`，也不再对 `KITED_STATS` 发 bpf(2)。面板「虚拟 IPv6 状态」只显示假地址与优先级。
+参考：NetProxy 宿主 dfa07887 没有 fake6，其状态接口不读任何数据面状态，数据面事实只来自核心的
+`sing-box tools ebpf status`（`src/netproxyd/internal/inbound/diagnostic.go`，本仓 `a=ebpf_diag`）；docs/ebpf-config.md §5
+（fake6 归核心，「concordd 不碰 fake6」；Q6 不保留 `FAKE6_DROP`）。
+理由：这四样的写入者（kited、supervisor 的功能事件、`concordd ebpf probe`、r9 kited 库）都已退役（本文件 b3 第 5 步与
+上一节），字段恒为空 / null；核心也没有可读的 fake6 状态，没有可改接的数据源，保留只会让面板永远显示「未生效」。
+
+| 退役用例 | 原锁定的行为 | 去向 |
+|---|---|---|
+| `fake6::tests::stat_indices_from_kited` | `KITED_STATS` 下标 REDIRECTED6=14、FAKE6_DROP=17 | 无（计数读取退役） |
+| `fake6::tests::json_reader` | fake6.rs 自带的小 JSON 读取器 | 无（读取器随 state.json 读取退役；concordd 的 JSON 在 `json.rs`，有自己的用例） |
+| `fake6::tests::cpus` | `/sys/devices/system/cpu/possible` 解析（per-CPU 计数用） | 无（计数读取退役） |
+| `fake6::tests::status_from_files` | 从 state.json / ebpf.features / ebpf.probe.json 组出状态 | 改为 `fake6::tests::status_from_settings`（三个设置键）+ 反向 `no_kited_era_keys`、`reads_no_retired_files` |
+| `tests/panel/e2e.py` "fake6: current fake address shown"、"networks with the fake default route shown"、"dummy link support shown"、"feature state shown"、"pending address change shown" | 面板显示 kited 应用结果 | 改为 "fake6: configured fake address shown"、反向 "fake6: no kited-era rows"、"the address follows 优先 IPv6" |
+| `tests/api/golden/{status,status-running,status-wifi-hidden,status-wifi-policy,auth-localhost,auth-origin-ok}.body` 的 `fake6` 对象 | 十个键 | 三个键（只删键，不改其余） |
+
+## kite-bypass 不含私有目的网段（fix/audit-config-bypass-private）
+
+决定：`kite_providers` 写 kite-bypass 时去掉 RESERVED4 / RESERVED6 中落在 sing-box 私有目的前缀表（core-ebpf config
+`EBPF_PRIVATE_DESTINATION_PREFIXES`，13 个）里的项，只留 `192.0.0.0/24`、`240.0.0.0/4`、`100::/64`、`2001:db8::/32` 与 DNS_UPSTREAMS；
+settings.def 的两张表不改。参考：NetProxy dfa0788 `src/defaults/inbound/android.json`（两路各自的 `bypass_private_address`，
+`bypass_rule_set` 只有 `geoip/cn`）；sing-box e04d310 `protocol/ebpf/action_policy.go:102-116`、`:141-142`、`:166-167`（私有前缀只在该路
+`bypass_private_address` 为真时作为放行决策）。理由：两路的 bypass-rule-set 总含 kite-bypass，而 RESERVED4 / RESERVED6 含全部私有前缀，
+`EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS=0` / `EBPF_SHARED_BYPASS_PRIVATE_ADDRESS=0` 因此完全不起作用（局域网等私有目的地址仍直连）。
+
+| 用例 | 原期望 | 新期望 |
+|---|---|---|
+| `gen.rs::gen_kite_bypass_has_every_reserved_range` | 含 `10.0.0.0/8`、`::/128`、`fc00::/7` 等全部保留段 | 含四个非私有保留段，且不含 `10.0.0.0/8`、`::/128`、`fc00::/7` |
+| `gen.rs::gen_kite_providers_merge` | body 含 `10.0.0.0/8` | body 含 `192.0.0.0/24`、不含 `10.0.0.0/8` |
+| `gen.rs::gen_kite_providers` | body 含 `10.0.0.0/8` | body 含 `192.0.0.0/24`、不含 `10.0.0.0/8` |
+| `gen.rs::gen_kite_providers_empty_upstreams` | 上游为空时 body = RESERVED4 + RESERVED6 全部 | body = 两表中非私有的四项（逐项断言） |
+| 新增 `gen.rs::gen_bypass_private_off_is_not_undone_by_kite_bypass` | — | kite-bypass 没有任何一行落在 13 个私有前缀内；DNS_UPSTREAMS 照写；开关为 0 时 listener 仍写 `bypass-private-address: false` 并引用 kite-bypass |
+## concordd：cgroup 数据平面不再自动写 ROUTING_MARK（fix/cgroup-mark-fallback）
+
+决定与依据见 docs/ebpf-config.md §12.1（NetProxy 不注入 bypass_mark；Android 15+ netd 使 SO_MARK 探测必然 EPERM）。只改期望，不删用例：
+
+| 用例 | 原期望 | 新期望 |
+|---|---|---|
+| `gen::tests::gen_listener_projects_every_field`（data-plane cgroup） | `bypass-mark` = ROUTING_MARK + EBPF_LOCAL_BYPASS_MARK | 只有 EBPF_LOCAL_BYPASS_MARK；新增 `gen_cgroup_plane_has_no_routing_mark`（cgroup 无用户标记时不写键；socket_assign 不变） |
+
+## concordd：socket_assign 也不再自动写 ROUTING_MARK（fix/cgroup-mark-fallback 第二步）
+
+决定与依据见 docs/ebpf-config.md §12.1（NetProxy 默认 socket_assign 不注入 bypass_mark；核心套接字由 cookie 自旁路放行，TC tc.bpf.c:960-963）。只改期望，不删用例：
+
+| 用例 / 数据 | 原期望 | 新期望 |
+|---|---|---|
+| `gen::tests::gen_cgroup_plane_has_no_routing_mark` 末两行（socket_assign 仍写 ROUTING_MARK） | `bypass-mark` = ROUTING_MARK | 移到新用例 `gen_socket_assign_plane_has_no_routing_mark`：socket_assign 不写该键，用户标记照写 |
+| `gen::tests::gen_settings_to_listener_defaults` | 默认设置生成 `bypass-mark` = ROUTING_MARK | 不写 `bypass-mark` |
+| `tests/gen/golden/*.yaml`（28 个，均为 socket_assign） | `local` 段有 `bypass-mark: [ROUTING_MARK]` | 只删该键（其余不变） |
+| `tests/settings/*.out`（12 个）与 `files/scripts/settings.def`、`files/settings.ini` 的两行注释 | 「bypass_mark always includes it」「ROUTING_MARK is always one」 | 「does not add it to local.bypass_mark」「ROUTING_MARK is not added」（注释随定义文件生成） |
+
+## 面板：退役「cgroup 接管状态」读取者（fix/panel-overflow，A5）
+
+决定：删（不改接数据源），同 8b5d8e4（上一节 fake6）。`panel/src/pages/tools.tsx` 的 `localPlaneState` / `LocalPlaneState` 与
+`api.ts` `LocalPlaneStatus.state` 去掉；`a=status` 的 `localPlane` 仍只有 `setting`（b3 第 5 步起如此，api 金样不变）。
+参考：NetProxy 宿主 dfa07887 状态接口不读数据面状态，数据面事实来自核心预检（本仓 `a=ebpf_diag`）；钩子挂不上时核心
+监听器启动失败（`listener kite-ebpf is not started: …`），由状态卡与「上次错误」呈现。
+理由：读取者无写入者，该行恒隐藏。
+
+| 退役用例 / 期望 | 原锁定的行为 | 去向 |
+|---|---|---|
+| （无自动用例）`docs/device-check.md` S1-21「cgroup 生效时『已生效：本机流量由 cgroup 套接字钩子接管』，挂载失败时写原因」 | 面板显示 `localPlane.state` | S1-21 改为不检查该文字、确认无此行；`tests/panel/e2e.py` 新增反向 "local data plane: no cgroup hook state row" |
+
+## 停止超时（fix/audit-life-stop-timeout）
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| `tests/daemon.rs`「stop while the core ignores SIGTERM」：supervisor 1 秒后 SIGKILL，`CONCORDD_LIMIT_STOP=4` 内答复 | 同处 | supervisor 的 SIGTERM 宽限改为 NetProxy `serviceStopTimeout` 10 秒（`lifecycle.go:24`），该段经新增的仅测试用 `CONCORDD_STOP_TIMEOUT_MS=1000` 仍为 1 秒，原断言不变；新增断言强杀写入 service.log 与 `run/last_error`（`ErrForcedTermination`） |
+| 无（新增） | `tests/service.rs` 金样之后一段、`src/supervisor.rs` `terminate_*` 单测 | 强杀的 `service stop` 返回 1、`restart` 不再启动、残留核心需强杀时启动失败 |

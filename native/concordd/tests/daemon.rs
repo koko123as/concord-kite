@@ -371,6 +371,8 @@ fn daemon() {
         ("CONCORDD_LIMIT_DIAG", "6".into()),
         ("CONCORDD_LIMIT_CHECK", "3".into()),
         ("CONCORDD_LIMIT_STOP", "4".into()),
+        // the supervisor's SIGTERM grace (NetProxy serviceStopTimeout, 10 s) cut to 1 s here
+        ("CONCORDD_STOP_TIMEOUT_MS", "1000".into()),
         ("CURL_NO_DOH", "1".into()),
     ] {
         m.setenv(k, v);
@@ -487,6 +489,13 @@ fn daemon() {
     sleep(0.3);
     let zombie = read(format!("/proc/{p}/stat")).contains(") Z ");
     c.check(!(proc_alive(&p) && !zombie), "core killed (SIGKILL after 1 s)", "core survived the stop");
+    // NetProxy ErrForcedTermination: the forced kill is said, not passed off as a clean stop
+    c.has(&slog, "watchdog: core did not exit within 1s of SIGTERM, killed", "forced kill logged");
+    c.check(
+        read(d.join("run/last_error")).contains("核心已强制终止，无法确认入站及路由清理"),
+        "forced kill in run/last_error",
+        format!("last_error: {}", read(d.join("run/last_error"))),
+    );
     c.check(m.no_lock(), "lock released after the stop", "lock left after the stop");
     // stop whose script hangs (kited / data plane down stuck): 504 at the limit, lock free
     m.api("POST", "a=core&op=start");
@@ -538,8 +547,11 @@ fn daemon() {
     c.check(!exists(d.join("scripts/fetchicon.sh")), "groupicon: no fetchicon.sh needed", "fetchicon.sh present");
     // while the core runs the first try is as root (through the TProxy rules, i.e. the core)
     copy(www.join("icon.png"), www.join("icon2.png"));
-    stub_with(t.join("concord-fake-icon-core"), "sleep", &[]);
-    let fc = Bg::spawn(Command::new(t.join("concord-fake-icon-core")).arg("600"));
+    // (BUG-3: a running core is a process of bin/concord, NetProxy service/control.go:381-406;
+    // the fake core of this test is put back after)
+    let core_bin = std::fs::read(d.join("bin/concord")).unwrap();
+    stub_with(d.join("bin/concord"), "sleep", &[]);
+    let fc = Bg::spawn(Command::new(d.join("bin/concord")).arg("600"));
     write(d.join("run/concord.pid"), format!("{}\n", fc.pid()));
     write(&gc, "");
     sleep(0.3);
@@ -551,6 +563,9 @@ fn daemon() {
     );
     drop(fc);
     rm(d.join("run/concord.pid"));
+    rm(d.join("bin/concord"));
+    write(d.join("bin/concord"), core_bin);
+    chmod(d.join("bin/concord"), 0o755);
     rm(d.join("bin/gidrun"));
     // more than 1 MB is refused (curl --max-filesize), nothing partial kept
     let mut big = b"\x89PNG\r\n\x1a\n".to_vec();

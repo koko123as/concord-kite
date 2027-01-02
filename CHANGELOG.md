@@ -1,5 +1,43 @@
 # Changelog
 
+## r11（2027-01-02）
+
+> 模块版本 v0.1.3（versionCode 1001）。本版经 CI 验证（含 build 与模拟器集成测试），尚未真机验证；真机点按清单见 `docs/device-check.md`。
+
+### 服务
+- 应用 / 回滚 / 重新加载失败后放回的配置若监听器仍起不来（例如 kite-ebpf 挂载被拒），核心会被停止并在「上次错误」写明原因，面板显示「启动失败」而不是「运行中」（对齐 NetProxy：恢复旧配置也起不来时启动失败）。
+- 启动时核心在控制器应答后、就绪前退出，现在算启动失败：`run/last_error` 写「核心在就绪前退出：<核心日志的失败行>」，不再记成已启动、不再把这份配置存为「上次可用配置」；启动前退出同样写真实原因，不再是通用的「核心意外退出」。每次启动先清掉上一次的错误，端口占用、监管进程启动失败、控制器未监听各写自己的原因（NetProxy `lifecycle_process.go:104/:122`、`lifecycle.go:242-249`）。
+- 面板保存设置后热重载未通过（如监听器没起来被拒），`settings.ini` 恢复为保存前的内容，应答带 `restored: true`；以前新值留在文件里，下次启动 / 开机必然失败（对齐 NetProxy host/config_transaction.go 的事务恢复）。
+- 核心 / 守护进程是否在跑改为按 `/proc/<pid>/exe` 与 `bin/concord`（启动瞬间 `bin/gidrun`）/ concordd 本体全路径比对、排除自身与僵尸进程，并校验 pid 文件写入时的 boot_id；开机时清掉上次开机留下的 `run/concord.pid`、`run/concordd.pid` 与 `run/api.lock`。以前只看命令行含不含 “concord”，重启后 pid 撞号会把 `concordd boot` 等进程当成核心：开机不启动核心，或停止时误杀（对齐 NetProxy service/control.go processMatches）。
+
+### 核心 eBPF
+- eBPF 入站关闭时若有钩子卸不掉，不再让下一次应用 / 重载一直报 `eBPF self-bypass tracker is already configured`、kite-ebpf 要到重启核心才恢复：保留项交给下一个入站启动时重试（对齐 sing-box 每次重载新建箱子的行为）。
+- 内核能力检查不通过时，kite-ebpf 的启动错误写出是哪一项、为什么（`eBPF capability FAIL: <项目> (<原因>)`，与 sing-box / NetProxy 相同），不再只有「1 required failure(s)」。
+
+### 配置生成
+- `EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS=0` / `EBPF_SHARED_BYPASS_PRIVATE_ADDRESS=0` 现在生效：绕过网段 kite-bypass 不再含私有 / 局域网网段（10/8、192.168/16、fc00::/7 等 13 个，与 sing-box 私有目的前缀表相同），它们只由这两个开关决定，照 NetProxy；以前关掉开关后这些目的地址仍然直连。
+- eBPF 入站只在 DNS 真正运行假 IP（`enhanced-mode: fake-ip`，v6 段另需 IPv6 开启）时拿到 FakeIP 网段（照 sing-box `protocol/ebpf/inbound.go:369-375`）；以前 redir-host / normal 下也把默认的 198.18.0.1/16 当成 FakeIP 段，`EBPF_FAKEIP_ICMP=reply` 会替不存在的假 IP 回应 ping 而不是报错。
+
+### eBPF 入站
+- 本机数据平面为 cgroup 时，生成的 `local.bypass-mark` 不再自动加入 ROUTING_MARK（只写 `EBPF_LOCAL_BYPASS_MARK`），与 NetProxy 一致。此前 Android 15+ 上 cgroup 数据平面必然报「cgroup bypass mark requires bpf_getsockopt(SO_MARK) … attach cgroup SO_MARK probe: Operation not permitted」，监听器起不来。
+- socket_assign 数据平面同样不再自动把 ROUTING_MARK 写进 `local.bypass-mark`（两种数据平面都只写用户设置的 `EBPF_LOCAL_BYPASS_MARK`，为空不写该键），与 NetProxy 默认的 socket_assign 配置一致。核心自己的连接照旧不被接管：每个核心套接字按 cookie 登记进自旁路表，TC 本机出口程序先查它再放行（与 NetProxy / sing-box 相同）。
+- cgroup 数据平面 SO_MARK 探测挂载失败时的报错改用 Go 文本，与 sing-ebpf 一致：`attach cgroup SO_MARK probe: (create link: operation not permitted | attach program: operation not permitted)`，不再是 Rust 的 `Operation not permitted (os error 1)`。
+- 假 IPv6（`local.fake6`）由核心真正建拆：cgroup 数据平面下创建 dummy 网卡 concord6、假地址与每个无真实 IPv6 的上行网络表里的默认路由，切网时重算，关闭时拆除。此前核心只校验该字段、从未创建 concord6，假 IPv6 一直不生效。socket_assign 下同样应用，并把本机出口程序也挂到 concord6（clsact egress），进入 concord6 的应用 IPv6 由核心接管；切网时若 concord6 上的过滤器被外部删掉会补挂，关闭时摘过滤器失败也照样删除 concord6（两处错误一并报告）。「eBPF 诊断」的附着列表单列 concord6，角色为 `fake6`。
+- 假 IPv6 开着但本机路径关闭（`IPV6_FAKE=1`、`EBPF_LOCAL_ENABLED=0`）时，生成配置会出一条 WARN 说明 `local.fake6` 未写出（以前静默丢弃）；状态接口 `fake6` 增加 `projected`（生成的配置是否带 `local.fake6`，与生成用同一判断，`EBPF_LOCAL_ENABLED=` 留空按缺省开启计）。
+
+### 面板
+- 应用配置被核心拒绝（`REJECTED`：核心接受了配置但监听器没起来、已回退）时，保存设置 / 覆写、「重新生成并应用配置」、配置页的应用提示改为失败（红色），不再显示成功；只有 `OK` / `SAVED` 算成功（对齐 NetProxy：任何应用错误都回滚并报错）。
+- 「工具 → 网络 → 虚拟 IPv6 状态」只显示假地址与优先级；状态接口 `fake6` 去掉 `address`、`state`、`dummyLink`、`tables`、`nets`、`fake6Drop`、`redirected6`。这些来自 kited 时代的 `run/kited/state.json`、`run/ebpf.features`、`run/ebpf.probe.json` 和 `KITED_STATS` 计数表，r30 起已无写入者，一直为空（NetProxy 宿主同样不读数据面状态，数据面情况看「eBPF 诊断」）。
+- 「工具 → 网络 → 本机」去掉「cgroup 接管状态」行：它读状态接口 `localPlane.state`，concordd 自 b3 起不发这个字段，该行从未显示（钩子状态看「eBPF 诊断」；挂载失败时核心监听器启动失败，`service start` 失败，错误卡显示「启动失败」）。
+- 窄屏（360–412px）各页不再横向溢出：长路径 / URL / 节点名 / 错误换行；仪表盘「上次错误」长文本折叠（展开全部 / 复制）；核心未运行且上次错误是监听器故障时错误卡标题为「启动失败」。
+- 面板去掉已无调用者的 `localPlaneSetting`（把旧值 `tc` 读成 `socket_assign`，唯一调用者是上面去掉的「cgroup 接管状态」行）：concordd 的 `status.localPlane.setting` 自 b3 起报迁移后的 `EBPF_LOCAL_DATA_PLANE`（socket_assign / cgroup），面板与 concordd 同包发布，不会再收到 `tc`。
+
+### 启动
+- `service start` 等核心打出 `[INFO] started` 的上限由 10 秒改为 30 秒，自核心启动起算（照 NetProxy `lifecycle.go:23` `serviceReadyTimeout`）：慢机上晚于 10 秒才报出的监听器故障不再被当成启动成功。
+
+### 停止、重启
+- 停止核心时给它 10 秒自己收尾（拆 eBPF 入站、路由等），超时才强杀，照 NetProxy `serviceStopTimeout`；以前 1 秒就强杀，核心自己的退出清理（3 秒）常被打断，留下的残留会让下次启动失败。强杀时 `service stop` 返回失败并写 `run/last_error`「核心已强制终止，无法确认入站及路由清理，请重启设备后重试」（NetProxy `ErrForcedTermination`），`service restart` 此时不再启动新核心；启动前清理的残留核心也同样等待，强杀则本次启动失败。
+
 ## r10（2027-01-02）
 
 > 模块版本 v0.1.2（versionCode 1000）。本版经 CI 与 Android 模拟器（API 34）验证；真机点按清单见 `docs/device-check.md` §8a。
@@ -161,6 +199,7 @@
 8. 有问题时附上 `concordd service diag` 的输出和 `run/service.log`、`run/kited/kited.log`。
 
 ### 详细改动
+
 #### 面板第二轮真机修复
 修复真机上检查更新只显示「检查更新失败：检查更新失败」、核心一行为空，仪表盘出口 IP / 组织总是「—」或显示直连的地址；全面排查错误被吞、只显示泛化文案的地方。
 - 修复：面板只取后端 JSON 的 `error`，`detail`（脚本 stderr、curl 原因、退出码）被丢掉；现在所有接口错误都显示 `error：detail`。

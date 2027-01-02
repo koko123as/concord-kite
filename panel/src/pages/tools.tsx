@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, localPlaneSetting, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart } from '../api';
+import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart } from '../api';
 import { refreshStatus, useRunning } from '../data';
 import { back, go } from '../router';
 import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
@@ -11,6 +11,8 @@ import { Access } from './access';
 import { Logs } from './logs';
 import { Requests, RulesView } from './requests';
 import { Resources } from './resources';
+// (own line, away from the '../api' import above so edits of that line on other branches merge)
+import { applyFailed } from '../api';
 
 // ---------------------------------------------------------------- tools list (FlClash's ToolsView)
 export function Tools() {
@@ -162,30 +164,6 @@ const WIFI_MODE_OPTS = [
   { value: 'whitelist', label: '白名单', sub: '只有名单里的 Wi-Fi 保持代理，其余 Wi-Fi 切到直连' },
 ];
 
-/** What the running core says about the cgroup socket hooks (status localPlane.state). */
-export function localPlaneState(state: string): { ok: boolean; text: string } {
-  if (state === 'active') return { ok: true, text: '已生效：本机流量由 cgroup 套接字钩子接管' };
-  if (state.startsWith('failed')) {
-    const why = state.replace(/^failed:?\s*/, '');
-    return { ok: false, text: `cgroup 钩子挂载失败${why ? `：${why}` : ''}。本机流量没有被接管，不会自动回退；可改回 socket_assign` };
-  }
-  if (state === 'off') return { ok: false, text: '核心没有启用 cgroup 套接字钩子，本机流量没有被接管' };
-  return { ok: true, text: '等待核心报告状态' };
-}
-
-/** 网络 → 本机 → cgroup 接管状态: shown only while the core runs, the local path is on and both the
- *  saved EBPF_LOCAL_DATA_PLANE and the status report say cgroup (socket_assign has no extra state). */
-function LocalPlaneState() {
-  const lp = useStore((st) => st.status?.localPlane);
-  const running = useRunning();
-  const { get } = useSettings();
-  // concordd sends no hook state since b3 (the kernel's view is in 工具 → eBPF 诊断)
-  if (!running || !lp || !lp.state || lp.enabled === false || localPlaneSetting(lp) !== 'cgroup') return null;
-  if (get('EBPF_LOCAL_ENABLED') !== '1' || get('EBPF_LOCAL_DATA_PLANE') !== 'cgroup') return null;
-  const r = localPlaneState(lp.state);
-  return <ListItem class={r.ok ? undefined : 'danger'} icon={r.ok ? 'check' : 'close'} title="cgroup 接管状态" subtitle={r.text} />;
-}
-
 /** status.wifiPolicy as one line: what concordd's last pass saw and did. */
 export function wifiPolicyText(w: WifiPolicyStatus | null | undefined): string {
   if (!w) return '等待模块报告';
@@ -234,7 +212,6 @@ function NetworkPage() {
       <Section title="本机" icon="shield" footer="本机应用的流量由核心内的 eBPF 入站接管；修改后重新生成配置并重载核心，已有连接可能中断。">
         <Bool k="EBPF_LOCAL_ENABLED" title="接管本机流量" />
         <EnumSetting k="EBPF_LOCAL_DATA_PLANE" title="数据面" options={LOCAL_PLANE_OPTS} fallback="socket_assign" disabled={!localOn} />
-        <LocalPlaneState />
         <EnumSetting k="EBPF_LOCAL_DNS_MODE" title="DNS 模式" options={DNS_OPTS} fallback="respect_policy" disabled={!localOn} />
         <Bool k="EBPF_LOCAL_IPV6" title="IPv6" sub="同时接管 IPv6" disabled={!localOn} />
         <Bool k="EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS" title="绕过私有地址" disabled={!localOn} />
@@ -334,26 +311,15 @@ function Fake6Prefer() {
   );
 }
 
-function fake6State(st: string): string {
-  if (!st) return '还没有状态（数据面未运行）';
-  if (st === 'active') return '已生效';
-  if (st.startsWith('failed')) return `失败：${st.replace(/^failed:?\s*/, '')}`;
-  return `未生效：${st.replace(/^inactive:?\s*/, '') || st}`;
-}
-
-/** Read-only view of what the core applied for fake IPv6 (status API fake6). */
+/** Read-only view of the fake IPv6 settings (status API fake6). Since r30 the core applies fake6
+ * itself (listener local.fake6) and reports no fake6 state of its own; the kited-era view (applied
+ * address, networks, counters) had nothing left writing it and is gone. */
 function Fake6Status() {
   const f = useStore((s) => s.status?.fake6);
   if (!f || !f.enabled) return null;
-  const n = (x: number | null) => (x === null || x === undefined ? '—' : String(x));
   return (
-    <Section title="虚拟 IPv6 状态" icon="activity" footer="fake6_drop 是没被接管、在虚拟网卡里丢掉的包，正常应为 0；redirected6 是交给核心的 IPv6 包。">
-      <ListItem title="状态" subtitle={fake6State(f.state)} />
-      <ListItem title="内核支持 dummy 网卡" value={f.dummyLink === null ? '未检测' : f.dummyLink ? '支持' : '不支持'} />
-      <ListItem title="当前假地址" subtitle={f.address || '（未生效）'} value={f.configured && f.address && f.configured !== f.address ? `设置为 ${f.configured}，重新应用后生效` : undefined} />
-      <ListItem title="带假默认路由的网络" subtitle={f.nets.length ? f.nets.join('，') : f.tables.length ? f.tables.join('，') : '无（都有真实 IPv6，或没有网络）'} />
-      <ListItem title="fake6_drop" value={n(f.fake6Drop)} />
-      <ListItem title="redirected6" value={n(f.redirected6)} />
+    <Section title="虚拟 IPv6 状态" icon="activity" footer="假地址随本机 eBPF 接管交给核心（listener 的 local.fake6），改动在重新应用后生效；核心是否接管成功请看「eBPF 诊断」与核心日志。">
+      <ListItem title="假地址" subtitle={f.configured || '（无有效地址）'} value={f.prefer === 'ipv6' ? '优先 IPv6' : '优先 IPv4'} />
     </Section>
   );
 }
@@ -602,7 +568,7 @@ function AboutPage() {
   };
   const apply = async () => {
     const r = await run('正在应用配置', () => post('apply'));
-    if (r?.ok) toast(r.apply?.message || '已应用', r.apply && /^ERROR/.test(r.apply.state) ? 'error' : 'success');
+    if (r?.ok) toast(r.apply?.message || (applyFailed(r.apply) ? '应用失败' : '已应用'), applyFailed(r.apply) ? 'error' : 'success');
     refreshStatus();
   };
   return (

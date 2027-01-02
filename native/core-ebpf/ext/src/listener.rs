@@ -40,6 +40,8 @@ struct Owned {
     redirect: Option<core_ebpf_config::redirect::RedirectPrefixes>,
     start: StartState,
     runtime: RuntimeState,
+    /// GET /ebpf's concord6 entry of the running `local.fake6` resource (diagnostics_snapshot.rs F6)
+    fake6_diagnostics: Option<crate::fake6::Fake6DiagnosticsReader>,
 }
 
 struct Inner {
@@ -71,6 +73,7 @@ impl EbpfListener {
                     start
                 },
                 runtime: RuntimeState::default(),
+                fake6_diagnostics: None,
             }),
         }))
     }
@@ -106,33 +109,56 @@ impl Inner {
     /// lifecycle_close.go::closeResources: hooks first; the dependencies, the self-bypass
     /// included, only once every hook has detached.
     fn close_resources(&self, owned: &mut Owned) -> Result<(), SingError> {
-        owned.start.stop_policy();
-        owned.udp_nat.close();
-        let resources_err = owned.resources.close().err();
-        close_local_udp(owned);
-        if !owned.resources.hooks.is_empty() {
-            return resources_err.map_or(Ok(()), Err);
-        }
-        let mut self_bypass_err = None;
-        if let Some(tracker) = owned.self_bypass.take() {
-            network().clear(&tracker);
-            tracker.set_local_socket_assign(false);
-            let bypass = tracker.registry();
-            self_bypass_err = bypass.close().err().map(|e| e.to_string());
-            if !bypass.is_closed() {
-                if self_bypass_err.is_none() {
-                    self_bypass_err = Some("eBPF self-bypass remained open after close".into());
-                }
-                owned.self_bypass = Some(tracker);
-            } else {
-                owned.self_bypass_cgroup = false;
-            }
-        }
-        // E.Errors over the hooks' and dependencies' errors: Resources::close's `(a | b)` is
-        // expanded into this one, as closeResources' single E.Errors (lifecycle_close.go:84).
-        cleanup::join_errors([resources_err, self_bypass_err.map(SingError::new)]).map_or(Ok(()), Err)
+        close_owned(owned, network())
     }
+}
 
+/// [`Inner::close_resources`] over the self-bypass slot `slot` ([`network`] in production).
+///
+/// Decision (fix/audit-selfbypass-slot): when a hook does not detach, the instance keeps its
+/// self-bypass for the next close (as lifecycle_close.go:43-46), but the slot lets go of it.
+/// Reference: sing-box e04d310 keeps the prepared self-bypass on the box's network manager
+/// (route/network_ebpf.go `ebpfSelfBypassState`); a reload is a new box (cmd/sing-box/cmd_run.go
+/// :202-206) whose `PrepareEBPFSelfBypass` (common/dialer/ebpf_self_bypass_linux.go:350-395) sets
+/// its own tracker on an empty state, and the retained inbound waits in `ebpfcleanup` until the
+/// next inbound's initialize retries it (lifecycle_start.go `retryRetainedInbounds`). NetProxy
+/// dfa0788 runs exactly that core (host/lifecycle.go reloadPreparedService signals SIGHUP).
+/// Reason: concord's slot is per process. Kept there, the retained tracker makes the next
+/// listener's build (`prepare_self_bypass` → `set`) fail with `eBPF self-bypass tracker is
+/// already configured` before its initialize, the only place the retained instance is retried
+/// (`System::retry_retained`), so kite-ebpf never starts again until the core restarts.
+fn close_owned(owned: &mut Owned, slot: &crate::socket_hook::NetworkSelfBypass) -> Result<(), SingError> {
+    owned.start.stop_policy();
+    owned.udp_nat.close();
+    let resources_err = owned.resources.close().err();
+    close_local_udp(owned);
+    if !owned.resources.hooks.is_empty() {
+        if let Some(tracker) = &owned.self_bypass {
+            slot.clear(tracker);
+        }
+        return resources_err.map_or(Ok(()), Err);
+    }
+    let mut self_bypass_err = None;
+    if let Some(tracker) = owned.self_bypass.take() {
+        slot.clear(&tracker);
+        tracker.set_local_socket_assign(false);
+        let bypass = tracker.registry();
+        self_bypass_err = bypass.close().err().map(|e| e.to_string());
+        if !bypass.is_closed() {
+            if self_bypass_err.is_none() {
+                self_bypass_err = Some("eBPF self-bypass remained open after close".into());
+            }
+            owned.self_bypass = Some(tracker);
+        } else {
+            owned.self_bypass_cgroup = false;
+        }
+    }
+    // E.Errors over the hooks' and dependencies' errors: Resources::close's `(a | b)` is
+    // expanded into this one, as closeResources' single E.Errors (lifecycle_close.go:84).
+    cleanup::join_errors([resources_err, self_bypass_err.map(SingError::new)]).map_or(Ok(()), Err)
+}
+
+impl Inner {
     /// The running parts GET /ebpf reads (diagnostics_snapshot.rs S13).
     fn diagnostics_runtime(&self) -> crate::diagnostics_snapshot::ListenerRuntime {
         let owned = self.lock();
@@ -174,6 +200,8 @@ impl Inner {
                 socket_assign: Some(owned.start.tc_listeners.clone()),
                 packet_rewrite: Some(owned.start.shared_listeners.clone()),
             },
+            // F6 (kite Q8): the fake6 resource's concord6 entry
+            fake6: owned.fake6_diagnostics.clone(),
         }
     }
 
@@ -256,8 +284,36 @@ impl Inner {
             runtime: owned.runtime,
         };
         // start_inbound closes `resources` itself when a stage fails.
-        let result = start_inbound(&cfg, &mut exec, &mut owned.resources);
+        let mut result = start_inbound(&cfg, &mut exec, &mut owned.resources);
         owned.runtime = exec.runtime;
+        // kite local.fake6 (docs/ebpf-config.md §5): once the inbound runs, as a hook resource
+        // (removed first on close); its failure fails the start like any capability (§5: no
+        // silent off)
+        if result.is_ok() {
+            use crate::fake6::{fake6_plan, Fake6Egress, Fake6Plan, Fake6Resource};
+            let started = match fake6_plan(self.spec.fake6, self.spec.data_planes.local) {
+                Fake6Plan::Off => None,
+                Fake6Plan::Apply(addr) => Some(Fake6Resource::start(addr, None, &self.deps)),
+                // Q8: the local egress program of this start's TC backend also on concord6
+                Fake6Plan::ApplyWithEgress(addr) => Some(match owned.start.started_backend.clone() {
+                    Some(backend) => {
+                        let egress = Fake6Egress { backend, priority: self.spec.tc_priority };
+                        Fake6Resource::start(addr, Some(egress), &self.deps)
+                    }
+                    None => Err("local.fake6: the TC data plane has no backend for concord6".to_string()),
+                }),
+            };
+            owned.fake6_diagnostics = None;
+            match started {
+                None => {}
+                Some(Ok(resource)) => {
+                    // F6: concord6 listed with role `fake6` in GET /ebpf (docs §5 Q8)
+                    owned.fake6_diagnostics = Some(resource.diagnostics_reader());
+                    owned.resources.hooks.push(Box::new(resource))
+                }
+                Some(Err(e)) => result = Err(e),
+            }
+        }
         match result {
             Ok(()) => Ok(()),
             Err(e) => Err(combine_start_error(e, self.close_resources(owned).err())),
@@ -367,6 +423,77 @@ impl ExtensionListener for EbpfListener {
 mod tests {
     use super::*;
 
+    fn test_tracker() -> Tracker {
+        use core_ebpf_selfbypass::memory::MemoryCookieMap;
+        use core_ebpf_selfbypass::{RawSock, SelfBypass, SelfBypassHook, SocketCookies};
+        struct FdCookie;
+        impl SocketCookies for FdCookie {
+            fn cookie(&self, s: RawSock) -> std::io::Result<u64> {
+                Ok(s as u64 + 1000)
+            }
+        }
+        let bypass = SelfBypass::new(Box::new(MemoryCookieMap::new(8)), Box::new(FdCookie));
+        Arc::new(SelfBypassHook::new(Arc::new(bypass)))
+    }
+
+    /// A hook whose detach fails while `fail` is set.
+    struct StuckHook(Arc<std::sync::atomic::AtomicBool>);
+    impl core_ebpf_runtime_core::lifecycle::Resource for StuckHook {
+        fn name(&self) -> &str {
+            "stuck hook"
+        }
+        fn close(&mut self) -> Result<(), String> {
+            if self.0.load(Ordering::SeqCst) {
+                Err("detach: device or resource busy".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// fix/audit-selfbypass-slot (sing-box e04d310 route/network_ebpf.go per-box state,
+    /// cmd/sing-box/cmd_run.go:202-206 new box per reload, lifecycle_close.go:43-46 retention): a
+    /// close that retains a hook keeps the self-bypass on the instance but takes it out of the
+    /// slot, so the next listener's build can set its own; the retry that detaches the hook then
+    /// closes the retained self-bypass and leaves the successor's in the slot.
+    #[test]
+    fn retained_close_lets_the_slot_go_for_the_next_listener() {
+        let slot = crate::socket_hook::NetworkSelfBypass::default();
+        let old = test_tracker();
+        slot.set(old.clone()).unwrap();
+        assert!(slot.claim(&old));
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut owned = Owned {
+            resources: Resources::default(),
+            self_bypass: Some(old.clone()),
+            self_bypass_cgroup: true,
+            udp_nat: StartOnce::default(),
+            redirect: None,
+            start: StartState::default(),
+            runtime: RuntimeState::default(),
+
+            fake6_diagnostics: None,
+        };
+        owned.resources.hooks.push(Box::new(StuckHook(fail.clone())));
+        let err = close_owned(&mut owned, &slot).unwrap_err();
+        assert!(err.to_string().contains("stuck hook: detach: device or resource busy"), "{err}");
+        // retained: the hook and the self-bypass stay with the instance, the slot is empty
+        assert_eq!(owned.resources.hooks.len(), 1);
+        assert!(owned.self_bypass.as_ref().is_some_and(|t| Arc::ptr_eq(t, &old)));
+        assert!(!old.registry().is_closed());
+        assert!(slot.get().is_none());
+        // the successor's build (factory::prepare_self_bypass) sets its own tracker
+        let new = test_tracker();
+        slot.set(new.clone()).unwrap();
+        // the retry detaches the hook: the retained self-bypass closes, the successor's stays
+        fail.store(false, Ordering::SeqCst);
+        close_owned(&mut owned, &slot).unwrap();
+        assert!(owned.resources.hooks.is_empty() && owned.self_bypass.is_none());
+        assert!(old.registry().is_closed());
+        assert!(slot.get().is_some_and(|t| Arc::ptr_eq(&t, &new)));
+        assert!(!new.registry().is_closed());
+    }
+
     /// LN5 — lifecycle_close.go:131: the listener's close closes the inbound's local UDP NAT,
     /// and the next start (`acquire`) gets a fresh NAT and table.
     #[test]
@@ -379,6 +506,7 @@ mod tests {
             redirect: None,
             start: StartState::default(),
             runtime: RuntimeState::default(),
+            fake6_diagnostics: None,
         };
         let timeout = std::time::Duration::from_secs(60);
         let (nat, table) = owned.start.local_udp.acquire(timeout);

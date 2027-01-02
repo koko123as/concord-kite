@@ -400,6 +400,21 @@ pub fn fake6_ok(v: &str) -> bool {
 
 /// The fake IPv6 address `concordd ebpf` passes to kited for these settings (FAKE6 when valid, else by
 /// FAKE6_PREFER).
+/// Whether gen writes `local.fake6`: IPV6_FAKE=1 and the local path on (gen.rs ebpf_listener writes
+/// local fields only for an enabled local path, so IPV6_FAKE=1 with EBPF_LOCAL_ENABLED=0 projects
+/// nothing). The status API (`fake6.projected`) and gen's warning share this one predicate.
+/// §261: both keys are read the way gen.rs `eb_spec` reads them (`gen_value`: an empty value takes
+/// settings.def's default, a missing key the environment), so `EBPF_LOCAL_ENABLED=` counts as on.
+pub fn fake6_projected(ini: &Ini) -> bool {
+    gen_value(ini, "IPV6_FAKE") == "1" && gen_value(ini, "EBPF_LOCAL_ENABLED") == "1"
+}
+
+/// One key as gen.rs `eb_spec` reads it: `setting` with settings.def's default (so an empty value
+/// or a missing key falls back like `${KEY:-default}`).
+pub fn gen_value(ini: &Ini, k: &str) -> String {
+    setting(ini, k, &def_default(DEF, k).unwrap_or_default())
+}
+
 pub fn fake6_configured(ini: &Ini) -> String {
     let raw = ini.get("FAKE6");
     if !raw.is_empty() && fake6_ok(&raw) {
@@ -846,7 +861,7 @@ fn has_key(text: &str, key: &str) -> bool {
 ///   EBPF_DIRECT_CN 1 / 2          -> EBPF_LOCAL_BYPASS_CN=1 and EBPF_SHARED_BYPASS_CN=1 (else 0)
 ///   EBPF_TC_PRIO                  -> EBPF_TC_PRIORITY (the value as it is)
 ///   WIFI_DIRECT_SSIDS             -> WIFI_BLACKLIST (as it is); WIFI_POLICY_ENABLED 1 when not empty
-/// Kept as they are: ROUTING_MARK (also the inbound's bypass_mark), DNS_UPSTREAMS and the
+/// Kept as they are: ROUTING_MARK (the profile's routing-mark), DNS_UPSTREAMS and the
 /// definition's RESERVED4 / RESERVED6 (the kite-bypass rule set), IPV6_FAKE / FAKE6_PREFER / FAKE6.
 /// Returns the new keys' values for the missing-key pass.
 fn step_6(text: &mut String, log: &mut Vec<String>) -> Vec<(String, String)> {
@@ -1221,7 +1236,7 @@ mod tests {
             ("shared.exclude_mac_address", "EBPF_SHARED_EXCLUDE_MAC_ADDRESS", ""),
             ("shared.bypass_port", "EBPF_SHARED_BYPASS_PORT", ""),
             ("shared.bypass_port_range", "EBPF_SHARED_BYPASS_PORT_RANGE", ""),
-            ("local.bypass_mark (always)", "ROUTING_MARK", "0x2000000"),
+            ("routing-mark (no bypass_mark)", "ROUTING_MARK", "0x2000000"),
             ("udp_timeout lower bound", "EBPF_UDP_TIMEOUT", "300"),
         ];
         for (field, key, default) in want {
@@ -1615,7 +1630,7 @@ mod tests {
         for l in body.lines() {
             assert!(t.lines().any(|x| x == l), "{l} kept: {t}");
         }
-        // ROUTING_MARK is not copied into EBPF_LOCAL_BYPASS_MARK (the generator always adds it)
+        // ROUTING_MARK is not copied into EBPF_LOCAL_BYPASS_MARK (no bypass_mark, as NetProxy)
         assert_eq!(vals(&t, "EBPF_LOCAL_BYPASS_MARK"), ["\"\""]);
         assert!(!log.iter().any(|l| l.contains("ROUTING_MARK") || l.contains("DNS_UPSTREAMS") || l.contains("FAKE6")));
         // DNS_HIJACK is renamed now (schema_6_dns_hijack_becomes_dns_mode); unset: the old 0

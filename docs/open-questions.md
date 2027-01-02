@@ -122,7 +122,7 @@ sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sin
       `cmd/sing-box/cmd_run.go:176-180, :203-205, :29-36` `start service` 错误 → `log.Fatal` 退出——inbound（含 eBPF
       入站）起不来时 sing-box 进程退出，NetProxy 启动失败。
     - 决定：`start_core` 在控制器端口起来后，等核心日志出现 `[INFO] started`（bins/desktop standalone.rs：控制器先于
-      引擎启动；至多 10 s，核心退出则不再等），再用与热重载相同的 `listener_faults`（FAULT_SETTLE 300 ms）读本次启动的
+      引擎启动；至多 30 s，自核心启动起算，核心退出则不再等；A7 见下），再用与热重载相同的 `listener_faults`（FAULT_SETTLE 300 ms）读本次启动的
       run/concord.log（启动前已清空）。有故障 → service.log 记 `ERROR: the core started but its listeners did not: …`、
       写 run/last_error `监听器没有启动：…`、不更新 profile.good.yaml、不存 start 修订；`start` 随后停核心、返回 1。
       不退回内置 DNS / 上一份可用配置（NetProxy 启动失败不换配置；那两个回退只针对核心拒绝配置）。
@@ -131,6 +131,30 @@ sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sin
     - 测试：tests/service.rs「start: a listener the core did not start fails the start」「start: listener fault: in
       run/last_error, core stopped, no revision, last good profile kept」「start: listeners started: running, last_error
       cleared」（替身核心 `core.listenfault`：`[INFO] started` 后 120 ms 再打故障行）。
+    - A7（ck32，2027-01-02）等 `[INFO] started` 的上限 START_FAULT_WAIT 由 10 s 改为 30 s，自核心启动起算。
+      决定：照 NetProxy。NetProxy 引用（确认打开）：dfa0788 `src/netproxyd/internal/host/lifecycle.go:23`
+      `serviceReadyTimeout = 30 * time.Second`，`:248` 在拉起 sing-box 后即调 `waitForServiceReady(..., serviceReadyTimeout, 0)`，
+      `lifecycle_process.go:97` 探测上下文 `context.WithTimeout(ctx, timeout)` 从那时起算（:103-111 等核心报告已启动）。
+      理由：10 s 到点并不判失败，只是提前读故障行；慢机上 10 s 后才打出的监听故障会被当成启动成功。30 s 与面板
+      `Limit::Start` 120 s 相比仍有余量（控制器端口最多约 16 s 加 30 s）。单测：service.rs
+      `start_fault_wait_is_netproxys_service_ready_timeout`（注 lifecycle.go:23、:248，lifecycle_process.go:97）。
+  - **⑤ 放回的配置监听器也起不来（fix/audit-listener-state，审计）— 决定：停核心。**
+    - 现状（确认，代码）：apply / rollback 失败后 `put_back` 把运行中的配置 PUT 回去，只看 HTTP 码，不读放回后的故障；
+      reload 有故障只报 ERROR、核心照跑。放回的配置若同样起不来 kite-ebpf（同一设备条件，如 cgroup 挂载 EPERM），
+      核心仍在跑、`a=status` 的 running 为 true，面板显示「运行中」与绿色 eBPF，实际没有数据面。`kitecn.rs:120`、
+      `updater.rs:210` 调 reload 不看返回码，同样留下这种状态。
+    - 决定：`put_back_checked` 在放回后再读一次故障（`listener_faults_since`，同 FAULT_SETTLE）；仍有故障 →
+      `stop_core`，run/last_error 写放回后的故障，答复行加「；回退后监听器仍没有启动，核心已停止：…」。reload 有故障时
+      先把同一份配置再放回一次（等同 NetProxy 恢复同一快照），放回后仍有故障同样停核心。放回成功则保持原行为。
+    - 参考：NetProxy dfa0788 `host/config_transaction.go:337-359` rollbackConfigApply → restoreConfigApply →
+      `host/lifecycle.go` reloadConfigSnapshot（sing-box 在失败的重载里已退出，sing-box e04d310
+      `cmd/sing-box/cmd_run.go:202-206`，所以快照是一次全新 startCore）→ waitForServiceReady 失败 →
+      failServiceStart（`lifecycle.go:604-630`：终止进程、状态 failed）。
+    - 理由：NetProxy 的结局是「启动失败、核心不在」；concord 核心对 listener 失败不退出，不停核心就会把没有数据面的
+      核心报成运行中。
+    - 测试：tests/service.rs「apply / rollback / reload: the put-back profile's listeners did not start either: core
+      stopped」「…: put-back fault: the core starts again」「reload: listener fault, the profile put back starts them:
+      core kept」（替身核心队列 `204ebpf 204ebpf`）。
 
 ## Q-D2（第四轮 d2fix）：默认接口查找里没法照搬 Go 的三处（只登记，不改行为）
 
@@ -423,3 +447,50 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - N1-b：方案③。决定：gen 生成时按 NetProxy inbound/ebpf.go:29-31 查 EBPF_LOCAL_CGROUP_PATH（非空须以 / 开头且本机数据平面为 cgroup，空数据平面按 :95-100 视为 socket_assign），报原文「本机 cgroup 路径必须为绝对路径且使用 cgroup 数据平面」；面板 API 不查（该键面板不能编辑）；不改 settings.def。实现 settings.rs `validate_ebpf_for_gen`，gen.rs `eb_check_settings`。
 - d6：决定：面板保存设置时，若改到 regen 键，先把写入套到候选 settings 文件、完整生成并跑核心 `concord -t --android`，失败不保存并返回错误。参考 NetProxy 保存流程 host/config.go:169-197（候选临时文件 → validateInboundTree = Prepare + `sing-box check`，config_validation.go:20-41、lifecycle_process.go:32-40 → 才 rename）。理由：单键合法的值仍可能让生成（Root/分应用冲突、cgroup 路径）或核心失败，以前会先保存再 apply 失败，settings.ini 与运行配置不一致。只改非 regen 键不检查（生成不读它们）。检查期间 gen 不改 run/mode.json、已存在的 kite-bypass.txt 不重写（推断无其他依赖 settings 的副作用）。
 - d7：决定：EBPF_LOCAL_INCLUDE_ANDROID_USER 每项 0..=42948（(2³²−2−99999)/100000，sing-box protocol/ebpf/config.go:181-185），超出报 `invalid include-android-user: <值>`（docs/ebpf-config.md:115）；非整数仍报 kite 文本；面板 API 与 gen 都查；应用名单「用户ID:包名」≤21473 不变（§109）。
+
+## F1b（第十三轮跟进）：非 fake-ip DNS 且 EBPF_FAKEIP_ICMP=reply 时 gen 是否提前报错：已定
+
+- 决定：gen（concordd）**不**提前报错，也不加 WARN；照常写 `fakeip-icmp: reply`，由核心报错。
+- NetProxy 引用：NetProxy dfa0788 宿主只查取值，`src/netproxyd/internal/inbound/ebpf.go`:21-23（非 off/reply 报
+  `ebpf.fakeip_icmp_invalid`「FakeIP ICMP 模式只能是 off 或 reply」，concordd `settings.rs` 已同文案）；是否有 FakeIP 段不在宿主判断，
+  交给核心：sing-box e04d310 `protocol/ebpf/inbound.go`:369-375 只从 DNS 真正运行的 FakeIP transport 取段，:379-383 →
+  `config.go`:240-241 无段即 `fakeip_icmp=reply requires a FakeIP range to be configured (dns fakeip transport)`。NetProxy 保存设置时
+  `host/config_validation.go`:20-41 跑 `sing-box check`（box.New 即构造入站），所以这个错误在保存时就出来，不靠宿主预查。
+- 理由：
+  1. 「核心缺省 v4 段」已在核心侧修掉（确认）：`native/core-patches/0002-listener-factory-engine-hooks.patch`
+     `listener_fake_ip_ranges`（6c6870e，已在 batch76b）只在 `dns.enable` 且 `enhanced-mode: fake-ip` 时把段交给扩展监听器，
+     redir-host / normal / DNS 关闭一律 `(None, None)`，不再因 `fake-ip-range` 有缺省值而放过；随后
+     `core-ebpf/config/src/factory.rs::parse_listener` → `inbound.rs`:241 `validate_fakeip_icmp`（`config.rs`:278-280）报
+     `fakeip-icmp=reply requires a FakeIP range to be configured (dns.fake-ip-range)`（单测 `factory.rs::profile_values_reach_new_inbound`）。
+  2. 报错时机与 NetProxy 对齐（推断 `concord -t` 走同一加载路径：patch 0002 把监听器解析放进 `load_raw`）：面板改 regen 键（含
+     `EBPF_FAKEIP_ICMP`、`SUB_DNS`）时 d6 `service check-settings` 先 gen 再 `concord -t -c … --android`，失败不保存、返回核心原文；
+     订阅自带 dns 块变成非 fake-ip 之类不经面板的变化，则在启动时由核心报同一句并记入 last_error。
+  3. gen 自己判断要复刻核心的 DNS 生效规则（`SUB_DNS=1` 用订阅 dns 块、`dns.enable`、`enhanced-mode` 缺省 redir-host、
+     `dns.ipv6` 决定 v6 段），两处判断会漂移；NetProxy 宿主同样不做。
+- 不改代码，无新单测（既有覆盖：核心 `factory.rs::profile_values_reach_new_inbound`、patch 0002
+  `listener_fake_ip_ranges_follow_the_running_pools`、`config.rs` validate_fakeip_icmp 表驱动用例）。
+
+## F1c（第十三轮跟进）：放行的 IPv6 进 concord6 被静默丢弃，要不要回 ICMPv6 unreachable：已定（不回）
+
+- 现象（推断，按代码）：`local.fake6` 在无真实 IPv6 的网络上加 `default dev concord6 src <fake6> metric 4096`
+  （`core_ebpf_tc::fake6_runtime` F5）。cgroup 平面下被接管的 IPv6 在 connect()/sendmsg() 就已改写、不走这条路由；
+  策略放行（不接管）的 IPv6 则按这条路由进 dummy，被内核静默丢弃，TCP 要等到应用自己的超时（socket_assign 平面下
+  concord6 上的 local egress 程序放行的包同样进 dummy）。
+- 决定：不回 ICMPv6 目的不可达，维持 Q6「BPF 无 fake6 逻辑、未接管的 fake6 流量进 dummy 自然丢弃」。
+- NetProxy / sing-ebpf 引用（确认，grep 钉住版）：NetProxy dfa0788 没有 fake6，也没有任何生成 ICMP/ICMPv6 不可达的代码
+  （`src/` 无 unreachable/prohibit/blackhole）；sing-ebpf 57b271b 唯一的 ICMP 程序 `native/icmp_echo_reply.bpf.c` 只把
+  FakeIP 目的的 echo request（:344 type 128）改写成 echo reply（:431 type 129），不产生目的不可达；`runtime/localnet_restore.go`:37
+  的 `RTN_UNREACHABLE` 是 route_localnet 恢复记录，不承载流量。无可对照的上游行为。
+- 理由：
+  1. 回 ICMPv6 只能三种做法，都不可取：(a) 在 concord6 egress/BPF 里造 ICMPv6 dest-unreach —— 违反 Q6（上游程序逐文件照搬、
+     不为 fake6 改）；(b) ip6tables `REJECT` —— 项目禁用 iptables；(c) 把假默认路由换成 `unreachable` 类型 —— connect() 立即
+     ENETUNREACH 虽然快，但 fake6 的前提（应用看到可用的 IPv6 路由，如 bionic 对 2000:: 的 UDP connect 探测）随之失效（推断），
+     等于关掉 fake6。
+  2. 实际影响小（推断）：缺省 `FAKE6_PREFER=ipv4`（`fd00:c0c0::1`，ULA），按 RFC 6724 ULA 源对全局目的地输给 IPv4，双栈站点走
+     IPv4，不会进 concord6；会进 concord6 又被放行的只有纯 IPv6 目的地，这类目的地在无真实 IPv6 的网络上本来就不通，差别只是
+     失败快慢。`FAKE6_PREFER=ipv6` 时应用优先 IPv6，放行流量受影响更明显，属用户主动选择。
+- 方案（留给后续，不在本轮做）：`files/scripts/settings.def`:106-107 `IPV6_FAKE` 注释「IPv6 the core would not get fails fast
+  and apps fall back to IPv4」是 kited 时代（ip6tables 兜底）的说法，现与行为不符，应改成「放行的 IPv6 会超时，双栈站点在
+  FAKE6_PREFER=ipv4 下本就走 IPv4」；改 settings.def 要同步 `tests/entries/golden.txt` 的 settings.def 哈希（含 tests/entries.sh
+  set_ini 派生行），单独一个小提交、跑含 build 的 run。面板「虚拟 IPv6」说明如有同样措辞一并改（待查）。
+- 不改代码，无新单测。

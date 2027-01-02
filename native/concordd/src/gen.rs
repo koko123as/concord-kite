@@ -905,9 +905,23 @@ fn hex_or_dec(s: &str) -> Option<u32> {
 /// the actual mode (mode.rs), and actual mode direct projects dns-mode off (§12.3).
 fn eb_from_settings(lay: &Layout, ini: &Ini, profile_mode: &str) -> R<Value> {
     eb_check_settings(ini)?;
+    if let Some(w) = fake6_not_projected_warning(ini) {
+        warn(w);
+    }
     let mut s = eb_spec(lay, ini);
     s.direct = crate::mode::direct_for_gen(&lay.run, ini, profile_mode);
     ebpf_listener(&s)
+}
+
+/// B4 (Q11): IPV6_FAKE=1 with the local path off writes no `local.fake6` (ebpf_listener writes local
+/// fields only for an enabled path); say so instead of dropping it silently. Same predicate as the
+/// status API's `fake6.projected` (settings::fake6_projected).
+pub const FAKE6_NOT_PROJECTED: &str =
+    "WARN: 假 IPv6（IPV6_FAKE=1）未生效：本机路径已关闭（EBPF_LOCAL_ENABLED=0），不写 local.fake6";
+
+fn fake6_not_projected_warning(ini: &Ini) -> Option<&'static str> {
+    (crate::settings::gen_value(ini, "IPV6_FAKE") == "1" && !crate::settings::fake6_projected(ini))
+        .then_some(FAKE6_NOT_PROJECTED)
 }
 
 /// The checks NetProxy BuildWithResolver runs before it builds the inbound (dfa0788
@@ -1002,7 +1016,7 @@ pub struct EbPath {
     pub cgroup_path: String,
     /// local.netns-filter
     pub netns_filter: bool,
-    /// local.bypass-mark beyond ROUTING_MARK (EBPF_LOCAL_BYPASS_MARK)
+    /// local.bypass-mark (EBPF_LOCAL_BYPASS_MARK; ROUTING_MARK is not added)
     pub bypass_mark: Vec<(u32, u32)>,
     /// shared.allow-default-upstream-interface
     pub allow_default_upstream_interface: bool,
@@ -1022,7 +1036,7 @@ pub struct EbSpec {
     pub tc_priority: f64,
     /// EBPF_FAKEIP_ICMP: off (not written) / reply
     pub fakeip_icmp: String,
-    /// ROUTING_MARK as set (local.bypass-mark {mark, mask} = it)
+    /// ROUTING_MARK as set (the profile's routing-mark; not a bypass-mark)
     pub routing_mark: u32,
     pub local: EbPath,
     pub shared: EbPath,
@@ -1125,6 +1139,24 @@ fn mark_obj(mark: u32, mask: u32) -> Value {
     Value::Obj(bm)
 }
 
+/// `local.bypass-mark`: only the user's EBPF_LOCAL_BYPASS_MARK; `None` (no key) when empty.
+///
+/// Decision (fix/cgroup-mark-fallback, both data planes): ROUTING_MARK is never added. Reference:
+/// NetProxy dfa0788 never injects a bypass_mark (inbound/ebpf.go validateEBPF / normalizeEBPF,
+/// runtime.go BuildWithResolver; its defaults/inbound/android.json, data_plane socket_assign, has
+/// none). Reason: the core's own sockets are exempt through the self-bypass on either data plane:
+/// every core socket is registered by its cookie (core-patches 0003 → ext socket_hook), and that
+/// registry map is the TC backend's `tc_self_sockets` (tc prepare_prod.rs:132-149 =
+/// sing-ebpf 57b271b access.go:59-78 PrepareTCWithSelfBypass), which the local egress program
+/// checks right after the bypass marks (ebpf-progs tc.rs:1474-1481 = tc.bpf.c:960-963). On the
+/// cgroup plane a non-empty mark policy also needs the SO_MARK probe (cgroup_mark_probe.go:22-110,
+/// multi-program attach only), which Android 15+ netd refuses with EPERM (cgroup_netd.go:24-31),
+/// so the listener could never start.
+fn local_bypass_marks(s: &EbSpec) -> Option<Value> {
+    let marks: Vec<Value> = s.local.bypass_mark.iter().map(|(m, k)| mark_obj(*m, *k)).collect();
+    (!marks.is_empty()).then_some(Value::Arr(marks))
+}
+
 /// NetProxy validateRootUsers' text (dfa0788 src/netproxyd/internal/inbound/config.go:303,
 /// inbound.root_user_conflict); its `include_android_user` is EBPF_LOCAL_INCLUDE_ANDROID_USER here
 const ROOT_USER_CONFLICT: &str = "接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0";
@@ -1149,10 +1181,9 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
     let (mut local, ldns) = eb_path(&s.local, s.direct, true);
     let (shared, sdns) = eb_path(&s.shared, s.direct, false);
     if s.local.enabled {
-        // ROUTING_MARK first (the core's own sockets), then EBPF_LOCAL_BYPASS_MARK
-        let mut marks = vec![mark_obj(s.routing_mark, s.routing_mark)];
-        marks.extend(s.local.bypass_mark.iter().map(|(m, k)| mark_obj(*m, *k)));
-        local.insert("bypass-mark", Value::Arr(marks));
+        if let Some(marks) = local_bypass_marks(s) {
+            local.insert("bypass-mark", marks);
+        }
         // NetProxy validateSection (dfa0788 inbound/config.go:278-285): validateRootUsers (:301-305,
         // its text :303) before validateAppFilters (filters.go:12-17), so with both wrong the Root
         // one is reported
@@ -1226,8 +1257,31 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
     Ok(Value::Obj(l))
 }
 
-/// `rule-providers` kite-bypass (DNS_UPSTREAMS + settings.def RESERVED4 / RESERVED6) and kite-cn, as
-/// ipcidr text files
+/// A RESERVED4 / RESERVED6 entry that lies inside one of sing-box's private destination prefixes
+/// (core-ebpf config `EBPF_PRIVATE_DESTINATION_PREFIXES`, e04d310 action_policy.go:102-116): the
+/// path's `bypass-private-address` decides it, so it stays out of kite-bypass.
+fn in_private_destinations(entry: &str) -> bool {
+    let Ok(e) = core_ebpf_config::Prefix::parse(entry) else { return false };
+    core_ebpf_config::action_policy::EBPF_PRIVATE_DESTINATION_PREFIXES.iter().any(|p| {
+        let p = core_ebpf_config::Prefix::must(p);
+        p.bits() <= e.bits() && p.contains(&e.addr())
+    })
+}
+
+/// `rule-providers` kite-bypass (DNS_UPSTREAMS + settings.def RESERVED4 / RESERVED6 outside the
+/// private destinations) and kite-cn, as ipcidr text files.
+///
+/// Decision (fix/audit-config-bypass-private): the RESERVED4 / RESERVED6 entries inside sing-box's
+/// private destination list (all 13 of it: 0/8 10/8 100.64/10 127/8 169.254/16 172.16/12 192.168/16
+/// 224/4 ::/128 ::1/128 fc00::/7 fe80::/10 ff00::/8) are left out of kite-bypass; the rest
+/// (192.0.0.0/24, 240.0.0.0/4, 100::/64, 2001:db8::/32) and DNS_UPSTREAMS stay. Reference: NetProxy
+/// dfa0788 src/defaults/inbound/android.json (bypass_private_address per path, bypass_rule_set only
+/// geoip/cn), sing-box e04d310 protocol/ebpf/action_policy.go:102-116, :141-142, :166-167 (the private
+/// prefixes are pass decisions only when that path's bypass_private_address is on). Reason:
+/// kite-bypass is named by both paths whatever their switch, and RESERVED4 / RESERVED6 held every
+/// private prefix, so EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS=0 / EBPF_SHARED_BYPASS_PRIVATE_ADDRESS=0 did
+/// nothing: LAN and other private destinations still went direct. The mandatory safety bypass
+/// (0/8, 127/8, 224/4, ::, ::1, ::ffff:0:0/104, ff00::/8) is in the data plane itself.
 pub fn kite_providers(dns_upstreams: &[String]) -> (Value, String) {
     let mut rp = Map::new();
     for n in ["kite-bypass", "kite-cn"] {
@@ -1249,7 +1303,7 @@ pub fn kite_providers(dns_upstreams: &[String]) -> (Value, String) {
     // settings.def @list RESERVED4 / RESERVED6 (docs/settings-schema-6.md §2.2)
     for l in ["RESERVED4", "RESERVED6"] {
         let v = crate::settings::def_list(crate::settings::DEF, l).unwrap_or_default();
-        body.extend(v.split_whitespace().map(str::to_string));
+        body.extend(v.split_whitespace().filter(|e| !in_private_destinations(e)).map(str::to_string));
     }
     (Value::Obj(rp), body.join("\n") + "\n")
 }
@@ -1294,6 +1348,81 @@ mod tests {
         assert!(v.contains(r#""dns-hijack":["any:53"]"#), "{v}");
     }
 
+    /// fix/cgroup-mark-fallback: the cgroup data plane gets no ROUTING_MARK (NetProxy writes no
+    /// bypass_mark, so the cgroup SO_MARK probe never runs); the user's marks are still written.
+    #[test]
+    fn gen_cgroup_plane_has_no_routing_mark() {
+        let mut s = spec();
+        s.local.data_plane = "cgroup".into();
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""data-plane":"cgroup""#), "{v}");
+        assert!(!v.contains("bypass-mark"), "{v}");
+        s.local.bypass_mark = vec![(0x100, 0x100)];
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""bypass-mark":[{"mark":256,"mask":256}]"#), "{v}");
+    }
+
+    /// fix/cgroup-mark-fallback: socket_assign gets no ROUTING_MARK either. NetProxy dfa0788
+    /// writes no bypass_mark on its default socket_assign plane (defaults/inbound/android.json:18,
+    /// inbound/ebpf.go and runtime.go never set one); the core's sockets are exempt through the
+    /// cookie self-bypass the TC local egress program checks (tc.bpf.c:960-963, access.go:59-78).
+    #[test]
+    fn gen_socket_assign_plane_has_no_routing_mark() {
+        let mut s = spec();
+        assert_eq!(s.local.data_plane, "socket_assign");
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""data-plane":"socket_assign""#), "{v}");
+        assert!(!v.contains("bypass-mark"), "{v}");
+        assert!(!v.contains("33554432"), "{v}");
+        s.local.bypass_mark = vec![(0x100, 0x100), (0x10, 0x30)];
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""bypass-mark":[{"mark":256,"mask":256},{"mark":16,"mask":48}]"#), "{v}");
+    }
+
+    /// B4 (Q11): the warning exactly when IPV6_FAKE=1 is not projected, and the listener then has no
+    /// local.fake6 (the local path is off). No upstream counterpart (NetProxy dfa0788 has no fake6).
+    #[test]
+    fn gen_fake6_with_local_off_warns() {
+        let ini = Ini::parse("IPV6_FAKE=1\nEBPF_LOCAL_ENABLED=0\nEBPF_SHARED_ENABLED=1\n");
+        assert_eq!(fake6_not_projected_warning(&ini), Some(FAKE6_NOT_PROJECTED));
+        assert!(!crate::settings::fake6_projected(&ini));
+        assert_eq!(fake6_not_projected_warning(&Ini::parse("IPV6_FAKE=1\n")), None);
+        assert_eq!(fake6_not_projected_warning(&Ini::parse("IPV6_FAKE=0\nEBPF_LOCAL_ENABLED=0\n")), None);
+        // §261: an empty EBPF_LOCAL_ENABLED is settings.def's default (1) for eb_spec, so it is
+        // projected and there is no warning (the predicate reads what gen reads).
+        let empty = Ini::parse("IPV6_FAKE=1\nEBPF_LOCAL_ENABLED=\n");
+        assert!(crate::settings::fake6_projected(&empty));
+        assert_eq!(fake6_not_projected_warning(&empty), None);
+        let d = std::env::temp_dir().join(format!("concordd-gen-f6off-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let lay = Layout::at(d.clone(), |_, v| PathBuf::from(v));
+        let v = json::compact(&ebpf_listener(&eb_spec(&lay, &ini)).unwrap());
+        assert!(!v.contains("fake6"), "{v}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The reported device's settings (EBPF_LOCAL_DATA_PLANE=socket_assign, IPV6_FAKE=1,
+    /// EBPF_LOCAL_IPV6=1, quoted as the panel writes them) give a socket_assign local plane with
+    /// no bypass-mark, so the core's cgroup SO_MARK probe (only PrepareCgroup runs it) cannot run
+    /// from this profile. NetProxy dfa0788 src/defaults/inbound/android.json:18 (data_plane
+    /// socket_assign, no bypass_mark).
+    #[test]
+    fn gen_device_socket_assign_settings_never_reach_cgroup() {
+        let d = std::env::temp_dir().join(format!("concordd-gen-dev-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let lay = Layout::at(d.clone(), |_, v| PathBuf::from(v));
+        let ini = "EBPF_LOCAL_DATA_PLANE=\"socket_assign\"\nIPV6_FAKE=\"1\"\nEBPF_LOCAL_IPV6=\"1\"\n";
+        let s = eb_spec(&lay, &Ini::parse(ini));
+        assert_eq!(s.local.data_plane, "socket_assign");
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        // shared is off by default, so the one data-plane is local's
+        assert!(v.contains(r#""data-plane":"socket_assign""#), "{v}");
+        assert!(!v.contains(r#""data-plane":"cgroup""#) && !v.contains("cgroup-path"), "{v}");
+        assert!(!v.contains("bypass-mark"), "{v}");
+        assert!(v.contains(r#""fake6":"fd00:c0c0::1""#), "{v}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn gen_settings_to_listener_defaults() {
         let d = std::env::temp_dir().join(format!("concordd-gen-eb-{}", std::process::id()));
@@ -1311,7 +1440,8 @@ mod tests {
         assert_eq!(s.root_policy, "include");
         assert_eq!(s.network, vec!["tcp".to_string(), "udp".to_string()]);
         assert_eq!((s.udp_timeout, s.tc_priority, s.routing_mark), (300.0, 1.0, 0x2000000));
-        assert!(v.contains(r#""bypass-mark":[{"mark":33554432,"mask":33554432}]"#), "{v}");
+        // fix/cgroup-mark-fallback: ROUTING_MARK is no bypass-mark (NetProxy writes none)
+        assert!(!v.contains("bypass-mark"), "{v}");
         assert!(s.fake6.is_none());
         let f = eb_spec(&lay, &Ini::parse("IPV6_FAKE=1\nFAKE6_PREFER=ipv6\n"));
         assert_eq!(f.fake6.as_deref(), Some("2001:db8:c0c0::1"));
@@ -1332,7 +1462,9 @@ mod tests {
                 && rp.contains(r#""path":"./providers/kite-cn.txt""#),
             "{rp}"
         );
-        assert!(bypass.starts_with("223.5.5.5/32\n") && bypass.contains("10.0.0.0/8\n"), "{bypass}");
+        // private reserved ranges are left to bypass-private-address (fix/audit-config-bypass-private)
+        assert!(bypass.starts_with("223.5.5.5/32\n") && bypass.contains("192.0.0.0/24\n"), "{bypass}");
+        assert!(!bypass.contains("10.0.0.0/8\n"), "{bypass}");
     }
 
     #[test]
@@ -1607,7 +1739,8 @@ mod tests {
             r#""bypass-exclude":["10.1.0.0/16"]"#,
             r#""bypass-port":[123]"#,
             r#""bypass-port-range":["1000:2000"]"#,
-            r#""bypass-mark":[{"mark":33554432,"mask":33554432},{"mark":256,"mask":256}]"#,
+            // cgroup: no ROUTING_MARK, only EBPF_LOCAL_BYPASS_MARK (fix/cgroup-mark-fallback)
+            r#""bypass-mark":[{"mark":256,"mask":256}]"#,
             r#""fake6":"fd00:c0c0::1""#,
             r#""shared":{"enabled":true,"data-plane":"socket_assign","dns-mode":"hijack","interface":["wlan2"],"allow-default-upstream-interface":true"#,
             r#""include-source-cidr":["192.168.43.0/24"]"#,
@@ -1625,12 +1758,49 @@ mod tests {
         assert!(ebpf_listener(&s).unwrap_err().contains("EBPF_LOCAL_IPV6=1"));
     }
 
+    /// Every reserved range outside sing-box's private destination list is in kite-bypass; the
+    /// private ones are left to the path's bypass-private-address (fix/audit-config-bypass-private,
+    /// MIGRATION.md).
     #[test]
     fn gen_kite_bypass_has_every_reserved_range() {
         let (_, body) = kite_providers(&[]);
-        for r in ["192.0.0.0/24", "10.0.0.0/8", "::/128", "2001:db8::/32", "fc00::/7"] {
+        for r in ["192.0.0.0/24", "240.0.0.0/4", "100::/64", "2001:db8::/32"] {
             assert!(body.lines().any(|l| l == r), "{r} missing: {body}");
         }
+        for r in ["10.0.0.0/8", "::/128", "fc00::/7"] {
+            assert!(!body.lines().any(|l| l == r), "{r} is private: {body}");
+        }
+    }
+
+    /// fix/audit-config-bypass-private. Decision: kite-bypass holds none of sing-box's 13 private
+    /// destination prefixes, so `*_BYPASS_PRIVATE_ADDRESS=0` is the only thing deciding them and
+    /// private destinations go through the core, as in NetProxy. Reference: NetProxy dfa0788
+    /// src/defaults/inbound/android.json (bypass_private_address per path, bypass_rule_set geoip/cn
+    /// only); sing-box e04d310 protocol/ebpf/action_policy.go:102-116 (the list), :141-142 and
+    /// :166-167 (pass decisions only with that path's bypass_private_address). Reason: both paths
+    /// always name kite-bypass, and RESERVED4 / RESERVED6 held every private prefix, so switching
+    /// the setting off changed nothing.
+    #[test]
+    fn gen_bypass_private_off_is_not_undone_by_kite_bypass() {
+        let (_, body) = kite_providers(&["223.5.5.5".into()]);
+        for p in core_ebpf_config::action_policy::EBPF_PRIVATE_DESTINATION_PREFIXES {
+            let p = core_ebpf_config::Prefix::must(p);
+            for line in body.lines() {
+                let l = core_ebpf_config::Prefix::parse(line).expect(line);
+                assert!(!(p.bits() <= l.bits() && p.contains(&l.addr())), "{line} is inside private {p:?}: {body}");
+            }
+        }
+        // the DNS upstreams stay whatever their address
+        assert!(kite_providers(&["10.0.0.53".into()]).1.starts_with("10.0.0.53/32\n"));
+        // the listener writes the switch as set and still names kite-bypass
+        let mut s = spec();
+        s.local.bypass_private = false;
+        s.shared.enabled = true;
+        s.shared.interface = vec!["wlan2".into()];
+        s.shared.bypass_private = false;
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert_eq!(v.matches(r#""bypass-private-address":false"#).count(), 2, "{v}");
+        assert_eq!(v.matches(r#""bypass-rule-set":["kite-bypass""#).count(), 2, "{v}");
     }
 
     /// R6 (r29, emulator run 53156709587: no IPv4 request reached the core while IPv6 did).
@@ -1673,7 +1843,9 @@ mod tests {
         let (rp, body) = kite_providers(&["223.5.5.5".into(), "udp://1.1.1.1:53".into(), "dns.google".into()]);
         let v = json::compact(&rp);
         assert!(v.contains("kite-bypass") && v.contains("kite-cn"), "{v}");
-        assert!(body.starts_with("223.5.5.5/32\n1.1.1.1/32\n") && body.contains("10.0.0.0/8"), "{body}");
+        // private reserved ranges are left to bypass-private-address (fix/audit-config-bypass-private)
+        assert!(body.starts_with("223.5.5.5/32\n1.1.1.1/32\n") && body.contains("192.0.0.0/24"), "{body}");
+        assert!(!body.contains("10.0.0.0/8"), "{body}");
     }
 
     /// P1 (user decision 2027-01-01): DNS_UPSTREAMS may be empty. NetProxy has no such list: its
@@ -1681,7 +1853,8 @@ mod tests {
     /// and the core's own queries are exempt by self-bypass, not by address; sing-box e04d310
     /// box.go:559-566 / dns/transport_manager.go:45-53 fall back to the local server with none.
     /// Empty here: kite-bypass is still written and named (the listener's bypass-rule-set keeps
-    /// its first entry), holding RESERVED4 + RESERVED6 only; the profile's own dns block is untouched.
+    /// its first entry), holding the RESERVED4 + RESERVED6 entries outside the private destinations
+    /// only (fix/audit-config-bypass-private); the profile's own dns block is untouched.
     #[test]
     fn gen_kite_providers_empty_upstreams() {
         let (rp, body) = kite_providers(&[]);
@@ -1690,9 +1863,9 @@ mod tests {
         let mut want: Vec<String> = Vec::new();
         for l in ["RESERVED4", "RESERVED6"] {
             let x = crate::settings::def_list(crate::settings::DEF, l).unwrap();
-            want.extend(x.split_whitespace().map(str::to_string));
+            want.extend(x.split_whitespace().filter(|e| !in_private_destinations(e)).map(str::to_string));
         }
-        assert!(!want.is_empty());
+        assert_eq!(want, ["192.0.0.0/24", "240.0.0.0/4", "100::/64", "2001:db8::/32"]);
         assert_eq!(body, want.join("\n") + "\n");
         // the whitespace-only value concordd reads back from settings.ini
         let ups: Vec<String> = "  ".split([' ', ',']).filter(|s| !s.is_empty()).map(str::to_string).collect();

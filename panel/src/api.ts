@@ -212,20 +212,13 @@ export interface Status {
    * older modules */
   localPlane?: LocalPlaneStatus;
 }
-/** status.localPlane (schema 6). Older modules send `setting: 'tc'` (EBPF_LOCAL_PLANE), which the
- *  5→6 migration renamed to `socket_assign`; read it through {@link localPlaneSetting}. */
+/** status.localPlane (schema 6). concordd sends EBPF_LOCAL_DATA_PLANE as saved, which the 5→6
+ *  migration already wrote (tc → socket_assign); the panel ships with its concordd, so no `tc`. */
 export interface LocalPlaneStatus {
   /** EBPF_LOCAL_DATA_PLANE */
   setting: 'socket_assign' | 'cgroup' | string;
   /** EBPF_LOCAL_ENABLED; absent = enabled (schema 6 default 1) */
   enabled?: boolean;
-  /** what the running core reported for the cgroup socket hooks; concordd does not send it since
-   * b3 (the kernel's view is in a=ebpf_diag), absent = not known */
-  state?: string;
-}
-/** The schema 6 data plane a status localPlane names (legacy `tc` → `socket_assign`). */
-export function localPlaneSetting(lp: LocalPlaneStatus): 'socket_assign' | 'cgroup' | string {
-  return lp.setting === 'tc' ? 'socket_assign' : lp.setting;
 }
 /** status.wifiPolicy: every field optional, the panel shows only what is there. */
 export interface WifiPolicyStatus {
@@ -247,19 +240,10 @@ export interface WifiPolicyStatus {
 export interface Fake6Status {
   enabled: boolean;
   prefer: 'ipv4' | 'ipv6';
-  /** the address the settings ask for */
+  /** the address the settings ask for (projected to the listener's local.fake6) */
   configured: string;
-  /** the address the core's data plane applied ('' while not running / not active) */
-  address: string;
-  /** supervisor's feature line: active | inactive: ... | failed: ... ('' = no event yet) */
-  state: string;
-  /** kernel can create the dummy link (probe); null = not probed */
-  dummyLink: boolean | null;
-  tables: number[];
-  /** "TABLE (iface,...)" per table carrying the fake default route */
-  nets: string[];
-  fake6Drop: number | null;
-  redirected6: number | null;
+  /** whether the generated profile carries local.fake6 (IPV6_FAKE=1 and the local path on) */
+  projected?: boolean;
 }
 export interface UserInfo {
   upload: number;
@@ -324,8 +308,13 @@ export interface UpdateCheck {
   detail?: string;
 }
 
+/** An apply answer that did not leave the new profile in force. concordd's `service apply` answers
+ *  OK | SAVED | REJECTED | ERROR (service.rs apply); only OK (hot reload taken) and SAVED (core not
+ *  running, used at the next start) succeeded. REJECTED (the core took the profile but not its
+ *  listeners, the old one went back) is a failure, as NetProxy treats any apply error
+ *  (host/config.go:325-326 → rollbackConfigApply). BUG-2: it used to count as success. */
 export function applyFailed(a?: ApplyInfo): boolean {
-  return !!a && /^(ERROR|FAIL)/.test(a.state);
+  return !!a && !/^(OK|SAVED)$/.test(a.state);
 }
 
 // ---------------------------------------------------------------- concordd (contract §11 / §12.3)

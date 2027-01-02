@@ -216,6 +216,50 @@ def main():
         # (the strict CN direct / global-mode checks went with cngate.rs and status cnDirect in b3:
         # kite-cn is a plain bypass rule set of each path, MIGRATION.md; its switches are below)
 
+        # ------------------------------------------------------------ narrow screen + long last error
+        # (fix/panel-overflow) a device screenshot (Android portrait, ~412dp) showed a long listener
+        # error widening the dashboard's single grid track past the screen: every card clipped on the
+        # right, the download block cut in half, the outbound mode's 全局 pushed out. At 360px the
+        # cards stay inside the viewport and the error wraps (folded, 展开全部 shows all of it). With
+        # the core running, a listener fault in run/last_error is what a refused apply / reload left
+        # behind (the running profile was put back, review §251): the card says 上次错误 and the
+        # badge stays 运行中.
+        long_err = (
+            "listener kite-ebpf is not started: cgroup bypass mark requires bpf_getsockopt(SO_MARK) on the selected "
+            "connect/sendmsg hooks /sys/fs/cgroup/uid_0/pid_1234/cgroup.procs,cgroup/connect4,cgroup/connect6,"
+            "cgroup/sendmsg4,cgroup/sendmsg6,cgroup/recvmsg4,cgroup/recvmsg6: attach cgroup SO_MARK probe: "
+            "Operation not permitted (os error 1)"
+        )
+        page.set_viewport_size({"width": 360, "height": 780})
+        with open(os.path.join(DATA, "run/last_error"), "w", encoding="utf-8") as f:
+            f.write(long_err + "\n")
+        check(wait_for(lambda: page.locator(".error-card", has_text="上次错误").count() > 0), "narrow: long listener error shown in the error card (title 上次错误 while the core runs)")
+        check(page.locator(".status-card .chip", has_text="运行中").count() > 0 and page.locator(".status-card .chip", has_text="监听器故障").count() == 0, "narrow: running core keeps its 运行中 badge (a refused apply's listener fault, the running profile was put back)")
+        page.wait_for_timeout(400)
+        shot("02c-dashboard-narrow-error", full=True)
+        overflow = page.evaluate("""() => {
+            const vw = document.documentElement.clientWidth, bad = [];
+            const out = (el, name) => { const r = el.getBoundingClientRect(); if (r.left < -0.5 || r.right > vw + 0.5) bad.push(`${name} ${Math.round(r.left)}..${Math.round(r.right)} > ${vw}`); };
+            document.querySelectorAll('.dash > *').forEach((el, i) => out(el, `card${i}.${el.className}`));
+            document.querySelectorAll('.speed-block').forEach((el, i) => out(el, `speed-block${i}`));
+            document.querySelectorAll('.mode-card .seg').forEach((el) => out(el, `seg ${el.textContent}`));
+            const t = document.querySelector('.error-card .error-text');
+            if (!t) bad.push('no error text'); else if (t.scrollWidth > t.clientWidth + 1) bad.push(`error text scrollWidth ${t.scrollWidth} > ${t.clientWidth}`);
+            const d = document.querySelector('.dash');
+            if (d && d.scrollWidth > d.clientWidth + 1) bad.push(`dash scrollWidth ${d.scrollWidth} > ${d.clientWidth}`);
+            return bad;
+        }""")
+        check(not overflow, f"narrow: dashboard cards, speed blocks and mode buttons inside a 360px viewport, error text wraps ({overflow})")
+        check(page.locator(".error-card .error-text.folded").count() == 1, "narrow: long error starts folded")
+        folded_h = page.locator(".error-card .error-text").bounding_box()["height"]
+        page.locator(".error-card .error-toggle").click()
+        check(wait_for(lambda: page.locator(".error-card .error-text.folded").count() == 0), "narrow: 展开全部 unfolds the error")
+        check(page.locator(".error-card .error-text").bounding_box()["height"] > folded_h and "os error 1" in page.locator(".error-card .error-text").inner_text(), "narrow: unfolded error readable to its end")
+        shot("02d-dashboard-narrow-error-open", full=True)
+        os.remove(os.path.join(DATA, "run/last_error"))
+        check(wait_for(lambda: page.locator(".error-card").count() == 0 and page.locator(".status-card .chip", has_text="运行中").count() > 0), "narrow: error cleared -> card gone, 运行中 again")
+        page.set_viewport_size({"width": 390, "height": 844})
+
         # ------------------------------------------------------------ proxies
         tab("代理")
         page.wait_for_selector(".group-head >> text=PROXY")
@@ -492,28 +536,24 @@ def main():
         if ini("IPV6_FAKE") != "1":
             check("disabled" in (row("IPv6 优先级").get_attribute("class") or ""), "fake6: IPv6 优先级 disabled while 虚拟 IPv6 is off")
             check(page.locator(".group-title, .section-title", has_text="虚拟 IPv6 状态").count() == 0 and page.locator("text=虚拟 IPv6 状态").count() == 0, "fake6: no status block while off")
-        # what the core's data plane would have applied (status API fake6 reads these files)
+        # kited-era files (nothing writes them since r30): a leftover copy must not show up in the panel
         os.makedirs(os.path.join(DATA, "run/kited"), exist_ok=True)
         with open(os.path.join(DATA, "run/kited/state.json"), "w") as f:
             json.dump({"pid": os.getpid(), "pin_dir": "/nonexistent", "fake6": {"ifname": "concord6", "ifindex": 90, "addr": "fd00:c0c0::1", "link_created": True, "tables": [1020], "metric": 4096, "nets": ["1020 (wlan0)"]}}, f)
         with open(os.path.join(DATA, "run/ebpf.features"), "w") as f:
             f.write("v6=active\nfake6=active\n")
-        with open(os.path.join(DATA, "run/ebpf.probe.json"), "w") as f:
-            f.write('{"checks":[{"name":"dummy_link","ok":true,"critical":false}],"ok":true}\n')
         toggle("网络", "虚拟 IPv6", "IPV6_FAKE")
         if ini("IPV6_FAKE") == "1":
             check(wait_for(lambda: page.locator("text=虚拟 IPv6 状态").count() > 0, 10), "fake6: status block shown when 虚拟 IPv6 is on")
-            check(page.locator(".row", has_text="当前假地址").locator("text=fd00:c0c0::1").count() > 0, "fake6: current fake address shown")
-            check(page.locator("text=1020 (wlan0)").count() > 0, "fake6: networks with the fake default route shown")
-            check(page.locator(".row", has_text="内核支持 dummy 网卡").locator("text=支持").count() > 0, "fake6: dummy link support shown")
-            check(page.locator(".row", has_text="状态").locator("text=已生效").count() > 0, "fake6: feature state shown")
+            check(page.locator(".row", has_text="假地址").locator("text=fd00:c0c0::1").count() > 0, "fake6: configured fake address shown")
+            check(page.locator("text=1020 (wlan0)").count() == 0 and page.locator("text=fake6_drop").count() == 0 and page.locator("text=内核支持 dummy 网卡").count() == 0, "fake6: no kited-era rows (networks, dummy link, counters; r30 c2)")
             n0 = applies()
             row("IPv6 优先级").click()
             page.locator(".sheet .row", has_text="优先 IPv6").first.click()
             check(wait_for(lambda: ini("FAKE6_PREFER") == "ipv6"), "settings: 网络 / IPv6 优先级 -> 优先 IPv6 (FAKE6_PREFER=ipv6)")
             idle()
             check(applies() > n0, "fake6: changing the priority regenerates the profile (was: re-applies the data plane)")
-            check(wait_for(lambda: page.locator(".row", has_text="当前假地址").locator("text=重新应用后生效").count() > 0, 10), "fake6: pending address change shown (settings vs applied)")
+            check(wait_for(lambda: page.locator(".row", has_text="假地址").locator("text=2001:db8:c0c0::1").count() > 0, 10), "fake6: the address follows 优先 IPv6 (was: pending change vs kited's applied address)")
             shot("15b-network-fake6")
             row("IPv6 优先级").click()
             page.locator(".sheet .row", has_text="优先 IPv4").first.click()
@@ -533,6 +573,9 @@ def main():
         n0 = applies()
         pick("网络", "数据面", "cgroup", "EBPF_LOCAL_DATA_PLANE", "cgroup")
         check(applies() > n0, "local data plane: cgroup regenerates the profile")
+        # A5: no 「cgroup 接管状态」 row: it read status localPlane.state, which concordd has not sent
+        # since b3 (no writer; the kernel's view is 工具 → eBPF 诊断)
+        check(page.locator(".row-title", has_text="cgroup 接管状态").count() == 0, "local data plane: no cgroup hook state row (status localPlane.state has no writer since b3)")
         pick("网络", "数据面", "socket_assign", "EBPF_LOCAL_DATA_PLANE", "socket_assign")
         # DNS of the phone (was DNS_HIJACK 1 / 0 on DNS): hijack / respect_policy / off per path
         n0 = applies()
@@ -815,6 +858,13 @@ def main():
         row("重新生成并应用配置").click()
         check(wait_for(lambda: page.locator(".banner", has_text="热重载").count() > 0), "about: apply (apply)")
         idle()
+        # BUG-2: an apply the core REJECTED (listeners did not start, old profile back) is an error,
+        # not a success (panel api.ts applyFailed; NetProxy host/config.go:325-326)
+        flag("apply.reject")
+        row("重新生成并应用配置").click()
+        check(wait_for(lambda: page.locator(".banner.error", has_text="监听器没有启动").count() > 0), "about: REJECTED apply is an error")
+        idle()
+        flag("apply.reject", False)
         back()
 
         # ------------------------------------------------------------ theme + dark screenshots

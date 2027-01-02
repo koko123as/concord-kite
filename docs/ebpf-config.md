@@ -168,7 +168,11 @@ listener 工厂构造 `type: ebpf` 时按此顺序执行，第一条错误即整
 9. network；端口容量先 local 后 shared
 10. 没有网络管理扩展点 → `missing network manager`（concord 里 = engine hooks 未安装，§9）
 11. local 启用但自身防回环注册表未准备 → `eBPF self-bypass sockets were not prepared`（socket 注册钩子，§9）
-12. tc-priority 0 → 1；从 concord `dns.fake-ip-range` / `dns.fake-ip-range6` 读 FakeIP v4 / v6 段（核心差异：来源字段名）
+12. tc-priority 0 → 1；从 concord `dns.fake-ip-range` / `dns.fake-ip-range6` 读 FakeIP v4 / v6 段（核心差异：来源字段名）。只传 DNS 真正在用的假 IP 池：`dns.enable` 且 `enhanced-mode: fake-ip` 时才有；v6 段另需顶层 `ipv6` 与 `dns.ipv6`
+    （concord `crates/dns/src/build.rs` 建池条件、`DnsConfig::fake_ip_ranges`）；redir-host / normal / DNS 关闭时两段都为空。
+    **决定**（fix/audit-config-fakeip，补丁 0002 `listener_fake_ip_ranges`）。**参考**：sing-box e04d310 `protocol/ebpf/inbound.go:369-375`
+    （FakeIP 段只来自 DNS 实际运行的 fakeip transport，没有就为空）。**理由**：`fake-ip-range` 有默认值 198.18.0.1/16，以前 redir-host 下也
+    被当成 FakeIP 段：`fakeip-icmp=reply` 不报 sing-box 的「requires a FakeIP range」而是替不存在的假 IP 回 ping，并把它当强制接管前缀
 13. `normalizeFakeIPPrefixes` → `validateFakeIPICMP`（无 FakeIP 段 → `fakeip-icmp=reply requires a FakeIP range to be configured (dns.fake-ip-range)`；local socket_assign 或任一 shared → 通过；local=cgroup 且 shared 未启用 → cgroup 专门报错；其余 → 通用报错）
 14. （kite）`local.fake6` 校验（§5）
 15. `warnBypassPortConflicts`：bypass-port 含 53 时按三种 dns-mode 各一条 WARN，不报错
@@ -189,6 +193,15 @@ local:
   真实网卡不动。由核心（core-ebpf，Rust netlink）建拆，随 listener 生命周期：Start 时建、Close 时拆，
   切网时按 §9 的 `interface_updated` 重算路由；拆除失败按 sing-box 失败保留语义登记重试。
 - 删除：ip6tables 链兜底；concordd 不碰 fake6。
+- 实现（fix/cgroup-mark-fallback）：`core_ebpf_tc::fake6_runtime`（F1–F8）+ ext `fake6.rs`：listener 启动成功后建
+  concord6 与路由（hook 资源，Close 时先拆），核心的协调切网回调里重算路由；上行 = 带 IPv4 默认路由的 up 接口，
+  存在 main/local/default 以外的每网络表时只用这些表（netd 布局），否则用 main。local=socket_assign 时（Q8）
+  同一资源再把本次启动 TC 后端的 local egress 程序（Ethernet 分帧；开了 ICMP 回应时连同本机回应过滤器）以 clsact
+  egress 挂到 concord6（槽 0、listener 的 tc-priority），拆除时先摘过滤器再拆链路；切网时若 concord6 被重建（ifindex
+  变了）就重挂。挂载失败即启动失败（`local.fake6: attach TC eBPF interface concord6: …`）。诊断（GET /ebpf）
+  attachments 单列 concord6：role `fake6`，其余字段同 TC 数据面条目（l2、clsact、ICMP 回应、槽 0、framing 选择；
+  ext `fake6::fake6_attachment_diagnostics`、diagnostics_snapshot F6），不算作上行的 `local` 附着（等待角色照旧）。
+
 - 校验（kite，报错前缀 `local.fake6`）：
   - local 未启用 → `local.fake6 requires local interception`（§4 第 2 步）
   - `local.ipv6` 为 false → `local.fake6 requires local.ipv6`
@@ -232,7 +245,7 @@ local:
 
   | provider | behavior / 来源 | 何时引用 |
   |---|---|---|
-  | `kite-bypass` | `ipcidr`，`type: file`，`run/providers/kite-bypass.txt`：`RESERVED4` + `RESERVED6` + `DNS_UPSTREAMS` | 总是（local 与 shared 的 `bypass-rule-set` 第一项） |
+  | `kite-bypass` | `ipcidr`，`type: file`，`run/providers/kite-bypass.txt`：`DNS_UPSTREAMS` + `RESERVED4` / `RESERVED6` 中不在 sing-box 私有目的前缀表里的项（`192.0.0.0/24`、`240.0.0.0/4`、`100::/64`、`2001:db8::/32`；私有前缀只由各路 `bypass-private-address` 决定，见下） | 总是（local 与 shared 的 `bypass-rule-set` 第一项） |
   | `kite-cn` | `ipcidr`，`type: file`，`run/providers/kite-cn.txt`：从 `Country.mmdb` 抽 CN v4 / v6（`mmdb.rs` 的抽取保留） | local：`EBPF_LOCAL_BYPASS_CN=1`；shared：`EBPF_SHARED_BYPASS_CN=1`（新装两者默认 1，对应 NetProxy `android.json` 两路 `bypass_rule_set: ["geoip/cn"]`） |
 
   `RESERVED6` 不含 `::ffff:0:0/96` 与 `64:ff9b::/96`（r29，模拟器 run 53156709587 确认 IPv4 全部未进核心）。**决定**：两者从
@@ -241,6 +254,11 @@ local:
   sing-box e04d310 `protocol/ebpf/action_policy.go:102-116`（私网目的地址表两者都没有）；RFC 6052（64:ff9b::/96 内嵌公网
   IPv4）。**理由**：经 bypass-rule-set 前者让所有 IPv4 目的地址绕过核心，后者让 NAT64 合成地址（纯 IPv6 网络上的
   IPv4 站点）直连，local 与 shared 两路都受影响。测试 `gen.rs::gen_kite_bypass_never_covers_public_ipv4`。
+
+  私有前缀（fix/audit-config-bypass-private）。**决定**：kite-bypass 不含 RESERVED4 / RESERVED6 里落在 sing-box 私有目的前缀表（§3.4 的 13 个）
+  内的项。**参考**：NetProxy dfa0788 `src/defaults/inbound/android.json`（`bypass_private_address` 两路各自设置，`bypass_rule_set` 只有 `geoip/cn`）；
+  sing-box e04d310 `protocol/ebpf/action_policy.go:102-116`、`:141-142`、`:166-167`。**理由**：两路总引用 kite-bypass，原来它含全部私有前缀，
+  `*_BYPASS_PRIVATE_ADDRESS=0` 形同虚设。测试 `gen.rs::gen_bypass_private_off_is_not_undone_by_kite_bypass`。
 
   Geo 更新后 concordd 重写 `kite-cn.txt` 并请核心刷新该 provider（Clash API `PUT /providers/rules/kite-cn`，推断 concord 已有）；
   其余由核心的 provider 回调走原位更新。
@@ -320,6 +338,15 @@ local:
   则先关旧的）。槽是进程级的，留下的唯一差异是关闭时 TC / cgroup 钩子卸不掉（`close_resources` 提前返回、
   tracker 仍在槽内且已 claim）：此时下一次构建报 `eBPF self-bypass tracker is already configured`，直到
   `ebpfcleanup` 重试成功；`close_unclaimed` 不碰已 claim 的 tracker，接上也不改变这一点（推断，仅卸载失败时）。
+  **更新（fix/audit-selfbypass-slot，审计）**：上句「直到重试成功」不成立（确认，代码）——保留项只在下一个 listener 的
+  `initialize`（`System::retry_retained`）里重试，而下一个 listener 在 `build` 的 `prepare_self_bypass` → `set` 就失败，
+  走不到 `initialize`，kite-ebpf 要到核心重启才会再起来。决定：`close_resources`（`close_owned`）在钩子卸不掉而保留时，
+  self-bypass 仍留在实例上等下次关闭，但从槽里 `clear` 掉。参考：sing-box e04d310 槽在每个箱子的 network manager 上
+  （route/network_ebpf.go），重载即新箱子（cmd/sing-box/cmd_run.go:202-206），新箱子的 `PrepareEBPFSelfBypass`
+  （common/dialer/ebpf_self_bypass_linux.go:350-395）在空槽上放自己的 tracker，保留项由新入站 initialize 的
+  `retryRetainedInbounds` 重试；NetProxy dfa0788 出货的就是这个核心（host/lifecycle.go reloadPreparedService 发 SIGHUP）。
+  理由：进程级槽要等价于「每箱一个槽」，保留项就不能占着槽。测试：`ext/src/listener.rs`
+  `retained_close_lets_the_slot_go_for_the_next_listener`。
   测试：`ext/src/socket_hook.rs` 的 `set_refuses_a_second_tracker_until_the_first_is_cleared`、
   `close_unclaimed_releases_an_unclaimed_tracker`、`close_unclaimed_leaves_a_claimed_tracker`。
 - concordd 不做崩溃后清理：核心被 SIGKILL 后，遗留由下一次核心启动的回收（slot 归属证明）处理，与
@@ -413,7 +440,7 @@ listeners:
       ipv6: true                      # EBPF_LOCAL_IPV6
       bypass-private-address: true    # EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS（= sing-box 默认，可省略）
       bypass-mark:
-        - {mark: 0x2000000, mask: 0x2000000}   # ROUTING_MARK，另加 EBPF_LOCAL_BYPASS_MARK
+        - {mark: 0x100, mask: 0x100}           # 只有 EBPF_LOCAL_BYPASS_MARK（为空不写该键）；ROUTING_MARK 不加，见下
       bypass-rule-set: [kite-bypass, kite-cn]  # kite-cn：EBPF_LOCAL_BYPASS_CN=1；再加 EBPF_LOCAL_BYPASS_RULE_SET
       # include-uid / exclude-uid / exclude-uid-range：分应用与 ROOT_POLICY 的结果（§12.2）
       # fake6: fd00:c0c0::1           # IPV6_FAKE=1
@@ -438,6 +465,15 @@ shared 启用时（保存的偏好即 android.json 的 shared 段）：
       # allow-default-upstream-interface 默认 false（EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE=0），不写
 ```
 
+- `bypass-mark` 与数据平面（fix/cgroup-mark-fallback 定案，两种数据平面相同）：只写 `EBPF_LOCAL_BYPASS_MARK`（为空则不写该键），
+  ROUTING_MARK 不再自动加入（它仍是 profile 的 `routing-mark`）。参考 NetProxy dfa0788 从不注入 bypass_mark
+  （inbound/ebpf.go、runtime.go；defaults/inbound/android.json 默认 data_plane socket_assign 且无此字段）。
+  理由：核心自己的套接字在两种数据平面下都由 self-bypass 放行——0003 对每个核心套接字做 cookie 登记（ext socket_hook），
+  该登记表就是 TC 后端的 `tc_self_sockets`（tc prepare_prod.rs:132-149 = sing-ebpf 57b271b access.go:59-78
+  `PrepareTCWithSelfBypass`），本机出口程序在 bypass-mark 之后立即查它（ebpf-progs tc.rs:1474-1481 = tc.bpf.c:960-963），
+  所以 TC 路径不依赖该 mark 放行核心流量。cgroup 另有一层：非空标记策略必须过 SO_MARK 探测（cgroup_mark_probe.go:22-110，
+  只做 multi 挂载），Android 15+ netd 把根 cgroup 的 socket-address 钩子占成单程序模式，整棵树的 multi 挂载一律 EPERM
+  （cgroup_netd.go:24-31），监听器永远起不来。
 - 升级迁移不套新装默认，按用户原值映射（`DNS_HIJACK=1` → `hijack`、`0` → `off`，两路相同；
   `IPV6_TPROXY` 原值；`PROXY_HOTSPOT` 原值；`EBPF_DIRECT_CN=1/2` → 两路 `*_BYPASS_CN=1`），见 settings 文档 §2.2。
 - `HOTSPOT_IFACES` 迁移到 `EBPF_SHARED_INTERFACE` 时通配展开为固定列表（见 settings 文档 §3）；核心只认精确名。

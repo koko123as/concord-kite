@@ -324,6 +324,14 @@ fn service() {
     write(&prof, keep);
     write(&core_exit, "");
     s.case("service start (core exits)", |s| s.svc(&["start"]));
+    // B2 (outside the golden transcript): the core's own failure line, not a generic text
+    // (NetProxy dfa0788 lifecycle_process.go:104 service.core_exit + lifecycle_diagnostics.go
+    // :158-178 coreFailureLine)
+    c.check(
+        read(d.join("run/last_error")) == "核心在就绪前退出：fatal: boom\n",
+        "start: core exits before ready: its failure line in run/last_error",
+        format!("start (core exits): last_error {:?}", read(d.join("run/last_error"))),
+    );
     rm(&core_exit);
     write(&core_reject, "");
     s.case("service start (core rejects: last good profile)", |s| s.svc(&["start"]));
@@ -332,6 +340,15 @@ fn service() {
     let lst = std::net::UdpSocket::bind(("127.0.0.1", dp)).unwrap();
     sleep(0.5);
     s.case("service start (DNS port in use)", |s| s.svc(&["start"]));
+    // B3 (outside the golden transcript): this start's reason replaces the last one's error
+    // (NetProxy dfa0788 lifecycle.go:242-243 the "starting" state with an empty error, then
+    // failServiceStart with this stage's reason)
+    c.check(
+        read(d.join("run/last_error")).starts_with(&format!("端口 {dp} 已被其他应用占用"))
+            && !read(d.join("run/last_error")).contains("config apply failed"),
+        "start: port in use: its own reason in run/last_error, not the last start's",
+        format!("start (DNS port in use): last_error {:?}", read(d.join("run/last_error"))),
+    );
     drop(lst);
     sleep(0.3);
     // no eBPF capability preflight before the start any more (ebpfprobe.rs deleted in b3; NetProxy
@@ -457,6 +474,46 @@ fn service() {
         format!("apply (DNS retry rejected): rc {} {}", o.rc, o.both()),
     );
     s.ini("SUB_DNS", "0");
+    // fix/audit-listener-state: the running profile put back after a failed apply / rollback /
+    // reload does not start its listeners either: the core is stopped, run/last_error names the
+    // put-back's fault (NetProxy dfa0788 config_transaction.go:337-359 rollbackConfigApply →
+    // reloadConfigSnapshot → startCore → failServiceStart, lifecycle.go:604-630: sing-box exited
+    // on the failed reload and the restored snapshot does not become ready either). Outside the
+    // golden transcript.
+    let stopped_after = |s: &S, c: &mut Checks, o: &Out, rc: i32, what: &str| {
+        c.check(
+            o.rc == rc
+                && o.out.contains("回退后监听器仍没有启动，核心已停止：listener kite-ebpf is not started")
+                && !s.core_up()
+                && read(s.d.join("run/last_error")).contains("监听器没有启动：listener kite-ebpf is not started"),
+            &format!("{what}: the put-back profile's listeners did not start either: core stopped"),
+            format!("{what} (put-back fault): rc {} core {} {}", o.rc, s.core_up(), o.both()),
+        );
+        let o = s.svc(&["start"]);
+        c.check(
+            o.rc == 0 && s.core_up(),
+            &format!("{what}: put-back fault: the core starts again"),
+            format!("{what} (restart after put-back fault): rc {} {}", o.rc, o.both()),
+        );
+    };
+    write(&ctlq, "204ebpf 204ebpf\n");
+    let o = s.svc(&["apply"]);
+    stopped_after(&s, &mut c, &o, 2, "apply");
+    write(&ctlq, "204ebpf 204ebpf\n");
+    let o = s.svc(&["rollback", &rev]);
+    stopped_after(&s, &mut c, &o, 2, "rollback");
+    write(&ctlq, "204ebpf 204ebpf\n");
+    let o = s.svc(&["reload"]);
+    stopped_after(&s, &mut c, &o, 1, "reload");
+    // the put-back started its listeners: the core keeps running (the cases above)
+    write(&ctlq, "204ebpf\n");
+    let o = s.svc(&["reload"]);
+    c.check(
+        o.rc == 1 && !o.out.contains("核心已停止") && s.core_up(),
+        "reload: listener fault, the profile put back starts them: core kept",
+        format!("reload (fault, put-back ok): rc {} core {} {}", o.rc, s.core_up(), o.both()),
+    );
+    rm(d.join("run/last_error"));
     rm(s.t.join("ctl.log"));
     s.svc(&["stop"]);
     // Q-G ④ (docs/open-questions.md Q-G): a listener the core cannot start at `service start`
@@ -501,6 +558,29 @@ fn service() {
         format!("start (no fault): rc {} {}", o.rc, o.both()),
     );
     s.svc(&["stop"]);
+    // B1: a core that exits after its controller answered and before it started, with no
+    // listener fault, fails the start with its log (NetProxy dfa0788 lifecycle_process.go:104/:122
+    // service.core_exit "sing-box 进程在就绪前退出", lifecycle.go:248-249 failServiceStart with the
+    // log evidence): exit 1, the reason in run/last_error (the last start's error gone, B3:
+    // lifecycle.go:242-243), no start revision, the last good profile kept
+    let readyexit = s.t.join("core.readyexit");
+    let (revs1, good1) = (revs(&d), read(d.join("run/profile.good.yaml")));
+    write(d.join("run/last_error"), "旧错误：上一次启动的原因\n");
+    write(&readyexit, "");
+    let o = s.svc(&["start"]);
+    let le1 = read(d.join("run/last_error"));
+    c.check(
+        o.rc == 1
+            && !o.out.contains("running. Panel")
+            && !o.out.contains("core started")
+            && le1.starts_with("核心在就绪前退出：ebpf inbound: attach cgroup SO_MARK probe: Operation not permitted")
+            && !s.core_up()
+            && revs(&d) == revs1
+            && read(d.join("run/profile.good.yaml")) == good1,
+        "start: core exits after its controller answered: start fails, its reason in run/last_error",
+        format!("start (exit before ready): rc {} {} last_error {le1:?}", o.rc, o.both()),
+    );
+    rm(&readyexit);
     s.setenv("CONCORD_EBPF_PROBE_FILE", None);
     rm(d.join("run/ebpf.probe.json"));
     match le_keep {
@@ -531,6 +611,66 @@ fn service() {
         "output matches the golden recorded from the old scripts",
         "output differs from the golden:",
     );
+
+    // ---- NetProxy terminateService / StopService (dfa0788 lifecycle_process.go:134-157,
+    // lifecycle.go:100-103, :285-317): a core that does not exit on SIGTERM is killed after the
+    // stop timeout (10 s, CONCORDD_STOP_TIMEOUT_MS here) and the stop fails (ErrForcedTermination:
+    // its inbounds and routes may be left), a restart then starts nothing, and a stale core that
+    // had to be killed fails the start. Outside the golden transcript.
+    let mut stubborn = core_cfg.to_vec();
+    stubborn.push(("STUB_IGNORE_TERM", "1"));
+    stub_with(d.join("bin/concord"), "core-loader", &stubborn);
+    s.setenv("CONCORDD_STOP_TIMEOUT_MS", Some("500"));
+    let le = d.join("run/last_error");
+    let forced = "核心已强制终止，无法确认入站及路由清理，请重启设备后重试";
+    let r = s.svc(&["start"]);
+    c.check(r.rc == 0 && s.core_up(), "stubborn core: service start", format!("rc {} {}", r.rc, r.out));
+    let r = s.svc(&["stop"]);
+    c.check(
+        r.rc == 1 && !s.core_up() && read(&le).contains(forced),
+        "forced stop: status 1, the core is gone, last_error says it was killed",
+        format!("rc {} out {} last_error {}", r.rc, r.out, read(&le)),
+    );
+    c.check(
+        read(d.join("run/service.log")).contains(&format!("ERROR: core stop failed: {forced}")),
+        "forced stop: logged as a failed stop",
+        "no 'core stop failed' line in service.log",
+    );
+    let r = s.svc(&["start"]);
+    c.check(r.rc == 0 && s.core_up(), "stubborn core: started again", format!("rc {} {}", r.rc, r.out));
+    let calls_before = read(s.t.join("calls")).lines().filter(|l| l.contains(" run ")).count();
+    let r = s.svc(&["restart"]);
+    let calls_after = read(s.t.join("calls")).lines().filter(|l| l.contains(" run ")).count();
+    c.check(
+        r.rc == 1 && !s.core_up() && calls_after == calls_before,
+        "restart after a forced stop: status 1, no new core started",
+        format!("rc {} up {} core runs {calls_before} -> {calls_after}", r.rc, s.core_up()),
+    );
+    // a stale core (no pid file) that ignores SIGTERM: killed, the start fails. Its command line
+    // must read `<d>/bin/concord run …` as a real stale core's does (service.rs procs_matching), so
+    // the loader does not rename it concord-fake-core here (STUB_KEEP_ARGV0)
+    rm(d.join("run/concord.pid"));
+    let mut stale_cfg = stubborn.clone();
+    stale_cfg.push(("STUB_KEEP_ARGV0", "1"));
+    stub_with(d.join("bin/concord"), "core-loader", &stale_cfg);
+    let mut stale = Bg::spawn(Command::new(d.join("bin/concord")).args(["run", "-c", "x", "-d", "y"]));
+    sleep(0.5);
+    let r = s.svc(&["start"]);
+    sleep(0.2);
+    c.check(
+        r.rc == 1 && !stale.alive() && !s.core_up() && read(&le).contains(forced),
+        "stale core that had to be killed: the start fails",
+        format!("rc {} stale alive {} out {}", r.rc, stale.alive(), r.out),
+    );
+    c.check(
+        read(d.join("run/service.log"))
+            .contains(&format!("stale core (pid {}) did not exit after SIGTERM", stale.pid())),
+        "stale core kill logged",
+        "no stale core line in service.log",
+    );
+    s.setenv("CONCORDD_STOP_TIMEOUT_MS", None);
+    stub_with(d.join("bin/concord"), "core-loader", &core_cfg);
+    rm(&le);
 
     // ---- the daemon has no watcher process (new: nothing to record). These checks replace the
     // r9 guard's seven (restart after SIGKILL, back-off wake-up, one guard only): serve is started

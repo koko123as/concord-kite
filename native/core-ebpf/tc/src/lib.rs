@@ -84,6 +84,7 @@ pub mod delivery_netlink;
 pub mod delivery_prod;
 pub mod destination_backend;
 pub mod error;
+pub mod fake6_runtime;
 pub mod host_policy;
 pub mod icmp_echo_reply;
 pub mod icmp_echo_reply_prod;

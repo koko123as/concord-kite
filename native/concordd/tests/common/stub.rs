@@ -215,7 +215,12 @@ fn api_service(args: &[String]) -> i32 {
             return 127;
         }
         "status" => out(if running.exists() { "running pid 4242\n" } else { "stopped\n" }),
-        "apply" => out("SAVED 核心未运行，启动时生效\n"),
+        // BUG-1: `$STUB_DIR/apply.reject` answers like a hot reload whose listeners did not start
+        "apply" => out(if flag("apply.reject") {
+            "REJECTED 核心已接受配置，但监听器没有启动：stub（已回退到上一份配置）\n"
+        } else {
+            "SAVED 核心未运行，启动时生效\n"
+        }),
         "start" | "restart" => {
             let _ = fs::write(&running, "");
             out("core started\n")
@@ -431,7 +436,8 @@ fn gidrun(args: &[String]) -> i32 {
 /// (`core PATH ARGS`), then becomes
 /// the fake core (STUB_CORE=listen: a TProxy listener; =controller: the
 /// listener and a controller). tests/service.rs's flags: $STUB_DIR/core.exit dies at once,
-/// core.reject rejects the profile once, core.listenfault logs a listener not started (Q-G ④).
+/// core.reject rejects the profile once, core.listenfault logs a listener not started (Q-G ④),
+/// core.readyexit exits after its controller answered, before it started (B1).
 /// a passing `concord tools ebpf status --json` (the shape ebpfdiag.rs parses)
 const EBPF_STATUS_OK: &str = concat!(
     r#"{"platform":"android","kernel_release":"5.10","architecture":"arm64","mode":"local","#,
@@ -463,6 +469,11 @@ fn core_loader(args: &[String]) -> i32 {
             std::thread::sleep(std::time::Duration::from_millis(500));
             return 1;
         }
+    }
+    // STUB_KEEP_ARGV0=1: the fake core in this same process, its command line left as the caller
+    // gave it (`<dir>/bin/concord run …`, what service.rs procs_matching looks for in a stale core)
+    if cfg("STUB_KEEP_ARGV0") == "1" {
+        return fake_core();
     }
     // the same process goes on as "concord-fake-core" (what the tests look for in its command
     // line; the core's own arguments stay after it)
@@ -500,6 +511,13 @@ fn fake_core() -> i32 {
         // a listener it could not start is logged just after (its log task prints it), and the
         // core keeps running (tests/core_listener.rs)
         std::thread::sleep(std::time::Duration::from_millis(50));
+        // B1: with $STUB_DIR/core.readyexit the core exits after its controller answered and
+        // before `[INFO] started`, with an error line and no listener fault
+        if flag("core.readyexit") {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            out("[ERROR] ebpf inbound: attach cgroup SO_MARK probe: Operation not permitted (os error 1)\n");
+            return 1;
+        }
         out("[INFO] started\n");
         if flag("core.listenfault") {
             std::thread::sleep(std::time::Duration::from_millis(120));
@@ -586,7 +604,7 @@ fn panel_service(args: &[String]) -> i32 {
     append(&rec_file("calls"), &format!("service {}", star(args)));
     let pidf = cfg_path("STUB_DATA").join("run/concord.pid");
     let start = || {
-        let pid = Command::new(rec_file("bin/concord"))
+        let pid = Command::new(cfg_path("STUB_DATA").join("bin/concord"))
             .arg("100000")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -620,10 +638,13 @@ fn panel_service(args: &[String]) -> i32 {
                 out("stopped\n");
             }
         }
-        // `$STUB_DIR/apply.fail`: the generation fails (the panel shows the apply error)
+        // `$STUB_DIR/apply.fail`: the generation fails (the panel shows the apply error);
+        // `$STUB_DIR/apply.reject`: the core took the profile but not its listeners (BUG-2)
         "apply" => {
             if flag("apply.fail") {
                 out("ERROR 生成配置失败：stub\n")
+            } else if flag("apply.reject") {
+                out("REJECTED 核心已接受配置，但监听器没有启动：stub（已回退到上一份配置）\n")
             } else {
                 out("OK 已热重载\n")
             }

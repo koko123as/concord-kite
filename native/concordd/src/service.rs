@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use crate::settings::Ini;
 use crate::util::{
-    alive, cat, kv_get, local_time, nonempty, now_secs, port_listening, protect_pid, read_text, redact, run_limited,
+    cat, kv_get, local_time, nonempty, now_secs, port_listening, protect_pid, read_text, redact, run_limited,
     tail_lines, trim_log, udp_bound, Paths,
 };
 use crate::web;
@@ -132,7 +132,7 @@ impl<'a> Svc<'a> {
     }
 
     fn is_running(&self) -> bool {
-        alive(&self.pidf(), "concord").is_some()
+        crate::util::core_alive(self.p).is_some()
     }
 
     // ------------------------------------------------------------------ the state lock
@@ -334,12 +334,24 @@ impl<'a> Svc<'a> {
         if !self.make_profile() {
             return false;
         }
-        // kill stale cores (e.g. started twice) that would hold the ports
+        // kill stale cores (e.g. started twice) that would hold the ports, each given its own
+        // teardown as a stop gives it (NetProxy terminateService, supervisor::terminate): the old
+        // 500 ms after SIGTERM let the new core start beside a core still taking its eBPF inbound
+        // down. A stale core that had to be killed fails the start, as a forced stop fails
+        // NetProxy's StopService (its inbounds and routes may still be there)
         let pat = format!("{} run", self.p.bin("concord").display());
         let me = std::process::id();
         for pid in procs_matching(&pat) {
-            if pid != me {
-                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            if pid == me {
+                continue;
+            }
+            if let crate::supervisor::Stopped::Forced { gone } =
+                crate::supervisor::terminate(pid, crate::supervisor::stop_timeout())
+            {
+                let why = crate::supervisor::forced_message(gone);
+                self.log(&format!("ERROR: stale core (pid {pid}) did not exit after SIGTERM, killed: {why}"));
+                let _ = fs::write(self.errf(), format!("{why}\n"));
+                return false;
             }
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -349,6 +361,11 @@ impl<'a> Svc<'a> {
         for prt in [dns, ctl] {
             if port_listening(prt) || udp_bound(prt) {
                 self.log(&format!("ERROR: port {prt} already in use by another app (FlClash/other VPN?). Close it or change the port in settings.ini and profile.yaml"));
+                // B3: this start's own reason (NetProxy failServiceStart records each stage's)
+                let _ = fs::write(
+                    self.errf(),
+                    format!("端口 {prt} 已被其他应用占用（FlClash/其他 VPN？），请关闭它或在 settings.ini 与 profile.yaml 中改端口\n"),
+                );
                 return false;
             }
         }
@@ -398,10 +415,12 @@ impl<'a> Svc<'a> {
             };
             if !r.starts_with("OK") {
                 self.log(&format!("ERROR: supervisor did not start the core: {r}"));
+                let _ = fs::write(self.errf(), format!("核心启动失败：{}\n", redact(&r, &self.tok)));
                 return false;
             }
             if !nonempty(&self.pidf()) {
                 self.log("ERROR: supervisor did not start the core");
+                let _ = fs::write(self.errf(), "核心启动失败：监管进程没有给出核心进程号\n");
                 return false;
             }
         } else {
@@ -426,7 +445,7 @@ impl<'a> Svc<'a> {
             }
             match c.spawn() {
                 Ok(ch) => {
-                    let _ = fs::write(self.pidf(), format!("{}\n", ch.id()));
+                    let _ = crate::util::write_pid(&self.pidf(), ch.id());
                     protect_pid(ch.id());
                 }
                 Err(_) => {
@@ -434,6 +453,9 @@ impl<'a> Svc<'a> {
                 }
             }
         }
+        // A7: the start's deadline for `[INFO] started` runs from here, as NetProxy's
+        // serviceReadyTimeout runs from the spawned sing-box (lifecycle.go:248)
+        let spawned = Instant::now();
         let rejected = |t: &str| t.contains("config apply failed") || t.contains("invalid_params");
         let mut i = 0;
         while i < 40 {
@@ -452,6 +474,8 @@ impl<'a> Svc<'a> {
                 if !t.is_empty() {
                     self.say(&t);
                 }
+                // B2: the reason, not the supervisor's generic "exited unexpectedly"
+                self.note_exit_before_ready(&lt);
                 return false;
             }
             if port_listening(ctl) {
@@ -462,7 +486,12 @@ impl<'a> Svc<'a> {
                 let l = redact(l, &self.tok);
                 self.tee(&l);
                 let _ = fs::write(self.errf(), format!("{l}\n"));
-                self.core_kill();
+                if let Err(e) = self.core_kill() {
+                    // the refused core had to be killed: no retry beside what it may have left
+                    let _ = fs::write(self.errf(), format!("{e}\n"));
+                    self.log(&format!("ERROR: core stop failed: {e}"));
+                    return false;
+                }
                 if self.sv("SUB_DNS") == "1" && !self.no_sub_dns && !self.use_good {
                     self.log("retrying with the built-in DNS");
                     self.no_sub_dns = true;
@@ -480,15 +509,30 @@ impl<'a> Svc<'a> {
         }
         if !port_listening(ctl) {
             self.log(&format!("ERROR: controller port {ctl} not listening"));
+            let _ = fs::write(self.errf(), format!("等待核心就绪超时：控制器端口 {ctl} 没有监听\n"));
             return false;
         }
         // Q-G ④: a listener the core could not start fails the start, as it fails sing-box's
         // (NetProxy dfa0788 lifecycle.go:247-251: the core exits before it is ready, startCore
         // fails with the log evidence and failServiceStart stops it). concord keeps running and
         // only logs the fault, so read the log (cleared above) once the core has started
-        if let Some(why) = self.start_listener_faults() {
+        if let Some(why) = self.start_listener_faults(spawned) {
             self.log(&format!("ERROR: the core started but its listeners did not: {why}"));
             let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
+            return false;
+        }
+        // B1: a core that exited after its controller answered (before or without its listener
+        // faults) did not start: fail with its log, and keep it out of the last good profile
+        // (NetProxy dfa0788 lifecycle_process.go:104/:122 service.core_exit "sing-box 进程在就绪前
+        // 退出", with the log evidence, lifecycle.go:248-249)
+        let gone = !self.is_running() && {
+            std::thread::sleep(Duration::from_millis(100));
+            !self.is_running()
+        };
+        if gone {
+            let lt = read_text(&logf).unwrap_or_default();
+            self.log(&format!("ERROR: core exited before it was ready, see {}", logf.display()));
+            self.note_exit_before_ready(&lt);
             return false;
         }
         let m = format!("core started (pid {})", cat(&self.pidf()));
@@ -502,27 +546,45 @@ impl<'a> Svc<'a> {
         true
     }
 
-    /// the core down: through its supervisor when concordd runs it, by pid otherwise
-    fn core_kill(&mut self) {
+    /// the core down: through its supervisor when concordd runs it, by pid otherwise, each with
+    /// NetProxy terminateService's SIGTERM, timeout, SIGKILL (supervisor::terminate). Err: it had
+    /// to be killed (ErrForcedTermination) or the supervisor said why it could not stop it.
+    fn core_kill(&mut self) -> Result<(), String> {
+        let mut r = Ok(());
         if web::running(self.p).is_some() {
-            let _ = web::ctl(self.p, "core-stop");
-        }
-        if self.is_running() {
-            let pid: i32 = cat(&self.pidf()).trim().parse().unwrap_or(0);
-            if pid > 0 {
-                unsafe { libc::kill(pid, libc::SIGTERM) };
-                std::thread::sleep(Duration::from_secs(1));
-                if self.is_running() {
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
+            if let Ok(a) = web::ctl(self.p, "core-stop") {
+                if let Some(e) = a.strip_prefix("ERROR ") {
+                    r = Err(e.to_string());
                 }
             }
         }
+        if self.is_running() {
+            let pid: u32 = cat(&self.pidf()).trim().parse().unwrap_or(0);
+            if let crate::supervisor::Stopped::Forced { gone } =
+                crate::supervisor::terminate(pid, crate::supervisor::stop_timeout())
+            {
+                r = Err(crate::supervisor::forced_message(gone));
+            }
+        }
         let _ = fs::remove_file(self.pidf());
+        r
     }
 
-    fn stop_core(&mut self) {
-        self.core_kill();
-        self.log("core stopped");
+    /// NetProxy lifecycle.go:285-317 StopService: a core that had to be killed is a failed stop
+    /// (service.stop_failed: the reason in the log and the state, status 1), which
+    /// customize.sh's "a failed stop updates nothing" and `restart` read.
+    fn stop_core(&mut self) -> bool {
+        match self.core_kill() {
+            Ok(()) => {
+                self.log("core stopped");
+                true
+            }
+            Err(e) => {
+                let _ = fs::write(self.errf(), format!("{e}\n"));
+                self.log(&format!("ERROR: core stop failed: {e}"));
+                false
+            }
+        }
     }
 
     fn start(&mut self) -> i32 {
@@ -539,6 +601,12 @@ impl<'a> Svc<'a> {
             });
         }
         trim_log(&self.p.svc, 524288);
+        // B3: this start's outcome replaces the last one's error (NetProxy lifecycle.go:242-243
+        // writes the "starting" state with an empty error before it waits; each failure path
+        // then writes its own reason). A running core is left alone, and with it its error.
+        if !self.is_running() {
+            let _ = fs::remove_file(self.errf());
+        }
         // no capability preflight before the start (NetProxy probes only on request, host/ebpf.go
         // ProbeEBPF = ?a=ebpf_diag): a kernel that cannot run the data plane makes the core's
         // listener fail, and that error is what service.log and run/last_error show
@@ -559,11 +627,12 @@ impl<'a> Svc<'a> {
     }
 
     fn stop(&mut self) -> i32 {
-        if web::running(self.p).is_some() {
-            let _ = web::ctl(self.p, "core-stop");
+        // (core_kill asks the supervisor first, as this did twice before)
+        if self.stop_core() {
+            0
+        } else {
+            1
         }
-        self.stop_core();
-        0
     }
 
     // ------------------------------------------------------------------ apply / reload / rollback
@@ -600,10 +669,11 @@ impl<'a> Svc<'a> {
                     // the running profile goes back (NetProxy config.go:323-325 rollbackConfigApply,
                     // config_transaction.go:337-359)
                     let _ = fs::remove_file(&next);
-                    let back = self.put_back();
+                    let (back, still) = self.put_back_checked();
                     let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
                     self.log(&format!("core took the profile but did not start its listeners ({why}), {back}"));
-                    self.say(&format!("REJECTED 核心已接受配置，但监听器没有启动：{why}（{}）", back_zh(&back)));
+                    let tail = self.stop_if_still_faulty(still);
+                    self.say(&format!("REJECTED 核心已接受配置，但监听器没有启动：{why}（{}{tail}）", back_zh(&back)));
                     return 2;
                 }
                 // the core runs the profile's own mode again: bring it to the actual mode (mode.rs)
@@ -703,10 +773,14 @@ impl<'a> Svc<'a> {
                 if let Some(why) = self.listener_faults_since(&mark) {
                     // as apply: the revision's listeners did not start, the running profile goes back
                     let _ = fs::remove_file(&next);
-                    let back = self.put_back();
+                    let (back, still) = self.put_back_checked();
                     let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
                     self.log(&format!("revision {ts} taken but its listeners did not start ({why}), {back}"));
-                    self.say(&format!("REJECTED 核心没有接受这份修订：监听器没有启动：{why}（{}）", back_zh(&back)));
+                    let tail = self.stop_if_still_faulty(still);
+                    self.say(&format!(
+                        "REJECTED 核心没有接受这份修订：监听器没有启动：{why}（{}{tail}）",
+                        back_zh(&back)
+                    ));
                     return 2;
                 }
                 // the core runs the profile's own mode again: bring it to the actual mode (mode.rs)
@@ -741,11 +815,16 @@ impl<'a> Svc<'a> {
                 // the core runs the profile's own mode again: bring it to the actual mode (mode.rs)
                 crate::mode::calibrate(self.p);
                 if let Some(why) = faults {
-                    // the same profile again: nothing to put back (NetProxy lifecycle.go:360-390
-                    // reloadTransaction restores the same snapshot); the reload failed
+                    // the reload failed (NetProxy lifecycle.go:360-390 reloadTransaction →
+                    // rollbackConfigApply restores the same snapshot, a fresh start of the core
+                    // because sing-box exited): the same profile is put back once more, and a
+                    // core whose listeners still do not start is stopped (stop_if_still_faulty)
+                    let (back, still) = self.put_back_checked();
                     let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
-                    self.log(&format!("profile reloaded but its listeners did not start ({why})"));
-                    self.say(&format!("ERROR reload：监听器没有启动：{why}"));
+                    self.log(&format!("profile reloaded but its listeners did not start ({why}), {back}"));
+                    let tail = self.stop_if_still_faulty(still);
+                    let tail = tail.strip_prefix("；").map(|t| format!("（{t}）")).unwrap_or_default();
+                    self.say(&format!("ERROR reload：监听器没有启动：{why}{tail}"));
                     return 1;
                 }
                 self.say("OK");
@@ -777,13 +856,30 @@ impl<'a> Svc<'a> {
         }
     }
 
+    /// B1/B2: run/last_error for a core that exited during the start: "核心在就绪前退出：" and its
+    /// failure line (NetProxy lifecycle_process.go:104 service.core_exit + lifecycle_diagnostics.go
+    /// :127-156 the log's failure line). The supervisor writes its generic "核心意外退出" when it
+    /// reaps the child (supervisor.rs on_exit, then it removes concord.pid): wait for that (at
+    /// most 1 s) so this start's reason is the one that stays.
+    fn note_exit_before_ready(&mut self, log: &str) {
+        if std::env::var_os("CONCORD_NO_SUPERVISE").is_none() && web::running(self.p).is_some() {
+            let until = Instant::now() + Duration::from_secs(1);
+            while nonempty(&self.pidf()) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let why = redact(&exit_reason(log), &self.tok);
+        let _ = fs::write(self.errf(), format!("核心在就绪前退出：{why}\n"));
+    }
+
     /// Q-G ④: the services faults of a core just started (its log was cleared before the start).
     /// Its controller answers before the engine has started (bins/desktop standalone.rs run: the
     /// controller first, then start, which ends with `[INFO] started`), so wait for that line
-    /// (at most START_FAULT_WAIT; a core that exits meanwhile has nothing more to say), then read
-    /// as after a reload (FAULT_SETTLE: the fault lines are printed on a task of their own).
-    fn start_listener_faults(&self) -> Option<String> {
-        let until = Instant::now() + START_FAULT_WAIT;
+    /// (until START_FAULT_WAIT after the core was spawned, start_fault_until; a core that exits
+    /// meanwhile has nothing more to say), then read as after a reload (FAULT_SETTLE: the fault
+    /// lines are printed on a task of their own).
+    fn start_listener_faults(&self, spawned: Instant) -> Option<String> {
+        let until = start_fault_until(spawned);
         while Instant::now() < until
             && self.is_running()
             && !read_text(&self.logf()).unwrap_or_default().lines().any(|l| l.trim() == "[INFO] started")
@@ -799,9 +895,43 @@ impl<'a> Svc<'a> {
         let back = self.api("PUT", "/configs?force=true", &reload_body(&self.genf()));
         crate::mode::calibrate(self.p);
         match back {
-            Some((200 | 204, _)) => "put the running one back".into(),
+            Some((200 | 204, _)) => PUT_BACK_OK.into(),
             Some((code, _)) => format!("could not put the running one back (HTTP {code})"),
             None => "could not put the running one back (no answer)".into(),
+        }
+    }
+
+    /// [`Self::put_back`], then the services faults the put-back itself logged (None when it was
+    /// not taken: there is nothing new to read, the core keeps what it had).
+    fn put_back_checked(&mut self) -> (String, Option<String>) {
+        let mark = log_mark(&self.logf());
+        let back = self.put_back();
+        let still = if back == PUT_BACK_OK { self.listener_faults_since(&mark) } else { None };
+        (back, still)
+    }
+
+    /// Decision (fix/audit-listener-state): when the running profile put back after a failed
+    /// apply / rollback / reload does not start its listeners either, the core is stopped and
+    /// run/last_error names the put-back's faults; returns the `；…` the answer line gets ("" when
+    /// the put-back started its listeners).
+    /// Reference: NetProxy dfa0788 `host/config_transaction.go:337-359` rollbackConfigApply →
+    /// `:361-` restoreConfigApply → `host/lifecycle.go` reloadConfigSnapshot (sing-box exited on
+    /// the failed reload, sing-box e04d310 `cmd/sing-box/cmd_run.go:202-206`, so the snapshot is
+    /// a fresh startCore) → startCore's `waitForServiceReady` failure → failServiceStart
+    /// (`lifecycle.go:604-630`: the process terminated, state `failed`).
+    /// Reason: concord keeps running when a listener fails (docs/open-questions.md Q-G), so
+    /// without this the panel shows 运行中 and the eBPF chip on a core whose kite-ebpf listener is
+    /// not started; NetProxy ends in 启动失败 with the core gone.
+    fn stop_if_still_faulty(&mut self, still: Option<String>) -> String {
+        let Some(why) = still else { return String::new() };
+        // a core that had to be killed keeps stop_core's forced-termination text (review §258)
+        let forced = if self.stop_core() { String::new() } else { cat(&self.errf()).trim().to_string() };
+        let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n{forced}").trim_end().to_string() + "\n");
+        self.log(&format!("ERROR: the profile put back did not start its listeners either ({why}), core stopped"));
+        if forced.is_empty() {
+            format!("；回退后监听器仍没有启动，核心已停止：{why}")
+        } else {
+            format!("；回退后监听器仍没有启动：{why}；{forced}")
         }
     }
 
@@ -1083,9 +1213,21 @@ fn cap(secs: u64, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> crate::uti
 // ------------------------------------------------------------------ listener faults (Q-G)
 /// How long after the core's answer a fault line may still arrive (listener_faults_since).
 const FAULT_SETTLE: Duration = Duration::from_millis(300);
-/// How long `service start` waits for the core's `[INFO] started` before it reads the faults
-/// (start_listener_faults); the core's readiness itself is its controller port, as before.
-const START_FAULT_WAIT: Duration = Duration::from_secs(10);
+/// How long after spawning the core `service start` waits for its `[INFO] started` before it
+/// reads the faults (start_listener_faults); the core's readiness itself is its controller port,
+/// as before. A7 decision: NetProxy's value, dfa0788 internal/host/lifecycle.go:23
+/// serviceReadyTimeout = 30 * time.Second, the time waitForServiceReady
+/// (lifecycle_process.go:80-130) gives a spawned sing-box to report it has started, counted from
+/// the spawn (lifecycle.go:248). The old 10 s failed nothing but read the faults too early on a
+/// slow phone: a listener whose fault came after 10 s passed the start.
+const START_FAULT_WAIT: Duration = Duration::from_secs(30);
+
+/// The deadline of start_listener_faults: START_FAULT_WAIT after the core was spawned, the way
+/// NetProxy's probe context (lifecycle_process.go:97 context.WithTimeout(ctx, timeout)) starts
+/// when the core has been spawned, not when its controller first answers.
+fn start_fault_until(spawned: Instant) -> Instant {
+    spawned + START_FAULT_WAIT
+}
 /// At most this much of the log is read after the mark (NetProxy dfa0788
 /// internal/host/lifecycle_diagnostics.go:19 lifecycleEvidenceLimit = 16 << 10).
 const FAULT_EVIDENCE: u64 = 16 << 10;
@@ -1144,6 +1286,38 @@ fn log_since(p: &Path, mark: &LogMark) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+/// B1/B2: why a core exited during the start, from its log: the first fatal / panic / error
+/// line (NetProxy lifecycle_diagnostics.go:158-178 coreFailureLine: FATAL, panic:, fatal
+/// error:), without its level; else its last lines (at most 5, joined by " | "), else that it
+/// logged nothing.
+fn exit_reason(log: &str) -> String {
+    // the fatal line first (what NetProxy takes), then the first error line
+    let fatal = |l: &str| -> Option<String> {
+        for p in ["[FATAL] ", "FATAL ", "Error: "] {
+            if let Some(m) = l.strip_prefix(p).map(str::trim).filter(|m| !m.is_empty()) {
+                return Some(m.to_string());
+            }
+        }
+        (l.starts_with("panic: ") || l.starts_with("fatal")).then(|| l.to_string())
+    };
+    fn error(l: &str) -> Option<&str> {
+        l.strip_prefix("[ERROR] ").or_else(|| l.strip_prefix("ERROR ")).map(str::trim)
+    }
+    if let Some(m) = log.lines().map(str::trim).find_map(fatal) {
+        return m;
+    }
+    if let Some(m) = log.lines().map(str::trim).filter_map(error).find(|m| !m.is_empty()) {
+        return m.to_string();
+    }
+    let t = tail_lines(log.trim_end(), 5);
+    let t: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if t.is_empty() {
+        "核心没有输出日志".into()
+    } else {
+        t.join(" | ")
+    }
+}
+
 /// The core's services faults in its log lines (`concord run` prints `[LEVEL] text`,
 /// bins/desktop/src/standalone.rs print_logs), in order, each once: a built-in listener or the DNS
 /// server that did not bind (`Start <label> server error: ...`, concord-inbound lib.rs ListenError,
@@ -1164,6 +1338,9 @@ fn listener_faults(text: &str) -> Vec<String> {
     }
     out
 }
+
+/// put_back's answer when the core took the running profile back
+const PUT_BACK_OK: &str = "put the running one back";
 
 /// put_back's outcome in the REJECTED line
 fn back_zh(back: &str) -> String {
@@ -1289,11 +1466,14 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
     let code = match cmd {
         "start" => s.start(),
         "stop" => s.stop(),
-        "restart" => {
-            s.me(&["service", "stop"], false);
-            std::thread::sleep(Duration::from_secs(1));
-            s.me(&["service", "start"], false)
-        }
+        // NetProxy lifecycle.go:100-103: a failed stop (the core had to be killed) starts nothing
+        "restart" => match s.me(&["service", "stop"], false) {
+            0 => {
+                std::thread::sleep(Duration::from_secs(1));
+                s.me(&["service", "start"], false)
+            }
+            rc => rc,
+        },
         "apply" => s.apply(),
         "check-settings" => s.check_settings(arg),
         "reload" => s.reload(),
@@ -1390,6 +1570,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A7: `service start` gives the core NetProxy's 30 s to report `[INFO] started`
+    /// (NetProxy dfa0788 src/netproxyd/internal/host/lifecycle.go:23 serviceReadyTimeout =
+    /// 30 * time.Second), counted from the spawn (lifecycle.go:248 waitForServiceReady right
+    /// after the start; lifecycle_process.go:97 the probe context starts there)
+    #[test]
+    fn start_fault_wait_is_netproxys_service_ready_timeout() {
+        use std::time::{Duration, Instant};
+        assert_eq!(super::START_FAULT_WAIT, Duration::from_secs(30));
+        let spawned = Instant::now();
+        assert_eq!(super::start_fault_until(spawned) - spawned, Duration::from_secs(30));
+    }
+
     #[test]
     fn dechunk_joins_chunks() {
         // (was exitip.rs `fields`) the core's controller answers chunked
@@ -1411,6 +1603,24 @@ mod tests {
     }
 
     use super::*;
+
+    /// B1/B2: the reason a core that exited during the start leaves in run/last_error: its
+    /// failure line as NetProxy takes it (dfa0788 lifecycle_diagnostics.go:158-178
+    /// coreFailureLine: FATAL / panic: / fatal error:, for service.core_exit
+    /// lifecycle_process.go:104/:122), else the first [ERROR] line, else the log's tail
+    #[test]
+    fn b1_exit_reason_takes_the_failure_line() {
+        let log = "[INFO] controller listening at 127.0.0.1:9090\n[ERROR] dial tcp 1.2.3.4:443: timeout\n[FATAL] ebpf inbound: attach cgroup SO_MARK probe: Operation not permitted\n";
+        assert_eq!(exit_reason(log), "ebpf inbound: attach cgroup SO_MARK probe: Operation not permitted");
+        assert_eq!(exit_reason("x\npanic: index out of range\n"), "panic: index out of range");
+        assert_eq!(exit_reason("fatal: boom\n"), "fatal: boom");
+        assert_eq!(exit_reason("Error: bind 127.0.0.1:1153: Address in use\n"), "bind 127.0.0.1:1153: Address in use");
+        assert_eq!(exit_reason("[INFO] a\n[ERROR] load tc program: EPERM\n[ERROR] second\n"), "load tc program: EPERM");
+        assert_eq!(exit_reason("1\n2\n3\n4\n5\n6\n\n"), "2 | 3 | 4 | 5 | 6");
+        assert_eq!(exit_reason(""), "核心没有输出日志");
+        // an empty level line is not a reason
+        assert_eq!(exit_reason("[ERROR] \nbye\n"), "[ERROR] | bye");
+    }
 
     /// d6: the reason NetProxy runCoreCheck reports (lifecycle_process.go:42-55: the core's failure
     /// line, else the exit error); for concord -t that is check.rs's {"error": ...} line

@@ -372,6 +372,9 @@ pub fn boot(p: &Paths) -> i32 {
         return 1;
     }
     let ini = Ini::load(&ini_path);
+    // BUG-3: pid files / api.lock of the boot before are not ours any more (NetProxy
+    // service/control.go:381-406 checks the executable; config_transaction.go:364 the boot id)
+    crate::util::clean_stale_run(p);
     if p.module_dir().join("disable").is_file() {
         return 0;
     }

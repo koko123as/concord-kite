@@ -70,8 +70,9 @@ fn panel_e2e() {
     }
     let cp = run(Command::new("cp").arg("-R").arg(&ui).arg(d.join("run/ui")));
     assert_eq!(cp.rc, 0, "cp ui");
-    // the fake core: the stub's sleep role named concord (status reads /proc/PID/cmdline)
-    stub_with(t.join("bin/concord"), "sleep", &[]);
+    // the fake core: the stub's sleep role as bin/concord (BUG-3: status takes the pid file's
+    // process only when /proc/PID/exe is bin/concord, NetProxy service/control.go:381-406)
+    stub_with(d.join("bin/concord"), "sleep", &[]);
     // `concordd service` (CONCORDD_SERVICE_CMD): heavy commands are stubs, revisions and diag
     // are real (concord-stub role panel-service: the core is bin/concord above; $T/stop.hang,
     // $T/diag.hang make stop / diag hang)

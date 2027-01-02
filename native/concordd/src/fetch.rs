@@ -331,7 +331,7 @@ pub fn icon(lay: &Layout, url: &str, out: &Path, deadline: std::time::Instant) -
 
 /// Whether the core runs (its pid file names a live concord process).
 pub fn core_running(lay: &Layout) -> bool {
-    util::alive(&lay.run.join("concord.pid"), "concord").is_some()
+    util::core_alive(lay).is_some()
 }
 
 #[cfg(test)]
