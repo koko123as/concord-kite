@@ -275,10 +275,10 @@ impl Zip {
     /// (httpapi/apps.go readAppIcon).
     pub fn read(&self, name: &str, max: usize) -> Option<Vec<u8>> {
         let (_, e) = self.entries.iter().find(|(n, _)| n == name)?;
-        let max = max as u64;
+        let lim = max as u64;
         let fits = match e.method {
-            0 => e.csize == e.usize_ && e.usize_ <= max,
-            8 => e.csize <= max && e.usize_ <= max,
+            0 => e.csize == e.usize_ && e.usize_ <= lim,
+            8 => e.csize <= lim && e.usize_ <= lim,
             _ => false,
         };
         if !fits {
