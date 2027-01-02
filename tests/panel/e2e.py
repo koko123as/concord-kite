@@ -720,9 +720,11 @@ def main():
             return !!i && i.src.startsWith('blob:') && i.complete && i.naturalWidth > 0 }"""
         check(wait_for(lambda: page.evaluate(icon_ok, "com.example.chat") and page.evaluate(icon_ok, "com.example.video")), "access: app icons from the APKs (a=appicon: chat PNG, video adaptive WebP)")
         row("显示系统应用").click()
-        # an app without a bitmap icon (settings: framework icon): 404 "no icon" -> the placeholder
+        # an app without a bitmap icon (settings: framework icon): 404 "no icon" -> the placeholder.
+        # Its first lookup runs `pm` (up to 2 x 15 s) and parses the APK before the 404, so it may
+        # take longer than 25 s on the runner (run 53294238990: asked and answered 404, past the wait).
         settings_ok = wait_for(lambda: ("com.android.settings", 404) in appicon_answers and page.evaluate("""() => { const i = document.querySelector('img.app-icon[data-pkg="com.android.settings"]');
-            return !!i && i.src.startsWith('data:image/svg') }"""), 25)
+            return !!i && i.src.startsWith('data:image/svg') }"""), 60)
         settings_img = page.evaluate("""() => { const i = document.querySelector('img.app-icon[data-pkg="com.android.settings"]');
             return i ? i.getAttribute('src').slice(0, 40) + ' ' + JSON.stringify(i.getBoundingClientRect()) : 'no img' }""")
         check(settings_ok, f"access: app without an icon -> 404 -> placeholder (answers {appicon_answers}, asked {appicon_asked}, failed {appicon_failed}, img {settings_img})")
