@@ -183,6 +183,9 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
     let run = &p.run;
     let mbin = files.join("bin");
     say(&format!("- Installing Concord TProxy to {}", data.display()));
+    // r14 A3-1: whether the panel backend runs now, read before its binary is replaced (its exe
+    // then reads "(deleted)", still matched by util::exe_matches)
+    let backend_ran = crate::web::running(p).is_some();
     for d in ["run", "bin", "scripts", "profiles", "override"] {
         let _ = fs::create_dir_all(data.join(d));
     }
@@ -333,7 +336,7 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
     }
 
     // start / restart the panel backend now when installing on a running system
-    if bootmode == "true" && setting(&Ini::load(&ini), "WEB_AUTO_START", "1") == "1" {
+    if restart_backend(bootmode, &setting(&Ini::load(&ini), "WEB_AUTO_START", "1"), backend_ran) {
         let ok = Command::new(p.bin("concordd"))
             .args(["web", "restart"])
             .stdin(Stdio::null())
@@ -352,6 +355,15 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
     say(&format!("  password only:     su -c '{} service token'", cd.display()));
     say("- Turn OFF Private DNS in system settings");
     0
+}
+
+/// Whether the install (re)starts the panel backend: on a running system always when it runs now,
+/// so the new programs serve the panel, whatever WEB_AUTO_START says (that is the backend's start
+/// at boot); when it does not run, only with WEB_AUTO_START=1. (r14 A3-1; NetProxy customize.sh
+/// dfa0788 stop_proxy_if_running :99-111 stops netproxyd and restore_live_service :115-128 starts
+/// it again after every hot update, without looking at an autostart setting.)
+fn restart_backend(bootmode: &str, web_auto_start: &str, running: bool) -> bool {
+    bootmode == "true" && (running || web_auto_start == "1")
 }
 
 fn ms(var: &str, d: u64) -> Duration {
@@ -444,6 +456,18 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_restarts_a_running_backend_whatever_web_auto_start() {
+        // r14 A3-1: the backend that serves the panel is restarted also with WEB_AUTO_START=0
+        assert!(restart_backend("true", "0", true));
+        assert!(restart_backend("true", "1", true));
+        assert!(restart_backend("true", "1", false));
+        // not running and not started at boot: left stopped, as before
+        assert!(!restart_backend("true", "0", false));
+        // recovery (BOOTMODE=false): nothing started
+        assert!(!restart_backend("false", "1", true));
+    }
 
     #[test]
     fn set_perm_tree() {
