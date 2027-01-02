@@ -1,1 +1,1 @@
-{"ok":true,"changed":"","message":"热重载失败，已恢复原设置（本次修改未保存）","restored":true,"apply":{"state":"REJECTED","message":"核心已接受配置，但监听器没有启动：stub（已回退到上一份配置）"}}
+{"ok":true,"changed":"","message":"应用失败，已恢复原设置（本次修改未保存）","restored":true,"runtime":"unchanged","apply":{"state":"REJECTED","message":"核心已接受配置，但监听器没有启动：stub（已回退到上一份配置）"}}

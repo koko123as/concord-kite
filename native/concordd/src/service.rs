@@ -27,8 +27,9 @@ use std::time::{Duration, Instant};
 
 use crate::settings::Ini;
 use crate::util::{
-    cat, kv_get, local_time, nonempty, now_secs, port_listening, protect_pid, read_text, redact, run_limited,
-    tail_lines, trim_log, udp_bound, Paths,
+    cat, deadline_left, kv_get, local_time, nonempty, now_secs, port_listening, protect_pid, read_text, redact,
+    run_limited, step_cap, tail_lines, trim_log, udp_bound, Paths, APPLY_GEN_SECS, APPLY_PUT_SECS, APPLY_READY_SECS,
+    APPLY_STOP_SECS,
 };
 use crate::web;
 
@@ -214,12 +215,16 @@ impl<'a> Svc<'a> {
     /// validateInboundTree (host/config_validation.go:20-41: Prepare into a temporary runtime dir,
     /// then checkPreparedConfiguration, lifecycle_process.go:32-40 `sing-box check`). Last line:
     /// `OK ...` or `ERROR <reason>`; nothing of the live profile is touched.
-    fn check_settings(&mut self, candidate: &str) -> i32 {
+    ///
+    /// API-5: `check-settings CANDIDATE OPTIONS`: the override/options the write would leave too
+    /// (gen::CHECK_OPTIONS_ENV), for a=options
+    fn check_settings(&mut self, candidate: &str, options: &str) -> i32 {
         let out = self.run().join("profile.check.yaml");
         let errp = self.run().join("gen.check.err");
         let err = fs::File::create(&errp).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
         let mut c = Command::new(crate::util::self_exe(self.p));
         c.arg("gen").arg(&out).env("CONCORD_DIR", &self.p.dir).env(crate::gen::CHECK_SETTINGS_ENV, candidate);
+        c.env(crate::gen::CHECK_OPTIONS_ENV, options);
         c.env("NO_SUB_DNS", if self.no_sub_dns { "1" } else { "" }).stderr(err);
         let gen_ok = c.status().map(|s| s.success()).unwrap_or(false);
         let gen_err = redact(&read_text(&errp).unwrap_or_default(), &self.tok);
@@ -249,9 +254,21 @@ impl<'a> Svc<'a> {
 
     /// one request to the core's controller (lib.sh api): (status, body) when it answered
     fn api(&self, method: &str, path: &str, body: &str) -> Option<(u16, String)> {
+        self.api_r(method, path, body, Duration::from_secs(2))
+    }
+    /// [`Self::api`] leaving `reserve` of the script's deadline for the steps after it (API-3:
+    /// each PUT takes at most API_MAX_TIME and at most what is left, util::step_cap)
+    fn api_r(&self, method: &str, path: &str, body: &str, reserve: Duration) -> Option<(u16, String)> {
         let port = self.ini.controller_port();
-        let max = std::env::var("API_MAX_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(60u64);
-        clash(port, &self.tok, method, path, body, Duration::from_secs(max))
+        let max = std::env::var("API_MAX_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(APPLY_PUT_SECS);
+        let max = step_cap(Duration::from_secs(max), deadline_left(), reserve);
+        clash(port, &self.tok, method, path, body, max)
+    }
+    /// N-3: how far `service apply` got (run/apply.phase, [`ApplyPhase`]), so a caller whose
+    /// apply ran out of time can tell whether the running core was touched (NetProxy keeps the
+    /// same in its transaction journal's phase, config_transaction.go:191 setPhase)
+    fn phase(&self, ph: &str) {
+        let _ = fs::write(self.run().join(APPLY_PHASE_FILE), format!("{ph}\n"));
     }
 
     // ------------------------------------------------------------------ profile
@@ -641,6 +658,7 @@ impl<'a> Svc<'a> {
     /// One line: OK ... | SAVED ... | REJECTED <reason> | ERROR <reason>
     fn apply(&mut self) -> i32 {
         let next = self.run().join("profile.next.yaml");
+        self.phase("prepared");
         if !self.gen(&next) {
             let m = self.gen_first("ERROR");
             let _ = fs::write(self.errf(), format!("{m}\n"));
@@ -657,11 +675,15 @@ impl<'a> Svc<'a> {
         let w = if warn.is_empty() { String::new() } else { format!("；{warn}") };
         if !self.is_running() {
             let _ = fs::rename(&next, self.genf());
+            self.phase("saved");
             self.say(&format!("SAVED 核心未运行，启动时生效{w}"));
             return 0;
         }
         let mark = log_mark(&self.logf());
-        let res = self.api("PUT", "/configs?force=true", &reload_body(&next));
+        self.phase("reload");
+        // API-3: the reload leaves time for the put-back and a stop after it
+        let reserve = Duration::from_secs(APPLY_PUT_SECS + APPLY_STOP_SECS + 2);
+        let res = self.api_r("PUT", "/configs?force=true", &reload_body(&next), reserve);
         match res {
             Some((200 | 204, _)) => {
                 if let Some(why) = self.listener_faults_since(&mark) {
@@ -672,7 +694,10 @@ impl<'a> Svc<'a> {
                     let (back, still) = self.put_back_checked();
                     let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
                     self.log(&format!("core took the profile but did not start its listeners ({why}), {back}"));
-                    let tail = self.stop_if_still_faulty(still);
+                    // N-2: the running core is back on its profile only when the put-back was
+                    // taken and started its listeners
+                    self.phase(if back == PUT_BACK_OK && still.is_none() { "untouched" } else { "affected" });
+                    let tail = self.stop_if_still_faulty(still, "应用");
                     self.say(&format!("REJECTED 核心已接受配置，但监听器没有启动：{why}（{}{tail}）", back_zh(&back)));
                     return 2;
                 }
@@ -682,6 +707,7 @@ impl<'a> Svc<'a> {
                 copy600(&self.genf(), &self.good());
                 let _ = fs::remove_file(self.errf());
                 self.save_rev(&self.genf(), "apply");
+                self.phase("committed");
                 self.log("profile applied (hot reload)");
                 self.say(&format!("OK 已热重载{w}"));
                 0
@@ -693,6 +719,7 @@ impl<'a> Svc<'a> {
                     msg = redact(&body, &self.tok);
                 }
                 let _ = fs::remove_file(&next);
+                self.phase("untouched");
                 let dnsish = ["dns", "DNS", "nameserver", "rule-set", "fake-ip"].iter().any(|k| msg.contains(k));
                 if self.sv("SUB_DNS") == "1" && !self.no_sub_dns && dnsish {
                     self.log(&format!("core rejected the profile ({msg}), retrying with the built-in DNS"));
@@ -725,6 +752,7 @@ impl<'a> Svc<'a> {
                     msg = redact(&body, &self.tok).chars().take(300).collect();
                 }
                 let _ = fs::remove_file(&next);
+                self.phase("untouched");
                 let line = if msg.is_empty() { format!("HTTP {code}") } else { format!("HTTP {code} {msg}") };
                 let _ = fs::write(self.errf(), format!("{line}\n"));
                 self.log(&format!("controller did not take the profile ({line}), kept the running one"));
@@ -734,13 +762,27 @@ impl<'a> Svc<'a> {
             other => {
                 // no answer, or 401 (the token the core has is not ours): restart it
                 let code = other.map(|(c, _)| c.to_string()).unwrap_or_else(|| "no answer".into());
+                // API-3: a restart that cannot finish before the deadline is not begun (a restart
+                // killed half way leaves the core stopped): the core is left as it is, state
+                // unknown (NetProxy lifecycle.go:23-24, every step within its own timeout)
+                let need = Duration::from_secs(APPLY_STOP_SECS + 1 + APPLY_GEN_SECS + APPLY_READY_SECS);
+                if deadline_left().is_some_and(|l| l < need) {
+                    let _ = fs::remove_file(&next);
+                    self.log(&format!(
+                        "controller did not take the profile ({code}), no time left to restart the core"
+                    ));
+                    self.say(&format!("ERROR 核心控制器无应答（{code}），剩余时间不足以重启核心，核心保持原状"));
+                    return 1;
+                }
                 self.log(&format!("controller did not take the profile ({code}), restarting the core"));
                 let _ = fs::rename(&next, self.genf());
+                self.phase("affected");
                 if self.me(&["service", "restart"], true) == 0 {
                     if nonempty(&self.errf()) {
                         self.say(&format!("REJECTED {}（已回退到上一份可用配置）", cat(&self.errf())));
                         return 2;
                     }
+                    self.phase("committed");
                     self.say(&format!("OK 已重启核心{w}"));
                     0
                 } else {
@@ -776,7 +818,7 @@ impl<'a> Svc<'a> {
                     let (back, still) = self.put_back_checked();
                     let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
                     self.log(&format!("revision {ts} taken but its listeners did not start ({why}), {back}"));
-                    let tail = self.stop_if_still_faulty(still);
+                    let tail = self.stop_if_still_faulty(still, "回滚");
                     self.say(&format!(
                         "REJECTED 核心没有接受这份修订：监听器没有启动：{why}（{}{tail}）",
                         back_zh(&back)
@@ -822,7 +864,7 @@ impl<'a> Svc<'a> {
                     let (back, still) = self.put_back_checked();
                     let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n"));
                     self.log(&format!("profile reloaded but its listeners did not start ({why}), {back}"));
-                    let tail = self.stop_if_still_faulty(still);
+                    let tail = self.stop_if_still_faulty(still, "重载");
                     let tail = tail.strip_prefix("；").map(|t| format!("（{t}）")).unwrap_or_default();
                     self.say(&format!("ERROR reload：监听器没有启动：{why}{tail}"));
                     return 1;
@@ -922,11 +964,14 @@ impl<'a> Svc<'a> {
     /// Reason: concord keeps running when a listener fails (docs/open-questions.md Q-G), so
     /// without this the panel shows 运行中 and the eBPF chip on a core whose kite-ebpf listener is
     /// not started; NetProxy ends in 启动失败 with the core gone.
-    fn stop_if_still_faulty(&mut self, still: Option<String>) -> String {
+    ///
+    /// N-5: run/last_error starts with `<what>失败，核心已停止：` (what: 应用 / 回滚 / 重载), so the
+    /// panel names the stop after what caused it, not 启动失败 (dashboard.tsx errorTitle).
+    fn stop_if_still_faulty(&mut self, still: Option<String>, what: &str) -> String {
         let Some(why) = still else { return String::new() };
         // a core that had to be killed keeps stop_core's forced-termination text (review §258)
         let forced = if self.stop_core() { String::new() } else { cat(&self.errf()).trim().to_string() };
-        let _ = fs::write(self.errf(), format!("监听器没有启动：{why}\n{forced}").trim_end().to_string() + "\n");
+        let _ = fs::write(self.errf(), stopped_error(what, &why, &forced));
         self.log(&format!("ERROR: the profile put back did not start its listeners either ({why}), core stopped"));
         if forced.is_empty() {
             format!("；回退后监听器仍没有启动，核心已停止：{why}")
@@ -1213,6 +1258,18 @@ fn cap(secs: u64, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> crate::uti
 // ------------------------------------------------------------------ listener faults (Q-G)
 /// How long after the core's answer a fault line may still arrive (listener_faults_since).
 const FAULT_SETTLE: Duration = Duration::from_millis(300);
+
+/// N-3: run/apply.phase, how far the last `service apply` got: prepared (generating; the core not
+/// touched) → reload (PUT sent) → committed (taken) | untouched (refused, or put back with its
+/// listeners running) | affected (put-back not taken, core stopped or restarted) | saved (core not
+/// running). NetProxy: the transaction journal's phase, config_transaction.go:191 / :369.
+pub const APPLY_PHASE_FILE: &str = "apply.phase";
+
+/// N-5: run/last_error of a core stopped because the profile put back after a failed apply /
+/// rollback / reload did not start its listeners either
+fn stopped_error(what: &str, why: &str, forced: &str) -> String {
+    format!("{what}失败，核心已停止：监听器没有启动：{why}\n{forced}").trim_end().to_string() + "\n"
+}
 /// How long after spawning the core `service start` waits for its `[INFO] started` before it
 /// reads the faults (start_listener_faults); the core's readiness itself is its controller port,
 /// as before. A7 decision: NetProxy's value, dfa0788 internal/host/lifecycle.go:23
@@ -1475,7 +1532,7 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
             rc => rc,
         },
         "apply" => s.apply(),
-        "check-settings" => s.check_settings(arg),
+        "check-settings" => s.check_settings(arg, args.get(2).map(String::as_str).unwrap_or("")),
         "reload" => s.reload(),
         "rollback" => s.rollback(arg),
         "revisions" => {
@@ -1513,6 +1570,16 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    // N-5: a stop caused by a failed apply is named after it (the panel's error card title), with
+    // the listener fault and a forced-termination text kept
+    #[test]
+    fn stopped_error_names_the_cause() {
+        assert_eq!(super::stopped_error("应用", "x", ""), "应用失败，核心已停止：监听器没有启动：x\n");
+        assert_eq!(
+            super::stopped_error("回滚", "x", "强制终止"),
+            "回滚失败，核心已停止：监听器没有启动：x\n强制终止\n"
+        );
+    }
     /// Q-G: the fault lines the real core prints (tests/core_listener.rs checks the first against
     /// the packed core); other errors, info lines and repeats are not faults
     #[test]

@@ -428,7 +428,8 @@ pub enum Limit {
     Download,
     /// `profile update-all` (one download per profile, one after the other)
     UpdateAll,
-    /// service apply / rollback (regenerate, override script, reload)
+    /// service apply / rollback (regenerate, override script, reload). API-3: the sum of its worst
+    /// steps ([`APPLY_WORST_SECS`]), not a guess
     Apply,
     /// service start / restart (waits for the core's listener)
     Start,
@@ -447,7 +448,7 @@ impl Limit {
             Limit::Check => ("CHECK", 30),
             Limit::Download => ("DOWNLOAD", 180),
             Limit::UpdateAll => ("UPDATE_ALL", 300),
-            Limit::Apply => ("APPLY", 90),
+            Limit::Apply => ("APPLY", APPLY_WORST_SECS),
             Limit::Start => ("START", 120),
             Limit::Stop => ("STOP", 45),
             Limit::Quick => ("QUICK", 15),
@@ -464,6 +465,42 @@ impl Limit {
     }
     pub fn dur(self) -> Duration {
         Duration::from_secs(self.secs())
+    }
+}
+
+/// API-3: the steps of `service apply` in its worst case, each at its own cap (NetProxy gives every
+/// lifecycle step its own timeout, host/lifecycle.go:23-24 serviceReadyTimeout 30 s /
+/// serviceStopTimeout 10 s, and the rollback its own budget, config_transaction.go:339):
+/// generation, the hot reload (PUT /configs, API_MAX_TIME 60 s), the put-back of the running
+/// profile (another PUT) and the stop of a core whose listeners still fail (STOP_TIMEOUT 10 s + 1 s),
+/// and a margin. The restart path (PUT with no answer, stop 11 s + 1 s + start with its 30 s
+/// ready wait) is shorter. Was 90 s, less than two PUTs.
+pub const APPLY_GEN_SECS: u64 = 15;
+pub const APPLY_PUT_SECS: u64 = 60;
+pub const APPLY_STOP_SECS: u64 = 11;
+pub const APPLY_READY_SECS: u64 = 30;
+pub const APPLY_WORST_SECS: u64 = APPLY_GEN_SECS + 2 * APPLY_PUT_SECS + APPLY_STOP_SECS + 4;
+
+/// API-3: the end of the time limit a script runs under (unix ms), set by the daemon on every
+/// script it starts; a step inside the script takes at most what is left of it
+pub const DEADLINE_ENV: &str = "CONCORDD_DEADLINE_MS";
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+/// What is left of this process's deadline (DEADLINE_ENV); None without one (run by hand)
+pub fn deadline_left() -> Option<Duration> {
+    let end: u128 = std::env::var(DEADLINE_ENV).ok()?.trim().parse().ok()?;
+    Some(Duration::from_millis(end.saturating_sub(now_ms()).min(u64::MAX as u128) as u64))
+}
+
+/// API-3: the time a step may take: its own cap, at most what is left of the deadline less
+/// `reserve` (what must still run after it), and never under 1 s
+pub fn step_cap(want: Duration, left: Option<Duration>, reserve: Duration) -> Duration {
+    match left {
+        Some(l) => want.min(l.saturating_sub(reserve)).max(Duration::from_secs(1)),
+        None => want,
     }
 }
 
@@ -521,6 +558,9 @@ fn run_child<S: AsRef<OsStr>>(
     } else {
         c.env_remove("CONCORD_LOCKED");
     }
+    // API-3: the script learns its own deadline (what it starts itself inherits it); always this
+    // run's, never one the daemon may have inherited from the script that started it
+    c.env(DEADLINE_ENV, (now_ms() + limit.dur().as_millis()).to_string());
     let o = run_limited(c, stdin, limit.dur());
     if o.timed_out {
         log(p, "concordd", &format!("{what} {} timed out after {} s, killed", arg_line(args), limit.secs()));
@@ -669,6 +709,25 @@ pub fn protect_pid(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // API-3: a step takes its own cap, at most what is left less what must still run after it
+    #[test]
+    fn step_cap_keeps_to_the_deadline() {
+        let s = Duration::from_secs;
+        assert_eq!(step_cap(s(60), None, s(20)), s(60));
+        assert_eq!(step_cap(s(60), Some(s(200)), s(20)), s(60));
+        assert_eq!(step_cap(s(60), Some(s(50)), s(20)), s(30));
+        assert_eq!(step_cap(s(60), Some(s(10)), s(20)), s(1));
+    }
+
+    // API-3: the apply limit is the sum of its worst steps (two PUTs + generation + a stop), and
+    // the restart path fits in it too
+    #[test]
+    fn apply_limit_covers_the_worst_steps() {
+        assert!(Limit::Apply.secs() >= APPLY_GEN_SECS + 2 * APPLY_PUT_SECS + APPLY_STOP_SECS);
+        assert!(Limit::Apply.secs() >= APPLY_GEN_SECS + APPLY_PUT_SECS + APPLY_STOP_SECS + 1 + APPLY_READY_SECS);
+        assert_eq!(APPLY_STOP_SECS, crate::supervisor::STOP_TIMEOUT.as_secs() + 1);
+    }
 
     #[test]
     fn json_escapes_like_json_str() {

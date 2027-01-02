@@ -1,0 +1,1 @@
+{"ok":true,"changed":"","message":"应用失败，已恢复原设置（本次修改未保存）；已按原设置恢复核心运行","restored":true,"runtime":"restored","apply":{"state":"REJECTED","message":"核心已接受配置，但监听器没有启动：stub（已回退到上一份配置）"}}

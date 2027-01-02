@@ -163,7 +163,14 @@ impl Ctx<'_> {
     }
     /// service apply -> "apply":{"state":..,"message":..}
     fn apply_json(&self) -> String {
+        self.apply_run().json()
+    }
+    /// `service apply` and how far it got (N-3: run/apply.phase, service.rs APPLY_PHASE_FILE)
+    fn apply_run(&self) -> Applied {
+        let pf = self.p.run.join(crate::service::APPLY_PHASE_FILE);
+        let _ = fs::remove_file(&pf);
         let o = run_service(self.p, &["apply"], true, Limit::Apply);
+        let phase = cat(&pf).trim().to_string();
         let last = if o.timed_out {
             format!("ERROR 生成并应用配置超时（{} 秒），已终止", Limit::Apply.secs())
         } else {
@@ -180,7 +187,205 @@ impl Ctx<'_> {
             None => (last.clone(), String::new()),
         };
         crate::updater::wake();
-        format!("\"apply\":{{\"state\":{},\"message\":{}}}", json_str(&st), json_str(&m))
+        Applied { state: st, message: m, timed_out: o.timed_out, phase }
+    }
+}
+
+/// What `service apply` answered (the `apply` object of an answer) and, for N-3, whether it ran
+/// out of time and how far it got
+struct Applied {
+    state: String,
+    message: String,
+    timed_out: bool,
+    phase: String,
+}
+
+impl Applied {
+    fn json(&self) -> String {
+        format!("\"apply\":{{\"state\":{},\"message\":{}}}", json_str(&self.state), json_str(&self.message))
+    }
+    /// BUG-1: OK (hot reload taken) or SAVED (core not running, used at the next start) left the
+    /// new settings in force; REJECTED / ERROR / anything else did not (NetProxy
+    /// host/config.go:325-326: any apply error rolls the transaction back)
+    fn kept(&self) -> bool {
+        matches!(self.state.as_str(), "OK" | "SAVED")
+    }
+}
+
+/// N-2 / N-3: how the running core is brought back after an apply that did not keep the new
+/// settings (settings.ini / options are put back first)
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RuntimeFix {
+    /// the core was not touched (refused, put back with its listeners running, generation failed)
+    /// or was not running before
+    Unchanged,
+    /// it ran before and is stopped now (stopped after a failed put-back, a restart that failed or
+    /// was cut off): started again on the restored settings
+    Start,
+    /// it runs but on what is not the old profile, or nobody knows (put-back not taken, restarted,
+    /// or the apply ran out of time after its PUT): the restored settings applied again
+    Reapply,
+}
+
+/// N-2 / N-3: None when the new settings stay (the apply kept them, or ran out of time after the
+/// core had taken them: phase committed / saved, read instead of guessing from the timeout);
+/// otherwise what the running core needs. NetProxy config_transaction.go:361-400
+/// restoreConfigApply: the runtime is restored only when the transaction affected it and it was
+/// running before (journal.WasRunning), after the files.
+fn runtime_fix(kept: bool, timed_out: bool, phase: &str, was_running: bool, running_now: bool) -> Option<RuntimeFix> {
+    if kept || (timed_out && matches!(phase, "committed" | "saved")) {
+        return None;
+    }
+    Some(if !was_running {
+        RuntimeFix::Unchanged
+    } else if !running_now {
+        RuntimeFix::Start
+    } else if matches!(phase, "reload" | "affected") {
+        RuntimeFix::Reapply
+    } else {
+        RuntimeFix::Unchanged
+    })
+}
+
+/// N-4: a file's content before a write; None only when it does not exist. Any other read error
+/// is an error, and the write does not happen (NetProxy createConfigSnapshot,
+/// config_transaction.go:169-176: only os.IsNotExist is "no file", every other error stops the
+/// transaction before anything is written)
+fn snapshot(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The apply transaction of a=settings and a=options (BUG-1, N-2..N-5, API-5): the files a write
+/// changes, as they were before it, and whether the core ran. NetProxy
+/// host/config_transaction.go:84-150 beginConfigApply (snapshots + journal.WasRunning) →
+/// :337-400 rollbackConfigApply / restoreConfigApply (the disk first, then the runtime, each
+/// failure reported as its own: 磁盘恢复失败 / 旧 runtime 恢复失败).
+struct Txn {
+    snaps: Vec<(std::path::PathBuf, Option<Vec<u8>>)>,
+    was_running: bool,
+}
+
+/// How an apply that did not keep the new settings was undone
+struct Undo {
+    message: String,
+    /// unchanged | restored | failed
+    runtime: &'static str,
+    runtime_error: String,
+}
+
+impl Undo {
+    fn json(&self) -> String {
+        let mut j = format!("\"restored\":true,\"runtime\":{}", json_str(self.runtime));
+        if !self.runtime_error.is_empty() {
+            j.push_str(&format!(",\"runtime_error\":{}", json_str(&self.runtime_error)));
+        }
+        j
+    }
+}
+
+impl Txn {
+    fn begin(c: &Ctx, files: &[&Path]) -> Result<Txn, Response> {
+        let mut snaps = Vec::new();
+        for f in files {
+            match snapshot(f) {
+                Ok(b) => snaps.push((f.to_path_buf(), b)),
+                Err(e) => {
+                    let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    return Err(fail(
+                        &format!("无法读取当前的 {n}（{e}），本次修改未应用"),
+                        "500 Internal Server Error",
+                    ));
+                }
+            }
+        }
+        Ok(Txn { snaps, was_running: c.running() })
+    }
+
+    /// every file back to its snapshot; the failures, joined
+    fn restore_disk(&self) -> Result<(), String> {
+        let errs: Vec<String> = self
+            .snaps
+            .iter()
+            .filter_map(|(p, b)| {
+                restore_file(p, b.as_deref()).err().map(|e| {
+                    format!("{}：{e}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+                })
+            })
+            .collect();
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("；"))
+        }
+    }
+
+    /// After the apply: Ok(None) when the new settings stay (a timed-out apply that had finished
+    /// is turned into its real answer); Ok(Some(undo)) when the files were put back (and the
+    /// runtime as [`runtime_fix`] says); Err(500) when the files could not be put back (the
+    /// runtime is then left alone: starting it would use the settings that failed).
+    fn finish(&self, c: &Ctx, a: &mut Applied) -> Result<Option<Undo>, Response> {
+        let Some(fix) = runtime_fix(a.kept(), a.timed_out, &a.phase, self.was_running, c.running()) else {
+            if a.timed_out {
+                // N-3: the script was cut off after the core had taken the profile
+                let saved = a.phase == "saved";
+                a.state = if saved { "SAVED" } else { "OK" }.into();
+                a.message = format!(
+                    "{}（应答超时，但超时前已完成）",
+                    if saved { "核心未运行，启动时生效" } else { "已热重载" }
+                );
+            }
+            return Ok(None);
+        };
+        let cause = if a.timed_out { "应用超时" } else { "应用失败" };
+        if let Err(e) = self.restore_disk() {
+            crate::util::log(c.p, "concordd", &format!("apply failed and the files were not put back: {e}"));
+            return Err(fail(
+                &format!("{cause}，且磁盘恢复失败：{e}（核心运行未恢复：设置文件不是原来的）"),
+                "500 Internal Server Error",
+            ));
+        }
+        let base = format!("{cause}，已恢复原设置（本次修改未保存）");
+        let rt = match fix {
+            RuntimeFix::Unchanged => {
+                return Ok(Some(Undo { message: base, runtime: "unchanged", runtime_error: String::new() }))
+            }
+            RuntimeFix::Start => {
+                let o = run_service(c.p, &["start"], true, Limit::Start);
+                if o.timed_out {
+                    Err(format!("启动超时（{} 秒）", Limit::Start.secs()))
+                } else if o.code != 0 {
+                    let e = cat(&c.p.run.join("last_error")).trim().to_string();
+                    Err(if e.is_empty() { why(&o, &c.tok, 2) } else { redact(&e, &c.tok) })
+                } else {
+                    Ok(())
+                }
+            }
+            RuntimeFix::Reapply => {
+                let r = c.apply_run();
+                if r.kept() && !r.timed_out {
+                    Ok(())
+                } else {
+                    Err(format!("{} {}", r.state, r.message).trim().to_string())
+                }
+            }
+        };
+        crate::util::log(c.p, "concordd", &format!("apply failed, files put back, runtime ({fix:?}): {rt:?}"));
+        Ok(Some(match rt {
+            Ok(()) => Undo {
+                message: format!("{base}；已按原设置恢复核心运行"),
+                runtime: "restored",
+                runtime_error: String::new(),
+            },
+            Err(e) => Undo {
+                message: format!("{base}；但核心运行恢复失败：{e}，请重启核心"),
+                runtime: "failed",
+                runtime_error: e,
+            },
+        }))
     }
 }
 
@@ -554,7 +759,8 @@ fn options(c: &Ctx) -> R {
         if !matches!(lv.as_str(), "silent" | "error" | "warning" | "info" | "debug" | "") {
             return Err(bad("bad log level"));
         }
-        if !format!("{v6}{sn}").chars().all(|c| c == '0' || c == '1') {
+        // API-5: SUB_DNS (a settings.ini bool) was ignored when it was neither 0 nor 1
+        if !format!("{v6}{sn}{sd}").chars().all(|c| c == '0' || c == '1') || sd.len() > 1 {
             return Err(bad("bad value"));
         }
         let body = format!(
@@ -562,11 +768,30 @@ fn options(c: &Ctx) -> R {
             if v6.is_empty() { "0" } else { &v6 },
             if sn.is_empty() { "1" } else { &sn }
         );
-        let _ = fs::write(&of, body);
-        if sd == "0" || sd == "1" {
-            let _ = ini_set(&c.p.dir.join("settings.ini"), "SUB_DNS", &sd);
+        // API-5: the same transaction as a=settings (decision: docs/open-questions.md "apply 事务"):
+        // both files snapshotted, the write checked first (d6, NetProxy config.go:169-197), put
+        // back with the runtime when the apply does not keep it, a failed write an error
+        let sp = c.p.dir.join("settings.ini");
+        let sd_line: Vec<(String, String)> =
+            if sd.is_empty() { Vec::new() } else { vec![("SUB_DNS".to_string(), sd.clone())] };
+        let txn = Txn::begin(c, &[of.as_path(), sp.as_path()])?;
+        let sd_changes = sd_line.iter().any(|(k, v)| changes_regen_key(&Ini::load(&sp), k, v));
+        if sd_changes || read_text(&of).as_deref() != Some(body.as_str()) {
+            check_before_save(c, &sp, &sd_line, Some(&body))?;
         }
-        return Ok(ok(&c.apply_json()));
+        let written = crate::util::write_atomic(&of, body.as_bytes(), 0o600).is_ok()
+            && (!sd_changes || ini_set(&sp, "SUB_DNS", &sd).is_ok());
+        if !written {
+            let back = if txn.restore_disk().is_ok() { "，已恢复原设置" } else { "，且恢复原设置失败" };
+            return Err(fail(&format!("写入覆写选项失败{back}"), "500 Internal Server Error"));
+        }
+        let mut a = c.apply_run();
+        let undo = txn.finish(c, &mut a)?;
+        let extra = match undo {
+            Some(u) => format!("\"message\":{},{},{}", json_str(&u.message), u.json(), a.json()),
+            None => a.json(),
+        };
+        return Ok(ok(&extra));
     }
     let o = read_text(&of).unwrap_or_default();
     let g = |k: &str| kv_get(&o, k).unwrap_or_default();
@@ -647,12 +872,12 @@ fn settings(c: &Ctx) -> R {
     // rename). Reason: a value each key accepts on its own can still fail the generation (Root
     // user / per-app conflicts, a cgroup path) or the core, and used to be saved and then fail
     // apply, leaving settings.ini and the running profile apart.
+    // BUG-1 / N-4: what settings.ini holds before this write, put back when the apply of a regen
+    // change does not keep it (below); a file that cannot be read stops the write here
+    let txn = Txn::begin(c, &[sp.as_path()])?;
     if lines.iter().any(|(k, v)| changes_regen_key(&Ini::load(&sp), k, v)) {
-        check_before_save(c, &sp, &lines)?;
+        check_before_save(c, &sp, &lines, None)?;
     }
-    // BUG-1: what settings.ini held before this write, put back when the hot reload of a regen
-    // change is not taken (below)
-    let before = fs::read(&sp).ok();
     let (mut changed, mut regen, mut upd, mut dpi) = (Vec::new(), false, false, false);
     for (k, v) in &lines {
         if let Some(fixed) = def.virtual_value(k) {
@@ -668,7 +893,9 @@ fn settings(c: &Ctx) -> R {
             continue;
         }
         if ini_set(&sp, k, v).is_err() {
-            return Err(fail("写入 settings.ini 失败", "500 Internal Server Error"));
+            // the keys written before this one go back too
+            let back = if txn.restore_disk().is_ok() { "，已恢复原设置" } else { "，且恢复原设置失败" };
+            return Err(fail(&format!("写入 settings.ini 失败{back}"), "500 Internal Server Error"));
         }
         changed.push(k.clone());
         regen |= d.regen;
@@ -677,25 +904,16 @@ fn settings(c: &Ctx) -> R {
     // a key the kite-ebpf listener is made from (regen): the profile is generated and applied, the
     // core closes the old listener and builds the new one (docs/ebpf-config.md §9); schema 6 has
     // no helper rules and no restart keys
-    let applied = if regen { Some(c.apply_json()) } else { None };
-    // BUG-1: an apply that is neither OK nor SAVED (REJECTED: the core took the profile but not its
-    // listeners and the running profile went back; ERROR) leaves the file as it was before this
-    // write, so the next start / boot does not generate the profile the core just refused.
-    // Decision: put settings.ini back to the snapshot and answer with `restored`. NetProxy
-    // reference: host/config.go:326 (apply failed → rollbackConfigApply), config_transaction.go:337-383
-    // (restoreConfigApply → transaction.restore(): the config file on disk back to its old content).
-    // Reason: the file and the running instance go forward or back together there; here the core
-    // was put back but settings.ini kept the new values, so the next `service start` failed with
-    // no fallback.
-    let mut restored = false;
-    if let Some(a) = &applied {
-        if !apply_kept(a) {
-            if restore_settings(&sp, before.as_deref()).is_err() {
-                return Err(fail("热重载未通过，且恢复 settings.ini 失败", "500 Internal Server Error"));
-            }
+    let mut applied = if regen { Some(c.apply_run()) } else { None };
+    // BUG-1 / N-2 / N-3: an apply that did not keep the new settings (REJECTED, ERROR, a timeout
+    // before the core took them) puts settings.ini back, then the running core (Txn::finish). The
+    // decision and its NetProxy reference: docs/open-questions.md "apply 事务".
+    let mut undo = None;
+    if let Some(a) = applied.as_mut() {
+        undo = txn.finish(c, a)?;
+        if undo.is_some() {
             changed.clear();
             upd = false;
-            restored = true;
         }
     }
     if upd {
@@ -709,31 +927,25 @@ fn settings(c: &Ctx) -> R {
     if dpi {
         res = "iptables 数据面已在 r8-fix29 移除，数据面固定为 eBPF（DATAPLANE 设置已忽略）".into();
     }
-    if restored {
-        res = "热重载失败，已恢复原设置（本次修改未保存）".into();
+    if let Some(u) = &undo {
+        res = u.message.clone();
     }
     let mut extra = format!("\"changed\":{},\"message\":{}", json_str(&changed.join(" ")), json_str(&res));
-    if restored {
-        extra.push_str(",\"restored\":true");
+    if let Some(u) = &undo {
+        extra.push(',');
+        extra.push_str(&u.json());
     }
     if let Some(a) = applied {
         extra.push(',');
-        extra.push_str(&a);
+        extra.push_str(&a.json());
     }
     Ok(ok(&extra))
 }
 
-/// BUG-1: whether an apply answer (`apply_json`) left the new settings in force: OK (hot reload
-/// taken) or SAVED (core not running, used at the next start); REJECTED / ERROR / anything else is
-/// not (NetProxy host/config.go:325-326: any apply error rolls the transaction back)
-fn apply_kept(apply: &str) -> bool {
-    let st = apply.split("\"state\":\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("");
-    matches!(st.split_whitespace().next(), Some("OK" | "SAVED"))
-}
-
-/// BUG-1: settings.ini back to what it held before the write (NetProxy config_transaction.go:383
-/// transaction.restore()); a file that was not there is removed again
-fn restore_settings(sp: &Path, before: Option<&[u8]>) -> std::io::Result<()> {
+/// BUG-1: a file back to what it held before the write (NetProxy config_transaction.go:461-476
+/// restoreConfigSnapshot); a file that was not there (N-4: only NotFound, [`snapshot`]) is
+/// removed again
+fn restore_file(sp: &Path, before: Option<&[u8]>) -> std::io::Result<()> {
     match before {
         Some(b) => crate::util::write_atomic(sp, b, 0o600),
         None => match fs::remove_file(sp) {
@@ -751,19 +963,30 @@ fn changes_regen_key(now: &Ini, k: &str, v: &str) -> bool {
 
 /// d6: the candidate settings.ini (run/settings.check.ini, the write applied the way `settings`
 /// applies it) through `service check-settings`
-fn check_before_save(c: &Ctx, sp: &Path, lines: &[(String, String)]) -> Result<(), Response> {
+///
+/// API-5: `options`, the override/options a=options would write (run/options.check, the second
+/// argument), checked with the settings
+fn check_before_save(c: &Ctx, sp: &Path, lines: &[(String, String)], options: Option<&str>) -> Result<(), Response> {
     let def = Def::get();
     let cand = c.p.run.join("settings.check.ini");
+    let ocand = c.p.run.join("options.check");
     let _ = fs::create_dir_all(&c.p.run);
     let text = read_text(sp).unwrap_or_default();
     let written = crate::util::write_atomic(&cand, text.as_bytes(), 0o600).is_ok()
-        && lines.iter().filter(|(k, _)| def.virtual_value(k).is_none()).all(|(k, v)| ini_set(&cand, k, v).is_ok());
+        && lines.iter().filter(|(k, _)| def.virtual_value(k).is_none()).all(|(k, v)| ini_set(&cand, k, v).is_ok())
+        && options.is_none_or(|o| crate::util::write_atomic(&ocand, o.as_bytes(), 0o600).is_ok());
     if !written {
         let _ = fs::remove_file(&cand);
+        let _ = fs::remove_file(&ocand);
         return Err(fail("写入 settings.ini 失败", "500 Internal Server Error"));
     }
-    let o = run_service(c.p, &[std::ffi::OsStr::new("check-settings"), cand.as_os_str()], true, Limit::Apply);
+    let mut args = vec![std::ffi::OsStr::new("check-settings"), cand.as_os_str()];
+    if options.is_some() {
+        args.push(ocand.as_os_str());
+    }
+    let o = run_service(c.p, &args[..], true, Limit::Apply);
     let _ = fs::remove_file(&cand);
+    let _ = fs::remove_file(&ocand);
     let o = in_time(o, "配置检查", Limit::Apply)?;
     let last = tail_lines(o.stdout.trim_end(), 1);
     match last.split_once(' ') {
@@ -1200,16 +1423,68 @@ fn mode(c: &Ctx) -> R {
 mod tests {
     use super::*;
 
+    fn applied(st: &str, timed_out: bool, phase: &str) -> Applied {
+        Applied { state: st.into(), message: "m".into(), timed_out, phase: phase.into() }
+    }
+
     #[test]
     fn settings_apply_kept_only_ok_saved() {
         // BUG-1 (NetProxy host/config.go:325-326: any apply error rolls back)
-        let a = |st: &str| format!("\"apply\":{{\"state\":{},\"message\":\"m\"}}", json_str(st));
-        assert!(apply_kept(&a("OK")));
-        assert!(apply_kept(&a("SAVED")));
-        assert!(!apply_kept(&a("REJECTED")));
-        assert!(!apply_kept(&a("ERROR")));
-        assert!(!apply_kept(&a("")));
-        assert!(!apply_kept("garbage"));
+        assert!(applied("OK", false, "committed").kept());
+        assert!(applied("SAVED", false, "saved").kept());
+        assert!(!applied("REJECTED", false, "untouched").kept());
+        assert!(!applied("ERROR", false, "").kept());
+        assert!(!applied("", false, "").kept());
+        assert_eq!(applied("OK", false, "").json(), "\"apply\":{\"state\":\"OK\",\"message\":\"m\"}");
+    }
+
+    #[test]
+    fn runtime_fix_by_phase_and_core_state() {
+        use RuntimeFix::*;
+        // kept: nothing to undo
+        assert_eq!(runtime_fix(true, false, "committed", true, true), None);
+        // N-3: timed out after the core took it (phase read, not guessed): the new settings stay
+        assert_eq!(runtime_fix(false, true, "committed", true, true), None);
+        assert_eq!(runtime_fix(false, true, "saved", false, false), None);
+        // N-3: timed out while generating: the core was never touched
+        assert_eq!(runtime_fix(false, true, "prepared", true, true), Some(Unchanged));
+        // N-3: timed out after the PUT, core still up: state unknown, the old settings applied again
+        assert_eq!(runtime_fix(false, true, "reload", true, true), Some(Reapply));
+        // N-3: timed out half way through a restart: the core is down, started on the old settings
+        assert_eq!(runtime_fix(false, true, "affected", true, false), Some(Start));
+        // N-2: refused, or put back with its listeners running: nothing to do for the core
+        assert_eq!(runtime_fix(false, false, "untouched", true, true), Some(Unchanged));
+        // N-2: put-back not taken: the old settings applied again
+        assert_eq!(runtime_fix(false, false, "affected", true, true), Some(Reapply));
+        // N-2: stopped after the put-back failed its listeners too / restart failed: started again
+        assert_eq!(runtime_fix(false, false, "affected", true, false), Some(Start));
+        // not running before: the files only (NetProxy journal.WasRunning)
+        assert_eq!(runtime_fix(false, false, "affected", false, false), Some(Unchanged));
+        assert_eq!(runtime_fix(false, true, "reload", false, true), Some(Unchanged));
+    }
+
+    #[test]
+    fn snapshot_only_not_found_is_no_file() {
+        // N-4: NetProxy config_transaction.go:169-176 (os.IsNotExist only)
+        let d = std::env::temp_dir().join(format!("concordd-n4-{}", std::process::id()));
+        let _ = fs::create_dir_all(d.join("dir"));
+        fs::write(d.join("f"), b"A=1\n").unwrap();
+        assert_eq!(snapshot(&d.join("f")).unwrap(), Some(b"A=1\n".to_vec()));
+        assert_eq!(snapshot(&d.join("missing")).unwrap(), None);
+        // a read error that is not NotFound (here EISDIR) is an error, not "no file": the write
+        // is refused and nothing would be deleted on restore
+        assert!(snapshot(&d.join("dir")).is_err());
+        assert!(d.join("dir").is_dir());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn undo_answer_keys() {
+        // N-5: the panel reads restored (files put back) and runtime (the core) apart
+        let u = Undo { message: "x".into(), runtime: "failed", runtime_error: "e".into() };
+        assert_eq!(u.json(), "\"restored\":true,\"runtime\":\"failed\",\"runtime_error\":\"e\"");
+        let u = Undo { message: "x".into(), runtime: "unchanged", runtime_error: String::new() };
+        assert_eq!(u.json(), "\"restored\":true,\"runtime\":\"unchanged\"");
     }
 
     #[test]
@@ -1222,12 +1497,12 @@ mod tests {
         fs::write(&sp, &old).unwrap();
         ini_set(&sp, "EBPF_LOCAL_DATA_PLANE", "cgroup").unwrap();
         assert_ne!(fs::read(&sp).unwrap(), old);
-        restore_settings(&sp, Some(&old)).unwrap();
+        restore_file(&sp, Some(&old)).unwrap();
         assert_eq!(fs::read(&sp).unwrap(), old);
         // no file before the write: none after the restore
-        restore_settings(&sp, None).unwrap();
+        restore_file(&sp, None).unwrap();
         assert!(!sp.exists());
-        restore_settings(&sp, None).unwrap();
+        restore_file(&sp, None).unwrap();
         let _ = fs::remove_dir_all(&d);
     }
 

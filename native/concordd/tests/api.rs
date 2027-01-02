@@ -625,6 +625,36 @@ esac
                 format!("settings: {kv}: {}", cl.replace('\n', " | ")),
             );
         }
+        // N-2 (NetProxy config_transaction.go:361-400 restoreConfigApply: the disk, then the
+        // runtime): the core ran, the put-back was not taken (phase affected): settings.ini goes
+        // back and the restored settings are applied again
+        let ini_n2 = read(&ini);
+        write(&calls, "");
+        write(t.join("apply.reject.once"), "");
+        write(t.join("apply.phase"), "affected\n");
+        a.post(&mut c, "settings-apply-reapply", &q("a=settings"), "FAKE6_PREFER=ipv4");
+        rm(t.join("apply.phase"));
+        c.check(
+            read(&ini) == ini_n2,
+            "settings: N-2 settings.ini restored",
+            "settings: N-2 settings.ini kept the write",
+        );
+        c.check(
+            read(&calls).matches("service apply").count() == 2,
+            "settings: N-2 the restored settings applied again (runtime restored)",
+            read(&calls),
+        );
+        // refused, core untouched (phase untouched): the file only, no second apply
+        write(&calls, "");
+        write(t.join("apply.reject.once"), "");
+        write(t.join("apply.phase"), "untouched\n");
+        a.post(&mut c, "settings-apply-untouched", &q("a=settings"), "FAKE6_PREFER=ipv4");
+        rm(t.join("apply.phase"));
+        c.check(
+            read(&ini) == ini_n2 && read(&calls).matches("service apply").count() == 1,
+            "settings: N-2 untouched core: file restored, not applied again",
+            read(&calls),
+        );
     }
     drop(fake);
     rm(t.join("core.running"));
@@ -644,6 +674,41 @@ esac
         format!("options: {opts}"),
     );
     a.get(&mut c, "options-after", &q("a=options"));
+    if daemon {
+        // API-5: a=options is one transaction with a=settings: SUB_DNS validated, the write
+        // checked first (d6), both files put back when the apply does not keep it
+        let (opts0, ini0) = (read(d.join("override/options")), read(&ini));
+        a.post(&mut c, "options-bad-subdns", &q("a=options"), "LOG_LEVEL=info\nIPV6=0\nSNIFFER=1\nSUB_DNS=2");
+        write(&calls, "");
+        write(t.join("check.fail"), "");
+        a.post(&mut c, "options-check-fail", &q("a=options"), "LOG_LEVEL=warning\nIPV6=0\nSNIFFER=1");
+        let _ = std::fs::remove_file(t.join("check.fail"));
+        c.check(
+            read(d.join("override/options")) == opts0 && !has(&calls, "service apply"),
+            "options: API-5 failed check writes and applies nothing",
+            read(&calls),
+        );
+        c.has(
+            &calls,
+            "service check-settings .*settings.check.ini .*options.check",
+            "options: API-5 checked with the candidate",
+        );
+        write(&calls, "");
+        write(t.join("apply.reject"), "");
+        let sd = if has(&ini, "^SUB_DNS=\"1\"$") { "0" } else { "1" };
+        a.post(
+            &mut c,
+            "options-apply-rejected",
+            &q("a=options"),
+            &format!("LOG_LEVEL=warning\nIPV6=1\nSNIFFER=1\nSUB_DNS={sd}"),
+        );
+        let _ = std::fs::remove_file(t.join("apply.reject"));
+        c.check(
+            read(d.join("override/options")) == opts0 && read(&ini) == ini0,
+            "options: API-5 rejected apply restores options and settings.ini",
+            format!("options: {}", read(d.join("override/options"))),
+        );
+    }
 
     // profiles (concordd's profile module does the work)
     a.post(&mut c, "profile-select-missing", &q("a=profile_select&id=zz"), "");
