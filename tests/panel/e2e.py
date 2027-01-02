@@ -907,6 +907,13 @@ def main():
         page.locator(".mode-card .seg", has_text="全局").click()
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PATCH" and (c.get("b") or {}).get("mode") == "direct")), "mode: the policy keeps the core direct while global is chosen (PATCH direct)")
         check(wait_for(lambda: page.locator(".mode-card .mode-note", has_text="Wi-Fi 自动切换").locator("text=/家里.*全局/").count() > 0, 15), "mode: card names the Wi-Fi policy as the source of direct (F2-5)")
+        # r14 A1-1: the POST saved the default mode only; the answer's actualMode (direct) is said
+        check(banner("已把默认模式设为「全局」"), "mode: a choice the Wi-Fi policy keeps direct is said to be the default mode only (A1-1)")
+        # r14 A1-1: a click on the highlighted 直连 is no change: the saved default mode stays 全局
+        check(wait_for(lambda: page.locator(".mode-card .seg.on", has_text="直连").count() > 0, 15), "mode: the core's direct is highlighted")
+        page.locator(".mode-card .seg", has_text="直连").click()
+        page.wait_for_timeout(1500)
+        check('"saved":"global"' in read(mode_file).replace(" ", ""), "mode: clicking the highlighted 直连 does not save direct as the default mode (A1-1)")
         shot("02d-mode-wifi-policy")
         with open(mode_file, "w") as f:
             json.dump({"saved": "global", "policyDirect": False, "wifi": True, "ssid": "Cafe", "note": "", "genDirect": False}, f, ensure_ascii=False)

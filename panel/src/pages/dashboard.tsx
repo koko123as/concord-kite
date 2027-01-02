@@ -264,10 +264,21 @@ function ModeCard() {
   const mode = cur || 'rule';
   const note = modeSource(mode, useStore((s) => s.status?.wifiPolicy));
   const change = async (m: string) => {
+    // A1-1: a click on the highlighted mode is no change (Segmented fires on it too): it would
+    // save that mode as the default one (a=mode POST saves the default, NetProxy
+    // host/mode.go::ApplyMode), e.g. 直连 shown while the Wi-Fi policy keeps the core direct
+    if (m === mode) return;
     const prev = mode;
     setCoreModeLocal(m);
     try {
-      await setMode(m);
+      const r = await setMode(m);
+      // A1-1: the POST saves the default mode; the core is brought to the actual one, which the
+      // Wi-Fi policy keeps direct on a network it bypasses (mode.rs actual_for; NetProxy
+      // ApplyMode answers the runtime_mode beside the saved mode). Say so instead of letting the
+      // highlight jump back to 直连 with no word.
+      const actual = r?.actualMode || '';
+      if (actual && actual !== m) toast(`已把默认模式设为「${MODE_NAMES[m] || m}」；当前网络由 Wi-Fi 自动切换保持「${MODE_NAMES[actual] || actual}」，离开后生效`, 'info');
+      else toast('出站模式已切换', 'success');
     } catch (e) {
       setCoreModeLocal(prev);
       toast(`切换出站模式失败：${e instanceof Error ? e.message : String(e)}`, 'error');

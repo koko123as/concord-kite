@@ -550,4 +550,14 @@ export const ebpfDiagnostics = async () => {
 /** Switch the outbound mode through concordd (contract §12.3): concordd holds the state lock,
  *  regenerates and reloads when the effective inbound DNS changes (direct ⇒ dns-mode off),
  *  otherwise PATCHes the core and reads GET /configs back. The panel no longer PATCHes /configs. */
-export const setCoreMode = (mode: string) => post('mode', { mode });
+export const setCoreMode = (mode: string) => post<ModeAnswer>('mode', { mode });
+
+/** a=mode (api.rs mode): the saved default mode, the mode the core is brought to (the Wi-Fi policy
+ *  keeps it direct on a network it bypasses: mode.rs actual_for) and, for GET, the core's own
+ *  (GET /configs; '' while the core is stopped). As NetProxy service.ModeState (mode /
+ *  runtime_mode). */
+export interface ModeAnswer extends OkResult {
+  defaultMode?: string;
+  actualMode?: string;
+  coreMode?: string;
+}
