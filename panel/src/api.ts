@@ -319,18 +319,45 @@ export async function upgradeModule(onStep?: (step: string) => void, waitMs = UP
   throw new ApiError(j.message || '模块升级失败', 500);
 }
 
-/** Checks a password without touching the stored one. */
+/** A1-8: the page was opened from somewhere that is not the module's panel port */
+export const NOT_PANEL_TEXT = `这里不是模块面板的地址（${typeof location === 'undefined' ? '' : location.host}，可能是核心自带的 external-ui），请打开 http://127.0.0.1:9091/（settings.ini 的 WEB_PORT），或在 root 终端运行 concordd service panel`;
+
+/**
+ * Checks a password without touching the stored one: true when it is right, false when the
+ * module answers 401 (the password is wrong). A1-9: any other failure is not a wrong password and
+ * is thrown with what the module said (403 Host / Origin, 503 busy, 500), as NetProxy tells
+ * api.unauthorized apart from the rest (manager HostAccessViewModel.kt:85 UNAUTHORIZED only for
+ * that code, UiText.kt maps the others to their own words).
+ */
 export async function tryToken(t: string): Promise<boolean> {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 20000);
+  let r: Response;
   try {
-    const r = await fetch('/cgi-bin/api?a=status', { headers: { 'X-Token': t }, cache: 'no-store', signal: ac.signal });
-    return r.ok;
+    r = await fetch('/cgi-bin/api?a=status', { headers: { 'X-Token': t }, cache: 'no-store', signal: ac.signal });
   } catch {
     throw new ApiError(`无法连接模块后台（${location.host}）`, 0);
   } finally {
     clearTimeout(timer);
   }
+  if (r.ok) return true;
+  let error = '';
+  try {
+    const j = await r.json();
+    if (j && typeof j.error === 'string') error = j.error.trim();
+  } catch {
+    /* not json */
+  }
+  // A1-8: every concordd failure carries `error` (api.rs fail); an answer without it comes from
+  // something else on this port, e.g. the core's controller serving this same page as its
+  // external-ui (127.0.0.1:9090/ui/, gen.rs external-ui), which does not take X-Token
+  if (!error && (r.status === 401 || r.status === 404)) throw new ApiError(NOT_PANEL_TEXT, r.status);
+  if (r.status === 401) return false;
+  // concordd api.rs gate: `bad host` / `bad origin` (NetProxy httpapi/server.go:249, 299:
+  // 此网页不能访问管理接口 / 管理接口 Host 无效)
+  if (r.status === 403) throw new ApiError(`此地址不能访问模块面板（${location.host}），请用 http://127.0.0.1:端口/ 或 http://localhost:端口/ 打开`, 403, error);
+  if (r.status === 503) throw new ApiError(error || '模块后台忙，请稍后重试', 503);
+  throw new ApiError(error || `请求失败（HTTP ${r.status}）`, r.status);
 }
 
 // ---------------------------------------------------------------- shapes (api.rs)
@@ -582,4 +609,14 @@ export const ebpfDiagnostics = async () => {
 /** Switch the outbound mode through concordd (contract §12.3): concordd holds the state lock,
  *  regenerates and reloads when the effective inbound DNS changes (direct ⇒ dns-mode off),
  *  otherwise PATCHes the core and reads GET /configs back. The panel no longer PATCHes /configs. */
-export const setCoreMode = (mode: string) => post('mode', { mode });
+export const setCoreMode = (mode: string) => post<ModeAnswer>('mode', { mode });
+
+/** a=mode (api.rs mode): the saved default mode, the mode the core is brought to (the Wi-Fi policy
+ *  keeps it direct on a network it bypasses: mode.rs actual_for) and, for GET, the core's own
+ *  (GET /configs; '' while the core is stopped). As NetProxy service.ModeState (mode /
+ *  runtime_mode). */
+export interface ModeAnswer extends OkResult {
+  defaultMode?: string;
+  actualMode?: string;
+  coreMode?: string;
+}

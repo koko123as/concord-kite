@@ -16,7 +16,7 @@ import {
 } from '../data';
 import { bytes, bytesParts, daysLeft, speedParts } from '../fmt';
 import { go, switchTab } from '../router';
-import { run, runOr, toast, usePending, useStore } from '../store';
+import { getState, run, runOr, toast, usePending, useStore } from '../store';
 import { Icon } from '../ui/icons';
 import { GroupIcon } from '../ui/groupicon';
 import { Card, Chip, IconButton, InfoHeader, Page, Progress, Segmented, Spinner } from '../ui/kit';
@@ -74,9 +74,14 @@ export function errorTitle(lastError: string, running: boolean, unreachable = fa
 /** The status badge of a core that is not running (N-5): 已停止 when an apply / rollback / reload
  * or a forced kill stopped it (the files are restored, the runtime is what is down), 启动失败 for
  * any other error, 未运行 without one */
-export function stoppedBadge(lastError: string | undefined | null): '已停止' | '启动失败' | '未运行' {
+export function stoppedBadge(lastError: string | undefined | null): '已停止' | '启动失败' | '异常退出' | '未运行' {
   if (!lastError) return '未运行';
-  return stopCause(lastError) || forcedKill(lastError) ? '已停止' : '启动失败';
+  if (stopCause(lastError) || forcedKill(lastError)) return '已停止';
+  // r14 A1-5: a running core that exited by itself (supervisor.rs on_exit 「核心意外退出（状态 N）…」)
+  // did not fail to start; NetProxy calls that state failed / 服务异常 (service/control.go:131-136
+  // 「sing-box 进程已退出」, dashboard_service_failed), not 服务启动失败
+  if (/核心意外退出/.test(lastError)) return '异常退出';
+  return '启动失败';
 }
 
 /** A soft 8-lobed cookie, the shape FlClash's start button takes while running. */
@@ -94,6 +99,8 @@ const BLOB = cookiePath(48, 5, 0.12);
 
 /** the module actions that start / stop the core (one at a time) */
 const CORE_OPS = ['正在启动', '正在停止', '正在重启核心'];
+/** A1-6: the busy marker of an outbound mode switch (store.ts run / runOr) */
+const MODE_OP = '正在切换模式';
 
 function StatusCard() {
   const st = useStore((s) => s.status);
@@ -103,7 +110,9 @@ function StatusCard() {
   const failed = !running && !!st?.lastError;
   const coreBusy = pending.some((p) => CORE_OPS.includes(p));
   const toggle = async () => {
-    if (coreBusy) return;
+    // A1-11: the store's pending list, not the render's coreBusy: a second click in the same frame
+    // (before the disabled button re-renders) would POST core again and come back 409 as 启动失败
+    if (getState().pending.some((p) => CORE_OPS.includes(p))) return;
     const op = running ? 'stop' : 'start';
     setOpErr('');
     const r = await runOr(op === 'start' ? '正在启动' : '正在停止', () => post('core', { op }), runLimitFor('core', { op }));
@@ -263,23 +272,44 @@ function ModeCard() {
   const { mode: cur, error } = useMode();
   const mode = cur || 'rule';
   const note = modeSource(mode, useStore((s) => s.status?.wifiPolicy));
+  const pending = usePending();
   const change = async (m: string) => {
+    // A1-1: a click on the highlighted mode is no change (Segmented fires on it too): it would
+    // save that mode as the default one (a=mode POST saves the default, NetProxy
+    // host/mode.go::ApplyMode), e.g. 直连 shown while the Wi-Fi policy keeps the core direct
+    if (m === mode) return;
+    // A1-7: also while the core is stopped, as NetProxy (CatalogDashboardContent.kt:229 enables the
+    // mode whatever the service state; host/mode.go ApplyMode saves it and returns when the core
+    // is not running; concordd a=mode answers how:"saved")
+    // A1-6: one switch at a time, not while the core starts / stops (the daemon's state lock
+    // would answer the second one 409 after 20 s and put the highlight back to a stale value)
+    if (getState().pending.some((p) => p === MODE_OP || CORE_OPS.includes(p))) return;
     const prev = mode;
     setCoreModeLocal(m);
-    try {
-      await setMode(m);
-    } catch (e) {
+    const res = await runOr(MODE_OP, () => setMode(m), runLimitFor('mode', { mode: m }, true, 1));
+    if (res.ok) {
+      const r = res.value;
+      // A1-1: the POST saves the default mode; the core is brought to the actual one, which the
+      // Wi-Fi policy keeps direct on a network it bypasses (mode.rs actual_for; NetProxy
+      // ApplyMode answers the runtime_mode beside the saved mode). Say so instead of letting the
+      // highlight jump back to 直连 with no word.
+      const actual = r?.actualMode || '';
+      if (actual && actual !== m) toast(`已把默认模式设为「${MODE_NAMES[m] || m}」；当前网络由 Wi-Fi 自动切换保持「${MODE_NAMES[actual] || actual}」，离开后生效`, 'info');
+      else toast('出站模式已切换', 'success');
+    } else {
       setCoreModeLocal(prev);
-      toast(`切换出站模式失败：${e instanceof Error ? e.message : String(e)}`, 'error');
+      toast(`切换出站模式失败：${res.error}`, 'error');
     }
-    refreshMode();
+    await refreshMode();
   };
+  const busy = pending.includes(MODE_OP);
+  const locked = busy || pending.some((p) => CORE_OPS.includes(p));
   return (
     <Card class="mode-card span2">
-      <InfoHeader icon="outbound" title="出站模式" />
+      <InfoHeader icon="outbound" title="出站模式" badge={busy ? <Spinner size={18} /> : undefined} />
       <Segmented
         stacked
-        disabled={!running}
+        disabled={locked}
         value={mode}
         onChange={change}
         options={[

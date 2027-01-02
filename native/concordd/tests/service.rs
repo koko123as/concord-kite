@@ -314,8 +314,17 @@ fn service() {
         "no report file",
     );
     s.case("service restart", |s| s.svc(&["restart"]));
+    // r14 A1-5: a reload the core refused left its error while the core kept running; the user's
+    // stop that succeeds clears it (NetProxy host/lifecycle.go:305 StopService writes state
+    // stopped with error ""), so the panel does not badge the stopped core 启动失败
+    write(d.join("run/last_error"), "监听器没有启动：listener kite-ebpf is not started: e2e\n");
     s.case("service stop", |s| s.svc(&["stop"]));
     c.check(!s.core_up(), "stop: core gone", "core still running");
+    c.check(
+        !d.join("run/last_error").exists(),
+        "stop: a successful stop clears run/last_error (A1-5)",
+        format!("last_error {:?}", read(d.join("run/last_error"))),
+    );
     s.case("service stop (stopped)", |s| s.svc(&["stop"]));
     let prof = d.join("profile.yaml");
     let keep = std::fs::read(&prof).unwrap();

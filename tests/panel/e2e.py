@@ -181,6 +181,23 @@ def main():
         page.fill("input[name=token]", "wrong-token")
         page.get_by_role("button", name="登录").click()
         check(page.locator(".field-hint", has_text="密码不对").first.is_visible() or page.wait_for_selector("text=密码不对", timeout=5000) is not None, "login: wrong password refused")
+        # r14 A1-9: only a 401 is a wrong password; a 403 (Host) / 503 (busy) says what it is
+        # r14 A1-8: the core's controller (external-ui) answers 401 without concordd's `error`
+        for code, body, want in [(403, '{"ok":false,"error":"bad host"}', "此地址不能访问模块面板"), (503, '{"ok":false,"error":"忙，请稍后重试"}', "忙，请稍后重试"), (401, '{"message":"Unauthorized"}', "这里不是模块面板的地址")]:
+            handler = lambda route, code=code, body=body: route.fulfill(status=code, content_type="application/json", body=body)
+            page.route("**/cgi-bin/api?a=status", handler)
+            page.get_by_role("button", name="登录").click()
+            check(wait_for(lambda: page.locator(".field-hint", has_text=want).count() > 0) and page.locator(".field-hint", has_text="密码不对").count() == 0, f"login: HTTP {code} is not 密码不对 (A1-9)")
+            page.unroute("**/cgi-bin/api?a=status", handler)
+        # r14 A1-4: a stale stored password goes to the login page without showing the dashboard
+        page.evaluate("localStorage.setItem('concord/token', 'stale-token')")
+        page.goto(BASE)
+        shell_seen = False
+        t_end = time.time() + 3
+        while time.time() < t_end:
+            shell_seen = shell_seen or page.locator(".bar-title").count() > 0
+            page.wait_for_timeout(50)
+        check(not shell_seen and page.locator("input[name=token]").count() > 0, "login: a stale stored password opens the login page, no dashboard flash (A1-4)")
         page.fill("input[name=token]", TOKEN)
         page.get_by_role("button", name="登录").click()
         check(page.wait_for_selector(".bar-title >> text=仪表盘", timeout=8000) is not None, "login: right password opens the dashboard")
@@ -216,6 +233,18 @@ def main():
         check(wait_for(lambda: '"saved":"global"' in read(os.path.join(DATA, "run/mode.json")).replace(" ", "")), "mode: default mode saved by concordd (run/mode.json)")
         page.locator(".seg", has_text="规则").click()
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PATCH" and (c.get("b") or {}).get("mode") == "rule")), "mode: back to rule")
+        # r14 A1-6: a second choice while a switch runs is not sent (it would wait on the state lock
+        # and come back 409): two clicks in the same tick make one switch
+        idle()
+        n_direct = sum(1 for l in read(CTL_CALLS).splitlines() if '"PATCH"' in l and '"mode":"direct"' in l.replace(" ", ""))
+        page.evaluate("() => { const s = [...document.querySelectorAll('.mode-card .seg')]; s.find((e) => e.textContent.includes('全局')).click(); s.find((e) => e.textContent.includes('直连')).click(); }")
+        check(wait_for(lambda: '"saved":"global"' in read(os.path.join(DATA, "run/mode.json")).replace(" ", "")), "mode: the first of two quick choices is switched (A1-6)")
+        idle()
+        page.wait_for_timeout(1000)
+        check(sum(1 for l in read(CTL_CALLS).splitlines() if '"PATCH"' in l and '"mode":"direct"' in l.replace(" ", "")) == n_direct and '"saved":"global"' in read(os.path.join(DATA, "run/mode.json")).replace(" ", ""), "mode: the second choice during a switch is not sent (A1-6)")
+        page.locator(".mode-card .seg", has_text="规则").click()
+        check(wait_for(lambda: '"saved":"rule"' in read(os.path.join(DATA, "run/mode.json")).replace(" ", "")), "mode: back to rule (A1-6)")
+        idle()
 
         # (the strict CN direct / global-mode checks went with cngate.rs and status cnDirect in b3:
         # kite-cn is a plain bypass rule set of each path, MIGRATION.md; its switches are below)
@@ -842,12 +871,35 @@ def main():
         # the pause button meanwhile
         tab("仪表盘")
         n = read(CALLS).count("service stop")
+        # r14 A1-5: an error a running core was left with (a refused reload) is gone after the stop
+        with open(os.path.join(DATA, "run/last_error"), "w", encoding="utf-8") as f:
+            f.write("监听器没有启动：listener kite-ebpf is not started: e2e\n")
         page.locator(".power").click()
         check(banner("已停止", 15000), "hung: pause works while a diagnosis hangs")
         check(read(CALLS).count("service stop") > n, "hung: service stop really ran")
         check(wait_for(lambda: page.locator(".status-card >> text=未运行").count() > 0), "hung: status refreshed from the module")
-        page.locator(".power").click()
+        check(not os.path.exists(os.path.join(DATA, "run/last_error")) and page.locator(".status-card .chip", has_text="启动失败").count() == 0, "stop: a user's stop is not badged 启动失败, last_error cleared (A1-5)")
+        with open(os.path.join(DATA, "run/last_error"), "w", encoding="utf-8") as f:
+            f.write("核心意外退出（状态 1），未自动重启；请查看核心日志后重新启动\n")
+        check(wait_for(lambda: page.locator(".status-card .chip", has_text="异常退出").count() > 0, 15), "status: a core that exited by itself is badged 异常退出, not 启动失败 (A1-5)")
+        os.remove(os.path.join(DATA, "run/last_error"))
+        check(wait_for(lambda: page.locator(".status-card >> text=未运行").count() > 0, 15), "status: 未运行 again")
+        # r14 A1-7: a stopped core shows the saved default mode, and it can be chosen (saved only)
+        n_global = sum(1 for l in read(CTL_CALLS).splitlines() if '"PATCH"' in l and '"mode":"global"' in l.replace(" ", ""))
+        page.locator(".mode-card .seg", has_text="全局").click()
+        check(wait_for(lambda: '"saved":"global"' in read(os.path.join(DATA, "run/mode.json")).replace(" ", "")), "mode: chosen while the core is stopped, saved as the default mode (A1-7)")
+        idle()
+        check(wait_for(lambda: page.locator(".mode-card .seg.on", has_text="全局").count() > 0), "mode: a stopped core highlights the saved default mode (A1-7)")
+        check(sum(1 for l in read(CTL_CALLS).splitlines() if '"PATCH"' in l and '"mode":"global"' in l.replace(" ", "")) == n_global, "mode: no core PATCH while stopped (A1-7)")
+        page.locator(".mode-card .seg", has_text="规则").click()
+        check(wait_for(lambda: '"saved":"rule"' in read(os.path.join(DATA, "run/mode.json")).replace(" ", "")), "mode: back to rule while stopped (A1-7)")
+        idle()
+        # r14 A1-11: a double click in one frame starts the core once
+        n_start = read(CALLS).count("service start")
+        page.evaluate("() => { const b = document.querySelector('.power'); b.click(); b.click(); }")
         check(banner("已启动", 15000), "hung: start works while a diagnosis hangs")
+        idle()
+        check(read(CALLS).count("service start") == n_start + 1 and page.locator(".op-error", has_text="启动失败").count() == 0, "power: a double click in one frame sends one start (A1-11)")
         # the diagnosis ends at its limit with an error and a retry
         open_tool("诊断")
         check(wait_for(lambda: page.locator(".op-error", has_text="诊断超时").count() > 0, 40), "hung: diagnosis times out with an error")
@@ -912,6 +964,13 @@ def main():
         page.locator(".mode-card .seg", has_text="全局").click()
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PATCH" and (c.get("b") or {}).get("mode") == "direct")), "mode: the policy keeps the core direct while global is chosen (PATCH direct)")
         check(wait_for(lambda: page.locator(".mode-card .mode-note", has_text="Wi-Fi 自动切换").locator("text=/家里.*全局/").count() > 0, 15), "mode: card names the Wi-Fi policy as the source of direct (F2-5)")
+        # r14 A1-1: the POST saved the default mode only; the answer's actualMode (direct) is said
+        check(banner("已把默认模式设为「全局」"), "mode: a choice the Wi-Fi policy keeps direct is said to be the default mode only (A1-1)")
+        # r14 A1-1: a click on the highlighted 直连 is no change: the saved default mode stays 全局
+        check(wait_for(lambda: page.locator(".mode-card .seg.on", has_text="直连").count() > 0, 15), "mode: the core's direct is highlighted")
+        page.locator(".mode-card .seg", has_text="直连").click()
+        page.wait_for_timeout(1500)
+        check('"saved":"global"' in read(mode_file).replace(" ", ""), "mode: clicking the highlighted 直连 does not save direct as the default mode (A1-1)")
         shot("02d-mode-wifi-policy")
         with open(mode_file, "w") as f:
             json.dump({"saved": "global", "policyDirect": False, "wifi": True, "ssid": "Cafe", "note": "", "genDirect": False}, f, ensure_ascii=False)
