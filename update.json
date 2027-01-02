@@ -1,6 +1,6 @@
 {
-  "version": "v0.1.4",
-  "versionCode": 1002,
-  "zipUrl": "https://github.com/koko123as/concord-kite/releases/download/r12/concord_tproxy-r12.zip",
-  "changelog": "https://raw.githubusercontent.com/koko123as/concord-kite/r12/CHANGELOG.md"
+  "version": "v0.1.5",
+  "versionCode": 1003,
+  "zipUrl": "https://github.com/koko123as/concord-kite/releases/download/r13/concord_tproxy-r13.zip",
+  "changelog": "https://raw.githubusercontent.com/koko123as/concord-kite/r13/CHANGELOG.md"
 }

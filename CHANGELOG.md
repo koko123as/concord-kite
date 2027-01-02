@@ -1,6 +1,8 @@
 # Changelog
 
-## 未发布
+## r13（2027-01-03）
+
+> 模块版本 v0.1.5（versionCode 1003）。本版经 CI 验证（含 build 与模拟器集成测试），尚未真机验证；真机点按清单见 `docs/device-check.md`。
 
 - 修复（DP-1）：Android/Linux 上切网（Wi-Fi ↔ 移动数据、换 Wi-Fi、飞行模式）后核心从不重置网络：旧连接不关、DNS 缓存不清、
   QUIC 类节点会话不重置，eBPF 入站的 `interface_updated`（generation、UDP NAT purge、reply socket、cgroup reset）和
