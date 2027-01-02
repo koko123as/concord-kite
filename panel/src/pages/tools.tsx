@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart, upgradeApplied, upgradeModule, upgradeProgress, type UpgradeJob, UPGRADE_STEPS, UPGRADE_WAIT_MS } from '../api';
 import { refreshStatus, useRunning } from '../data';
 import { back, go } from '../router';
-import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
+import { getState, run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
 import { saveOptions, useOptions, useSettings } from '../settings';
 import { Button, confirmDialog, Empty, inputDialog, ListItem, optionsSheet, Page, Section, Segmented, Spinner, SwitchItem } from '../ui/kit';
 import { MODE_NAMES } from './dashboard';
@@ -579,24 +579,32 @@ function DiagPage() {
 }
 
 // ---------------------------------------------------------------- eBPF capability diagnosis
+// r14 A3-6 / A3-7: the report and its error kept at module level (as keptDiag), so leaving the
+// page while it runs keeps the result, and coming back while it runs waits for it instead of
+// starting a second run (which the daemon refuses with 409). A new run clears the old report:
+// its error or its report replaces it, as NetProxy's InboundViewModel.diagnose (manager shared
+// feature/inbound/presentation/InboundViewModel.kt:252-263: one run at a time, its output, the
+// error included, replaces the diagnostic).
+const keptEbpf: Kept<string> = { value: null, error: '' };
+const EBPF_LABEL = '正在检测 eBPF';
+const probeEbpf = () => keep(keptEbpf, EBPF_LABEL, () => ebpfDiagnostics(), runLimitFor('ebpf_diag', {}, false));
+
 function EbpfProbePage() {
-  const [text, setText] = useState('');
-  const [err, setErr] = useState('');
-  const running = usePending().includes('正在检测 eBPF');
-  const probe = async () => {
-    setErr('');
-    const v = await runOr('正在检测 eBPF', () => ebpfDiagnostics(), runLimitFor('ebpf_diag', {}, false));
-    if (v.ok) setText(v.value);
-    else setErr(v.error);
+  useKept();
+  const text = keptEbpf.value || '';
+  const err = keptEbpf.error;
+  const running = usePending().includes(EBPF_LABEL);
+  const probe = () => {
+    if (getState().pending.includes(EBPF_LABEL)) return;
+    keptEbpf.value = null;
+    probeEbpf();
   };
   useEffect(() => {
     probe();
   }, []);
   return (
-    <Page title="eBPF 诊断" sub actions={[{ icon: 'sync', label: '重新检测', onClick: () => !running && probe() }]}>
-      <Section footer={EBPF_PRECHECK_NOTE}>
-        {running && !text && <ListItem title="正在检测…" trailing={<Spinner size={22} />} />}
-      </Section>
+    <Page title="eBPF 诊断" sub actions={[{ icon: 'sync', label: '重新检测', onClick: probe }]}>
+      <Section footer={EBPF_PRECHECK_NOTE}>{running && <ListItem title="正在检测…" trailing={<Spinner size={22} />} />}</Section>
       {err && !running && (
         <div class="op-error gap-top" role="alert">
           <span>eBPF 诊断失败：{err}</span>
@@ -605,7 +613,7 @@ function EbpfProbePage() {
           </button>
         </div>
       )}
-      {text && <pre class="mono diag-text">{text}</pre>}
+      {text && !running && <pre class="mono diag-text">{text}</pre>}
     </Page>
   );
 }
@@ -613,13 +621,29 @@ function EbpfProbePage() {
 function ModuleLogsPage() {
   const [f, setF] = useState<'service' | 'core' | 'web'>('service');
   const [text, setText] = useState<string | null>(null);
+  // r14 A3-8: only the newest read may show its answer (a slow answer for the tab before, or from
+  // before a refresh, is dropped), as NetProxy's LogsViewModel (manager shared
+  // feature/logs/presentation/LogsViewModel.kt:28-52: a revision per read, an older revision's
+  // result is discarded)
+  const rev = useRef(0);
   const load = () => {
+    const r = ++rev.current;
     setText(null);
     getText('logs', { f, n: 500 })
-      .then(setText)
-      .catch((e) => (setText(''), toast(e.message, 'error')));
+      .then((t) => r === rev.current && setText(t))
+      .catch((e) => {
+        if (r !== rev.current) return;
+        setText('');
+        toast(e.message, 'error');
+      });
   };
   useEffect(load, [f]);
+  useEffect(
+    () => () => {
+      rev.current++;
+    },
+    [],
+  );
   return (
     <Page title="模块日志" sub actions={[{ icon: 'sync', label: '刷新', onClick: load }]}>
       <Segmented
