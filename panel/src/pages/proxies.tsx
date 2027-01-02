@@ -283,10 +283,24 @@ export function Providers() {
   const running = useRunning();
   const [list, setList] = useState<ProxyProvider[] | null>(null);
   const [busy, setBusy] = useState('');
+  // r14 A5R-13: a failed read is an error with 重试, not 暂无数据 (NetProxy PolicyScreen.kt:188-194:
+  // nodes_read_failed + onRetry when stale; the empty text only for a read that found nothing)
+  const [err, setErr] = useState('');
   const load = () =>
     getProxyProviders()
-      .then((r) => setList(Object.values(r.providers || {}).filter((p) => p.vehicleType !== 'Compatible')))
-      .catch((e) => (setList([]), toast(e.message, 'error')));
+      .then((r) => {
+        setList(Object.values(r.providers || {}).filter((p) => p.vehicleType !== 'Compatible'));
+        setErr('');
+      })
+      .catch((e) => {
+        setErr(e instanceof Error ? e.message : String(e));
+        setList((l) => l ?? []);
+      });
+  const retry = () => {
+    setErr('');
+    setList(null);
+    load();
+  };
   useEffect(() => {
     if (running) load();
   }, [running]);
@@ -312,10 +326,24 @@ export function Providers() {
         <div class="loading-full">
           <Spinner size={32} />
         </div>
+      ) : err && !list.length ? (
+        <Empty icon="info" title="无法读取代理集合" desc={err}>
+          <Button kind="tonal" icon="sync" onClick={retry}>
+            重试
+          </Button>
+        </Empty>
       ) : !list.length ? (
         <Empty icon="resources" title="暂无数据" desc="当前配置没有代理集合（proxy-providers）" />
       ) : (
         <Section>
+          {err && (
+            <div class="op-error" role="alert" style={{ margin: '0 0 8px' }}>
+              <span>无法读取代理集合，下面是上次读到的内容：{err}</span>
+              <button class="op-retry" onClick={() => load()}>
+                重试
+              </button>
+            </div>
+          )}
           {list.map((p) => {
             const si = p.subscriptionInfo;
             const sub = [`${p.proxies?.length || 0} 个节点`, p.vehicleType, p.updatedAt ? ago(Math.floor(Date.parse(p.updatedAt) / 1000)) : '', si && si.Total ? `${bytes(si.Upload + si.Download)} / ${bytes(si.Total)}` : '']
