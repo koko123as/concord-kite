@@ -21,6 +21,7 @@
 //! usage: concordd serve | web ... | service ... | ctl COMMAND [ARG] | gen OUT
 //!   ctl core-start [GIDRUN] | core-stop | replan | ping   (used by `concordd service`)
 mod api;
+mod apk;
 mod apps;
 mod ebpfdiag;
 mod ebpfview;
@@ -125,7 +126,7 @@ fn serve(p: Arc<Paths>) -> i32 {
     }
     let port = web::port(&p);
     log(&p, "concordd", &format!("started (pid {me}), panel on http://127.0.0.1:{port}/"));
-    if let Err(e) = http::serve(p.clone(), port, api::handle) {
+    if let Err(e) = http::serve(p.clone(), port, api::gate, api::handle) {
         log(&p, "concordd", &format!("ERROR: panel port 127.0.0.1:{port}: {e} (supervision keeps running)"));
         loop {
             std::thread::park();

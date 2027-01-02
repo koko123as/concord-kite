@@ -891,3 +891,36 @@ settings.def 的两张表不改。参考：NetProxy dfa0788 `src/defaults/inboun
 | 恢复里的 `service start`（START 120 s）/ 再一整次 apply（APPLY 150 s） | `util.rs` `Limit::Recover` = 90 s，单测 `recover_limit_is_netproxys_rollback_budget`、`recovery_timeout_is_said_with_its_limit` | R1-3：超时应答 `runtime:"failed"`、`runtime_error`「启动超时（90 秒），已终止，未再次启动核心」/「重新应用原设置超时（90 秒）…」。新环境变量 `CONCORDD_LIMIT_RECOVER` 可覆盖（与其他 Limit 同规则） |
 | 面板各 POST 的等待（mode 165 s、profile_add 300 s、kitecn 210 s、script 带 url 270 s、core stop 75 s 等） | `panel/src/api.ts` `BACKEND_WORST_SECS` + 30 s，单测 `api.rs` `panel_waits_at_least_the_daemons_worst_case`、`util.rs` `panel_waits_for_the_apply_and_recover_limits` | B2 / A1 / A3：按守护进程的上限推导（锁 20 s + 各步 Limit），只变长不变短 |
 | 错误卡标题「启动失败」/ 状态「启动失败」 | `dashboard.tsx` `errorTitle` / `stoppedBadge`，`tests/panel/e2e.py` N-5 两段 | N-5：last_error 以「应用/回滚/重载失败，核心已停止：」开头时标题按原因命名、状态为「已停止」；强制终止为「核心已强制终止」。面板 toast 分开显示「设置文件」与「核心运行」 |
+
+## fix/http-api-icons：恢复 apk.rs 与 `?a=appicon`（用户要求恢复应用图标）
+
+b3 删除的 `src/apk.rs`（只保留图标，应用名不恢复）、`?a=appicon`、`run/icons` 缓存与清理恢复；新增按包名去重、最多 2 个并发读 APK，忙时 404 + Retry-After。
+
+| 用例 | 去向 |
+|---|---|
+| `tests/daemon.rs` 反向断言 "appicon: gone (unknown action)" | 改回 "appicon: obfuscated names, xxxhdpi bitmap chosen"、"appicon: adaptive icon -> foreground WebP (sparse table)"、"appicon: framework icon -> 404 (panel placeholder)"、"pm list packages -f once for all icons"、"no pm path per package"、"no-icon cache records the APK's mtime"、"updated APK read again despite the no-icon cache"；新增 "appicon: cached icon served with a day's browser cache"、"appicon: bad package refused" |
+| `tests/api.rs` `appicon-png`、`appicon-webp`、`appicon-none`、`appicon-bad`、`appicon-noapk` 及 golden | 恢复（golden 与 5d41481^ 相同） |
+| `src/apk.rs` `inflate_fixed_and_stored` | 恢复；`image_types` 仍在 `src/api.rs` |
+| "apps: labels from the APKs"、"appicon: zh-CN label (X-App-Label)" | 不恢复（只恢复图标） |
+| 面板 e2e 反向断言 "access: no icons from the APKs…" | 待面板改动（access.tsx 接 ksu://icon → a=appicon → 占位）时改回正向，见 docs/open-questions.md |
+
+## fix/http-api-icons（r12 审查）：HTTP 方法与静态页
+
+决定：按 NetProxy 处理方法。静态页（/cgi-bin/api 以外）只收 GET 与 HEAD（HEAD 与 GET 同头、无正文），其他方法 405 + `Allow: GET, HEAD`；静态页请求带正文（Content-Length > 0）413，chunked 411，非法长度 400，都在读正文前。/cgi-bin/api 只收 GET 与 POST：Host/Origin、token（错 401）之后，其他任何方法（HEAD、PUT、DELETE、PATCH、OPTIONS…）405 + `Allow: GET, POST`，不执行动作（此前 PUT/DELETE/PATCH/OPTIONS 带 token 会按 GET 执行）。回应 HEAD 的任何答复都不带正文。
+参考：NetProxy httpapi/server.go:316-318（面板 GET/HEAD 免 secret）、panel.go:56（http.ServeContent）、server.go:320-324（先验 secret）、:326-329 与 :119-135（不支持的方法 405 + 路由的 Allow）、server_test.go:274。
+
+| 用例 | 原锁定的行为 | 去向 |
+|---|---|---|
+| `src/api.rs` `static_files_get_only_refused_on_the_headers` | 静态页 HEAD 405、`Allow: GET` | HEAD 放行（带正文 413/411）；其他方法 405 + `Allow: GET, HEAD` |
+| `src/api.rs` `head_on_the_api_refused_before_any_action` | 静态页 HEAD 405 | 静态页 HEAD 放行；新增 API 上 PUT/DELETE/PATCH/OPTIONS/TRACE 405 + `Allow: GET, POST`、无 token 先 401 |
+| 无（新增） | — | `src/http.rs` `head_on_static_files_is_get_without_the_body`：HEAD 与 GET 头一致、无正文；API HEAD 405 无正文；静态页 DELETE 405 + `Allow: GET, HEAD`；HEAD 带正文 413 无正文 |
+| 面板 e2e 反向断言 "access: no icons from the APKs…"（上一节待办） | 无 a=appicon 请求 | 改为正向："access: app icons from the APKs (a=appicon: chat PNG, video adaptive WebP)"、"access: app without an icon -> 404 -> placeholder"、"access: a=appicon once per app" |
+
+## r12 接口登记：两种 503（r12 接口审查 A5 / bughunt2 #8）
+
+合并 fix/http-api-icons 后 HTTP 忙时有两种 503，形状不同，均带 `Retry-After: 1`；r12 不统一，面板不自动重试（A5 留 r13）。
+
+| 情形 | 应答 | 位置 |
+|---|---|---|
+| 连接槽（MAX_CONN）占满：请求不读，单独线程回答（至多 MAX_BUSY 个，超出直接关闭） | 503 `text/plain` 正文 `busy\n` | `src/http.rs` `refuse_busy` / `busy_response`（6500aa8 已有 text/plain 503，本批加 Retry-After 与 linger） |
+| API 请求到达时，被延迟的错密码应答已达上限（`http::held_full`）：Host / Origin 之后、比对 token 之前 | 503 JSON `{"ok":false,"error":"忙，请稍后重试"}` | `src/api.rs` access（bughunt2 #8，新增；旧 CGI 与金样无此应答） |

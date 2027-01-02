@@ -795,3 +795,16 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   用户会去查启动问题。
 - 单测：`api.rs` `undo_answer_keys`、`forced_kill_is_never_started_again`；`service.rs` `stopped_error_names_the_cause`；
   面板 e2e（`tests/panel/e2e.py`）：last_error 前缀 → 错误卡标题「应用失败，核心已停止」；覆写应答 restored/runtime → 提示条两段。
+
+## 应用图标恢复与 HTTP 加固（fix/http-api-icons，2027-01-02）
+- 决定：恢复访问控制的应用图标。面板优先用管理器 WebUI 的 `ksu://icon/<包名>`（KernelSU、KernelSU Next #674、APatch WebUIActivity.shouldInterceptRequest、MMRL WebUI X IconPathHandler 均支持；旧版 KernelSU Next / AxManager 有 `ksu.getPackagesIcons`；Magisk 无 WebUI），不可用时回退 concordd 纯 Rust 读 APK（恢复 b3 删除的 apk.rs 与 `?a=appicon`，位图优先、自适应图标取前景/背景位图、矢量不渲染→占位；缓存 run/icons 按 APK mtime 失效，7 天/8 MB 清理；最多 2 个并发、同包去重，忙时 404+Retry-After；图标上限 512 KiB），都失败显示占位。
+- 引用：NetProxy 其实有 Android 应用图标：`/api/v1/apps/icons/{key}`（httpapi/apps.go:53、:93-137，缓存上限 256 KiB、7 天 immutable），由 androidplatform 以 app_process + dex 调 PackageManager 生成（androidplatform/client.go:31）。本项目只用 Rust，不能跑 dex，故用 APK 解析替代。
+- 理由：用户要求恢复图标（偏离 b3「NetProxy 没有 APK 图标读取」的删除理由；该理由只对「解析 APK」成立，NetProxy 有图标功能）。
+- 决定（API-1/2/8/10）：HTTP 读完请求头即做 Host/Origin/X-Token 检查（http.rs gate → api.rs access），未通过不读不分配正文；头部总长 16 KiB（431）、头 5 s / 整请求 15 s 期限（408）、写 30 s 期限；正文按到达增量读；Transfer-Encoding 一律 411，Content-Length 非纯数字或多值不一致 400；/cgi-bin/api 的 HEAD 回 405（Allow: GET, POST）。groupicon 去掉全局锁：按 URL 去重、最多 4 个并发，忙时立即 404+Retry-After，缓存原子写。引用 NetProxy httpapi/server.go:159（ReadHeaderTimeout 5s/ReadTimeout 15s/MaxHeaderBytes 16<<10）、:321-328（鉴权在处理前、管理 API 不收 HEAD）、request.go:21-40（正文按 limit 读，超限 413）。
+- 面板（r12 审查补齐）：access.tsx 行进入视野才取图标；有 `window.ksu` 时先用 `ksu://icon/<包名>`，一次失败后全部改走 `?a=appicon`；ui/iconload.ts 按 concordd 协议（200 image/* 图标；404+Retry-After 忙→按秒数重试，至多 4 次、单次等待 ≤10 s、不记住；404 无 Retry-After 或 400→会话内记住并显示占位；无应答/超时/401/5xx→占位、下次再问），appicon 最多 2 个、groupicon 最多 4 个同时请求（对应 APP_ICONS/GROUP_ICONS 槽），同一图标同一时刻只一个请求。`ksu.getPackagesIcons`（旧版 KernelSU Next / AxManager）未接：无法在 CI 验证，推断收益小。e2e.py 正向断言：chat/video 显示 APK 图标，settings 404→占位，每个应用只请求一次。
+- 决定（r12 审查，静态页 HEAD）：非 /cgi-bin/api 的静态路径允许 GET 与 HEAD，HEAD 返回与 GET 相同的状态与全部头（含同一 Content-Length）、不带正文；其他方法 405（Allow: GET, HEAD）；HEAD 带正文同 GET 一样 413/411/400。/cgi-bin/api 的 HEAD 保持不变：先 Host/Origin、再 token（错 401），通过后 405（Allow: GET, POST），不进任何动作；凡回应 HEAD 的拒绝（405/401/413…）也一律不带正文。
+- 引用：NetProxy httpapi/server.go:316-318（GET/HEAD 且非 /api/ 走 servePanel，无需 secret）、panel.go:56（http.ServeContent：HEAD 得 GET 的头、无正文）、server.go:320-324（先验 secret）与 :326-329（随后 HEAD→unmatched 405，:119-135 按路由给 Allow）、server_test.go:274 TestHeadNeverEntersResourcesOrEvents。
+- 理由：静态文件无副作用，HEAD 只是无正文的 GET，按 NetProxy 放行；API 的 GET 会跑动作（更新检查、eBPF 探测），HEAD 仍拒绝；Go net/http 从不给 HEAD 写正文，拒绝也一样。单测 api.rs static_files_get_only_refused_on_the_headers / head_on_the_api_refused_before_any_action，http.rs head_on_static_files_is_get_without_the_body。
+- 决定（r12 bughunt B3，APK 读取上限）：`Zip::read` 先按中央目录声明的大小判断再分配：stored 条目要求压缩前后大小相同且 ≤ 上限，deflate 条目压缩后与解压后都 ≤ 上限（原来放行到 4×上限+1 KiB）；resources.arsc 上限 64 MiB→16 MiB（`apk::ARSC_MAX`），超出即无图标（写 `.none`，面板显示占位）。单测 apk.rs entry_sizes_bounded_before_reading / oversized_resource_table_means_no_icon。
+- 引用：NetProxy 不解析 APK，由 PackageManager 出图，daemon 只收 ≤256 KiB 的图标（httpapi/apps.go:93-137 readAppIcon，:109）。
+- 理由：两个 APP_ICONS 槽同时读大 APK 时，原上限可分配数百 MiB，concordd 受 OOM 保护，内存压力转给前台应用；16 MiB 覆盖常见应用，超出者退化为占位（有意与 NetProxy 不同：NetProxy 没有这一步）。

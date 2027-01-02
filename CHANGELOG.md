@@ -37,6 +37,10 @@
 - 升级安装失败或超时后，升级前在跑的核心会被重新启动，结果里写明核心已恢复 / 仍在运行 / 未能恢复（需在面板手动启动）。
 - 订阅与 kite-cn 网段自动更新下载期间不再占用状态锁，慢网络下不会卡住面板的应用、切换模式；下载期间订阅地址被改过时放弃这次结果。kite-cn 列表一次只下载一个，已下载但核心正忙时稍后自动重新加载。
 
+### 应用图标与 HTTP
+- concordd：恢复从 APK 读取应用图标（`?a=appicon`，限 2 并发、按 APK 变更失效）；HTTP 在读正文前先鉴权，限制头部 16 KiB、头 5 s/整请求 15 s/写 30 s 期限，拒绝 chunked（411）、非法 Content-Length（400）与 API 的 HEAD（405）；代理组图标下载改为按地址去重、最多 4 并发，忙时立即 404（fix/http-api-icons）。
+- 面板：访问控制显示应用图标（管理器 WebUI 有 `ksu://icon` 时先用，否则 `?a=appicon`；进入视野才请求、最多 2 并发、忙时按 Retry-After 重试、无图标记住并显示占位）；代理组图标同样限 4 并发并在忙时重试。concordd：静态页面允许 HEAD（与 GET 同头、无正文，按 NetProxy），HEAD 的任何回应都不带正文；管理接口对 GET/POST 以外的方法（PUT、DELETE、PATCH、OPTIONS…）验过密码后回 405（Allow: GET, POST），不再按 GET 执行；读 APK 图标时各条目按声明大小先行限制，resources.arsc 超过 16 MiB 的应用显示占位图标。
+
 ## r11（2027-01-02）
 
 > 模块版本 v0.1.3（versionCode 1001）。本版经 CI 验证（含 build 与模拟器集成测试），尚未真机验证；真机点按清单见 `docs/device-check.md`。
