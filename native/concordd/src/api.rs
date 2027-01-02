@@ -409,7 +409,20 @@ impl Txn {
                     Err(recover_timeout("启动"))
                 } else if o.code != 0 {
                     let e = cat(&c.p.run.join("last_error")).trim().to_string();
-                    Err(if e.is_empty() { why(&o, &c.tok, 2) } else { redact(&e, &c.tok) })
+                    if start_recovery_forced(o.code, &e) {
+                        // M1 (r12 §271): the recovery start failed and had to kill the core:
+                        // marked as a forced kill in a transaction, so the next start in this
+                        // boot is refused (NetProxy config_transaction.go:390-394)
+                        crate::util::mark_cleanup_failed(c.p);
+                        crate::util::log(
+                            c.p,
+                            "concordd",
+                            "recovery start had to kill the core: not started again until the device reboots",
+                        );
+                        Err(crate::supervisor::CLEANUP_PAUSED.to_string())
+                    } else {
+                        Err(if e.is_empty() { why(&o, &c.tok, 2) } else { redact(&e, &c.tok) })
+                    }
                 } else {
                     Ok(())
                 }
@@ -473,6 +486,16 @@ fn options_bool(v: &str) -> bool {
 /// nothing starts the core after it (the script and what it started were killed)
 fn recover_timeout(what: &str) -> String {
     format!("{what}超时（{} 秒），已终止，未再次启动核心", Limit::Recover.secs())
+}
+
+/// M1 (r12 §271): the API's recovery `service start` (RuntimeFix::Start) failed and its
+/// clean-up had to kill the core (service.rs start: start_core failed, stop_core forced, last_error
+/// the forced-kill text). NetProxy config_transaction.go:390-394: restoreRuntime returning
+/// ErrForcedTermination marks the transaction cleanup_failed. Only this recovery path marks: a
+/// plain `service start` whose clean-up kills the core does not (NetProxy lifecycle.go:604-616
+/// failServiceStart terminates it without markCleanupFailed)
+fn start_recovery_forced(code: i32, last_error: &str) -> bool {
+    code != 0 && crate::supervisor::is_forced(last_error)
 }
 
 /// R1 (r12): the answer of an apply whose core had to be killed: the files are back, the core is
@@ -1625,6 +1648,23 @@ mod tests {
         assert_eq!(u.runtime, "failed");
         assert!(u.message.contains("自动恢复运行已暂停") && u.message.contains("请重启设备后重试"));
         assert!(u.json().starts_with("\"restored\":true,\"runtime\":\"failed\",\"runtime_error\":"));
+    }
+
+    // M1 (r12 §271): a failed recovery start that had to kill the core is a forced kill in the
+    // transaction (NetProxy config_transaction.go:390-394 markCleanupFailed); any other failure,
+    // or a success, is not
+    #[test]
+    fn recovery_start_killed_is_forced() {
+        let killed = crate::supervisor::forced_message(true);
+        assert!(start_recovery_forced(1, &killed));
+        assert!(start_recovery_forced(2, &format!("启动失败：端口被占用；{killed}")));
+        // the start failed but its clean-up stopped the core normally
+        assert!(!start_recovery_forced(1, "启动失败：核心未就绪"));
+        assert!(!start_recovery_forced(1, ""));
+        // refused because of an earlier kill in this boot: already marked, not a new kill
+        assert!(!start_recovery_forced(1, crate::supervisor::CLEANUP_PAUSED));
+        // exit 0 never marks
+        assert!(!start_recovery_forced(0, &killed));
     }
 
     // B2 / A1 / A3 (r12): the panel waits at least the daemon's worst case for each action that

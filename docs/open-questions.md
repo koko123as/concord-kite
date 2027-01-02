@@ -507,6 +507,11 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
      boot_id 读不到（标记内容为空，或当前开机读不到）时重启设备也不会自动清除（`util::cleanup_blocks`，与 NetProxy :363-368 相同）；
      确认核心已退出、入站与路由已清理后，可手动 `rm /data/adb/concord/run/cleanup_failed` 解除（r12 bughunt C3，review §271）。
   3. 事务外的手动 `service stop` 被强制终止只让这次停止失败（status 1，已有行为），不写标记，之后仍可启动——与 NetProxy 一致。
+  4. M1（review §271）：API 事务恢复里的 `service start`（`RuntimeFix::Start`）若启动失败、清理时不得不强制终止核心
+     （last_error 为「核心已强制终止…」），同样写上述标记（`util::mark_cleanup_failed`，与 `service apply` 共用），`runtime_error`
+     改为上面那句「…自动恢复运行已暂停，请重启设备后重试」，同一次开机之后的启动被拒绝（NetProxy `config_transaction.go`:390-394
+     `restoreRuntime` 返回 `ErrForcedTermination` → `markCleanupFailed`）。普通手动 `service start` 失败时的强制终止**不**写标记
+     （NetProxy `lifecycle.go`:604-616 `failServiceStart` 只终止、不 `markCleanupFailed`）。
 - NetProxy 引用（dfa0788 `src/netproxyd/internal/host/`）：`config_transaction.go`:332-335 `markCleanupFailed`（phase
   cleanup_failed + BootID）、:341-349 `rollbackConfigApply`（`ErrForcedTermination`：只恢复磁盘，「内核被强制终止，自动恢复运行已暂停，
   请重启设备后重试」，`config.unsafe_recovery`）、:363-368 `restoreConfigApply`（cleanup_failed 且同一 boot 或无 boot id →
@@ -515,7 +520,8 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   `lifecycle_process.go`:132 `ErrForcedTermination`、:134-157 `terminateService`。
 - 理由：被 SIGKILL 的核心来不及拆掉自己的 eBPF 程序、入站监听与路由，新核心在旁边起来会抢同样的端口和挂载点，结果不可预期；
   NetProxy 用同样的文案要求重启设备。此前 `Txn::finish` 看到「之前在跑、现在没跑」就 `RuntimeFix::Start`，正好在强制终止后把核心拉了起来。
-- 单测：`api.rs` `forced_kill_is_never_started_again`；`util.rs` `cleanup_marker_blocks_its_own_boot_only`；
+- 单测：`api.rs` `forced_kill_is_never_started_again`、`recovery_start_killed_is_forced`（M1）；`util.rs`
+  `cleanup_marker_blocks_its_own_boot_only`、`cleanup_marker_is_phase_and_boot`（M1）；
   `supervisor.rs` `forced_text_is_recognised`；集成 `tests/service.rs`（同 boot 标记拒绝启动且不起核心、旧 boot 标记照常启动）。
 
 ## R1-3（r12）：应用事务各阶段的超时上限：已定

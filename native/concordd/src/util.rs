@@ -273,6 +273,17 @@ pub fn cleanup_blocks(marker: Option<&str>, now: &str) -> bool {
     }
 }
 
+/// R1 (r12): the core had to be killed while a profile change ran: run/apply.phase =
+/// cleanup_failed (the API's runtime recovery starts nothing, api.rs RuntimeFix::Forced) and
+/// run/cleanup_failed = this boot's id (`service start` is refused until the device reboots).
+/// Written by `service apply` (service.rs Svc::mark_cleanup_failed) and by the API's recovery
+/// start that had to kill the core (api.rs RuntimeFix::Start, M1). NetProxy
+/// config_transaction.go:332-335 markCleanupFailed (BootID + phase cleanup_failed)
+pub fn mark_cleanup_failed(p: &Paths) {
+    let _ = fs::write(p.run.join(crate::service::APPLY_PHASE_FILE), "cleanup_failed\n");
+    let _ = fs::write(p.run.join(CLEANUP_FAILED_FILE), format!("{}\n", boot_id()));
+}
+
 /// R1: `service start` is refused (run/cleanup_failed of this boot)
 pub fn start_blocked(p: &Paths) -> bool {
     cleanup_blocks(read_text(&p.run.join(CLEANUP_FAILED_FILE)).as_deref(), &boot_id())
@@ -926,6 +937,25 @@ mod pid_tests {
             clean_stale_run(&p);
             assert!(core.exists());
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // R1 / M1 (r12): the marker that both `service apply` and the API's recovery start write
+    // (NetProxy config_transaction.go:332-335 markCleanupFailed: phase cleanup_failed + boot id;
+    // :363-368 the same boot is refused; :390-394 a recovery that had to kill the core marks it)
+    #[test]
+    fn cleanup_marker_is_phase_and_boot() {
+        let d = tmp("cleanup");
+        let p = Paths::at(d.clone(), |_, v| PathBuf::from(v));
+        fs::create_dir_all(&p.run).unwrap();
+        assert!(!start_blocked(&p));
+        mark_cleanup_failed(&p);
+        assert_eq!(read_text(&p.run.join(crate::service::APPLY_PHASE_FILE)).unwrap(), "cleanup_failed\n");
+        assert_eq!(read_text(&p.run.join(CLEANUP_FAILED_FILE)).unwrap(), format!("{}\n", boot_id()));
+        // this boot (or no boot id at all): the start is refused, and the boot clean-up keeps it
+        assert!(start_blocked(&p));
+        clean_stale_run(&p);
+        assert!(p.run.join(CLEANUP_FAILED_FILE).exists());
         let _ = fs::remove_dir_all(&d);
     }
 

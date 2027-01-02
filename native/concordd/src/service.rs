@@ -276,8 +276,7 @@ impl<'a> Svc<'a> {
     /// is refused until the device reboots. NetProxy config_transaction.go:332-335
     /// markCleanupFailed
     fn mark_cleanup_failed(&mut self) {
-        self.phase("cleanup_failed");
-        let _ = fs::write(self.run().join(crate::util::CLEANUP_FAILED_FILE), format!("{}\n", crate::util::boot_id()));
+        crate::util::mark_cleanup_failed(self.p);
         self.log("ERROR: core killed during a profile change, not started again until the device reboots");
     }
 
