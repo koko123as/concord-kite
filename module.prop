@@ -1,7 +1,7 @@
 id=concord_tproxy
 name=Concord TProxy
-version=v0.1.4
-versionCode=1002
+version=v0.1.5
+versionCode=1003
 author=koko123as
 description=Concord (Rust Clash core) + eBPF TProxy + panel at http://127.0.0.1:9091/ (FlClash-style UI)
 updateJson=https://raw.githubusercontent.com/koko123as/concord-kite/main/update.json

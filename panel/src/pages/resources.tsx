@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { getJson, post, type Resource } from '../api';
+import { getJson, kitecnToastLevel, post, runLimitFor, type Resource } from '../api';
 import { getRuleProviders, type RuleProvider, updateRuleProvider } from '../clash';
 import { useRunning } from '../data';
 import { ago, bytes, dateTime } from '../fmt';
@@ -32,10 +32,11 @@ export function Resources() {
   }, [running]);
   // kite-cn (the CN networks both paths bypass) is the only list concordd downloads; the Geo
   // databases ship with the module (b3 geo, NetProxy has no Geo update): ?a=kitecn_update answers
-  // {ok, message}, a failure keeps the old list
+  // {ok, message, reloaded, pending} (r13 ⑨: the toast says whether the core has the list), a
+  // failure keeps the old list
   const updateCn = async () => {
-    const r = await run('正在更新 kite-cn 网段', () => post('kitecn_update'));
-    if (r?.ok) toast(r.message || '已更新', 'success');
+    const r = await run('正在更新 kite-cn 网段', () => post('kitecn_update'), runLimitFor('kitecn_update'));
+    if (r?.ok) toast(r.message || '已更新', kitecnToastLevel(r));
     load();
   };
   const updRp = async (n: string) => {

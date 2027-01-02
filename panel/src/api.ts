@@ -12,12 +12,16 @@ export class ApiError extends Error {
   short: string;
   /** the answer's `content` (a=ebpf_diag's report text on ebpf.status_invalid / ebpf.unsupported), '' when none */
   content: string;
-  constructor(message: string, status: number, detail = '', content = '') {
+  /** r13 ⑤: the answer's JSON object as sent (an undone settings / options apply carries
+   *  `restored`, `runtime` and `apply` beside its error), null when it was not JSON */
+  body: Record<string, unknown> | null;
+  constructor(message: string, status: number, detail = '', content = '', body: Record<string, unknown> | null = null) {
     super(detail && detail !== message ? `${message}：${detail}` : message);
     this.status = status;
     this.detail = detail;
     this.short = message;
     this.content = content;
+    this.body = body;
   }
 }
 
@@ -71,6 +75,15 @@ export const STOP_LIMIT_SECS = 45;
 export const QUICK_LIMIT_SECS = 15;
 /** what the panel waits on top of the daemon's worst case */
 export const WAIT_MARGIN_SECS = 30;
+/** r13 ②: what a busy marker (store.ts run / runOr) waits on top of its request's own time
+ *  limit, so the request's abort (raw below) always comes first and says what timed out */
+export const RUN_MARGIN_SECS = 10;
+/** r13 ②: a read after the action inside the same busy marker (settings.ts reads the saved values
+ *  back): a GET's time limit (timeoutFor, not a POST) */
+export const READ_LIMIT_SECS = 20;
+/** r13 ⑫: a=appicon's own limit, about 45 s: up to two `pm` runs of api.rs apk_path (`list
+ *  packages -f`, then `path`; util.rs Limit::Quick each) and 15 s for the APK read */
+export const APPICON_LIMIT_SECS = 2 * QUICK_LIMIT_SECS + 15;
 
 /** B2 (r12): the daemon's worst case per action, from its own limits (api.rs mode / profile_add /
  *  profile_update / kitecn_update: the state lock, then the download, then `service apply` —
@@ -78,9 +91,11 @@ export const WAIT_MARGIN_SECS = 30;
  *  panel_waits_at_least_the_daemons_worst_case checks these against the Rust constants. */
 export const BACKEND_WORST_SECS = {
   mode: LOCK_WAIT_SECS + APPLY_LIMIT_SECS,
-  profile_add: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS,
-  profile_update: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS,
-  profile_update_all: LOCK_WAIT_SECS + UPDATE_ALL_LIMIT_SECS + APPLY_LIMIT_SECS,
+  // r13 #1 / #3: the download runs before the state lock is taken now; a change of the current
+  // profile whose apply fails is put back (the transaction's recovery, RECOVER)
+  profile_add: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
+  profile_update: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
+  profile_update_all: LOCK_WAIT_SECS + UPDATE_ALL_LIMIT_SECS + APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
   kitecn_update: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS,
   // A1 (r12): a script saved with a remote address on the current profile: the script's download
   // (profile.rs put-script, Limit::Download), the apply, the transaction's recovery
@@ -125,11 +140,26 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
       return post ? s(BACKEND_WORST_SECS.profile_edit) : 20000;
     case 'groupicon':
       return s(20);
+    case 'appicon':
+      // r13 ⑫: up to two `pm` runs (Limit::Quick each) and the APK read (api.rs appicon /
+      // apk_path), about 45 s in all; the default 20 s gave up before the daemon did
+      return APPICON_LIMIT_SECS * 1000;
     default:
       // profile_set / select / delete / yaml / rules / script / apply / revisions (a profile edit
       // of the current profile is a transaction too: its recovery after the apply)
       return post ? s(BACKEND_WORST_SECS.profile_edit) : 20000;
   }
+}
+
+/**
+ * r13 ②: how long a busy marker (store.ts run / runOr) may last for this action: its request's own
+ * limit (timeoutFor, the daemon's worst case plus WAIT_MARGIN_SECS), `reads` GETs after it in the
+ * same marker, and RUN_MARGIN_SECS, so the request is always aborted (and says so) before the
+ * marker's guard fires. Was a fixed 360 s, shorter than settings (440 s), profile_update_all
+ * (500 s) and script_url (470 s).
+ */
+export function runLimitFor(a: string, q: Query = {}, post = true, reads = 0): number {
+  return timeoutFor(a, q, post) + (reads * READ_LIMIT_SECS + RUN_MARGIN_SECS) * 1000;
 }
 
 async function raw(a: string, q: Query = {}, body?: string, token = getToken()): Promise<Response> {
@@ -160,15 +190,17 @@ async function raw(a: string, q: Query = {}, body?: string, token = getToken()):
     let msg = `请求失败（HTTP ${r.status}）`;
     let detail = '';
     let content = '';
+    let body: Record<string, unknown> | null = null;
     try {
       const j = await r.json();
+      if (j && typeof j === 'object' && !Array.isArray(j)) body = j;
       if (j && typeof j.error === 'string' && j.error.trim()) msg = j.error.trim();
       if (j && typeof j.detail === 'string') detail = j.detail.trim();
       if (j && typeof j.content === 'string') content = j.content;
     } catch {
       /* not json */
     }
-    throw new ApiError(msg, r.status, detail, content);
+    throw new ApiError(msg, r.status, detail, content, body);
   }
   return r;
 }
@@ -285,6 +317,11 @@ export interface OkResult {
   changed?: string;
   /** N-5: the files were put back (api.rs Undo; only when the apply did not keep the change) */
   restored?: boolean;
+  /** r13 ⑨ (kitecn_update): a reload was run for the list: true it took, false it failed; absent
+   *  when none was run (unchanged list, or the core busy: then `pending`) */
+  reloaded?: boolean;
+  /** r13 ⑨ (kitecn_update): the list's reload is still owed (done later by the updater) */
+  pending?: boolean;
   /** N-5: the core's runtime after the put-back, apart from the files */
   runtime?: RuntimeState;
   runtime_error?: string;
@@ -421,6 +458,18 @@ export interface UpdateCheck {
  *  running, used at the next start) succeeded. REJECTED (the core took the profile but not its
  *  listeners, the old one went back) is a failure, as NetProxy treats any apply error
  *  (host/config.go:325-326 → rollbackConfigApply). BUG-2: it used to count as success. */
+/** r13 #6 / #11: a subscription / override-script address as concordd accepts it (profile.rs
+ *  check_url): http:// or https:// in lower case, then no whitespace, control character, quote,
+ *  backtick, dollar or backslash. The URL fields check with this, so a link the daemon refuses is
+ *  refused in the form already. */
+export const URL_RE = /^https?:\/\/[^\s\x00-\x1f\x7f-\x9f"`$\\]+$/;
+
+/** r13 #10: an update interval as concordd accepts it (profile.rs parse_interval): digits only,
+ *  0 to 8760 */
+export function intervalOk(v: string): boolean {
+  return /^\d+$/.test(v) && Number(v) <= 8760;
+}
+
 export function applyFailed(a?: ApplyInfo): boolean {
   return !!a && !/^(OK|SAVED)$/.test(a.state);
 }
@@ -443,6 +492,33 @@ export function undoSummary(r?: Pick<OkResult, 'restored' | 'runtime' | 'runtime
   const rt = RUNTIME_ZH[r.runtime] || r.runtime;
   const err = r.runtime_error && r.runtime !== 'unchanged' && r.runtime !== 'restored' ? `：${r.runtime_error}` : '';
   return `${files} · 核心运行：${rt}${err}`;
+}
+
+/** r13 ⑤: an apply answer that did not keep the change: the files were put back (`restored`, the
+ *  daemon answers it as an error since r13) or the apply itself failed (applyFailed) */
+export function applyUndone(r?: Pick<OkResult, 'restored' | 'apply'> | null): boolean {
+  return !!r && (r.restored !== undefined || applyFailed(r.apply));
+}
+
+/** r13 ⑤: POST an apply action (settings / options) and hand back an undone apply's answer
+ *  (`ok:false`, `restored`, `runtime`, `apply`) as a result rather than an error, so its toast can
+ *  show the files and the runtime apart (undoSummary); every other error is thrown as before */
+export async function postApply(a: string, body: string): Promise<OkResult> {
+  try {
+    return await post(a, {}, body);
+  } catch (e) {
+    if (e instanceof ApiError && e.body && e.body.restored !== undefined) return { ...(e.body as unknown as OkResult), ok: false };
+    throw e;
+  }
+}
+
+/** r13 ⑨: the toast of a kitecn_update answer (api.rs kitecn_answer): a reload that failed
+ *  (`reloaded:false`: the list is saved, the core still runs the old one) is an error; a reload
+ *  still owed (`pending:true`: the core was busy, the updater does it) is plain information; else
+ *  a success (also an older daemon's answer without the fields). */
+export function kitecnToastLevel(r: Pick<OkResult, 'reloaded' | 'pending'>): 'success' | 'info' | 'error' {
+  if (r.reloaded === false) return 'error';
+  return r.pending ? 'info' : 'success';
 }
 
 /** The toast of a settings / options / profile-edit answer: the apply's message, and for an apply

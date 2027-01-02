@@ -840,6 +840,18 @@ impl CounterSampleRecorder {
 
 /// diagnostics_api.go::EBPFDiagnostics — the request-driven 500ms cache. The returned value is an
 /// independent copy (diagnosticsForAPI's clones are Rust's `Clone`).
+///
+/// r13 ③ decision: the cache lock is held only to read and to store, never across `compute`,
+/// and a poisoned lock is taken over (`into_inner`). Reference: sing-box e04d310
+/// diagnostics_api.go:17-28 holds `diagnosticsAPIAccess` with `defer Unlock()` across
+/// `i.Diagnostics()`; a Go mutex is not poisoned by a panic and net/http recovers the handler's
+/// panic, so a panicking snapshot fails that one request. NetProxy dfa0788 has no snapshot cache
+/// (no counterpart); its API releases what a request holds with `defer` (httpapi/server.go:343
+/// `defer group.Done()`, :352-353 `defer func() { <-s.writeSlots }()`). Reason: with `lock().unwrap()`
+/// across `compute`, one panic in the snapshot poisoned the mutex and every later GET /ebpf
+/// panicked on `unwrap`. Outside the lock, two requests in the same stale window may both compute
+/// (upstream computes once); the later store only replaces an older value, so a slow compute never
+/// overwrites a fresher one.
 #[derive(Debug, Default)]
 pub struct DiagnosticsApiCache {
     cached: Mutex<Option<(Instant, EbpfRuntimeDiagnostics)>>,
@@ -847,16 +859,24 @@ pub struct DiagnosticsApiCache {
 
 impl DiagnosticsApiCache {
     pub fn get(&self, now: Instant, compute: impl FnOnce() -> EbpfRuntimeDiagnostics) -> EbpfRuntimeDiagnostics {
-        let mut cached = self.cached.lock().unwrap();
-        if let Some((at, value)) = cached.as_ref() {
+        if let Some((at, value)) = lock_or_recover(&self.cached).as_ref() {
             if now.saturating_duration_since(*at) < EBPF_DIAGNOSTICS_API_CACHE_TTL {
                 return value.clone();
             }
         }
         let value = compute();
-        *cached = Some((now, value.clone()));
+        let mut cached = lock_or_recover(&self.cached);
+        if cached.as_ref().is_none_or(|(at, _)| *at <= now) {
+            *cached = Some((now, value.clone()));
+        }
         value
     }
+}
+
+/// r13 ③: a mutex a panic poisoned is taken over: every value guarded here is replaced whole, so
+/// there is no half-written state to protect (Go's `sync.Mutex` has no poisoning).
+fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A request context: cancelled with a reason (Go `ctx.Err()` text), waking waiters.
@@ -866,14 +886,14 @@ pub struct CancelToken(Arc<(Mutex<Option<String>>, Condvar)>);
 impl CancelToken {
     pub fn cancel(&self, reason: impl Into<String>) {
         let (m, c) = &*self.0;
-        let mut r = m.lock().unwrap();
+        let mut r = lock_or_recover(m);
         if r.is_none() {
             *r = Some(reason.into());
         }
         c.notify_all();
     }
     pub fn err(&self) -> Option<String> {
-        self.0 .0.lock().unwrap().clone()
+        lock_or_recover(&self.0 .0).clone()
     }
 }
 
@@ -899,23 +919,21 @@ impl KernelRuntimeGate {
         inspect: impl FnOnce(&CancelToken) -> EbpfKernelRuntimeDiagnostics,
     ) -> EbpfKernelRuntimeDiagnostics {
         // select { gate <- struct{}{} | <-ctx.Done() }
-        {
-            let mut busy = self.busy.lock().unwrap();
+        let _slot = {
+            let mut busy = lock_or_recover(&self.busy);
             while *busy {
                 if let Some(e) = ctx.err() {
                     return EbpfKernelRuntimeDiagnostics::unknown(Timestamp::now(), e);
                 }
-                busy = self.freed.wait_timeout(busy, Duration::from_millis(5)).unwrap().0;
+                busy = self.freed.wait_timeout(busy, Duration::from_millis(5)).unwrap_or_else(|e| e.into_inner()).0;
             }
             if let Some(e) = ctx.err() {
                 return EbpfKernelRuntimeDiagnostics::unknown(Timestamp::now(), e);
             }
             *busy = true;
-        }
-        let result = self.scan(ctx, inspect);
-        *self.busy.lock().unwrap() = false;
-        self.freed.notify_one();
-        result
+            GateSlot(self)
+        };
+        self.scan(ctx, inspect)
     }
 
     fn scan(
@@ -924,7 +942,7 @@ impl KernelRuntimeGate {
         inspect: impl FnOnce(&CancelToken) -> EbpfKernelRuntimeDiagnostics,
     ) -> EbpfKernelRuntimeDiagnostics {
         let now = Instant::now();
-        if let Some((at, value)) = self.cached.lock().unwrap().as_ref() {
+        if let Some((at, value)) = lock_or_recover(&self.cached).as_ref() {
             if now.saturating_duration_since(*at) < EBPF_KERNEL_RUNTIME_CACHE_TTL {
                 return value.clone();
             }
@@ -932,9 +950,22 @@ impl KernelRuntimeGate {
         let diagnostics = inspect(ctx);
         // A caller cancelling a scan must not poison the cache for other callers.
         if ctx.err().is_none() {
-            *self.cached.lock().unwrap() = Some((Instant::now(), diagnostics.clone()));
+            *lock_or_recover(&self.cached) = Some((Instant::now(), diagnostics.clone()));
         }
         diagnostics
+    }
+}
+
+/// r13 ③: the gate's slot, freed when the scan returns or unwinds (Go's
+/// `defer func() { <-i.kernelRuntimeAPIGate }()`, diagnostics_api.go:66-67). Before, a panicking
+/// `inspect` left `busy` true and every later deep request waited until its own context ended and
+/// answered `status=unknown`.
+struct GateSlot<'a>(&'a KernelRuntimeGate);
+
+impl Drop for GateSlot<'_> {
+    fn drop(&mut self) {
+        *lock_or_recover(&self.0.busy) = false;
+        self.0.freed.notify_one();
     }
 }
 
@@ -1304,6 +1335,68 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(fresh.programs_error, "fresh");
+    }
+
+    /// r13 ③ (diagnostics_api.go:17-28; NetProxy dfa0788 httpapi/server.go:343, :352-353 defer):
+    /// the cache lock is not held while computing, a panicking compute fails only its own call,
+    /// and a poisoned lock is taken over.
+    #[test]
+    fn r13_cache_computes_outside_the_lock_and_survives_a_panic() {
+        let cache = DiagnosticsApiCache::default();
+        let t0 = Instant::now();
+        let held = cache.get(t0, || {
+            assert!(cache.cached.try_lock().is_ok(), "compute must run with the cache unlocked");
+            EbpfRuntimeDiagnostics { tag: "a".into(), ..Default::default() }
+        });
+        assert_eq!(held.tag, "a");
+        let t1 = t0 + Duration::from_secs(1);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cache.get(t1, || panic!("snapshot bug"));
+        }));
+        assert!(panicked.is_err());
+        let next = cache.get(t1, || EbpfRuntimeDiagnostics { tag: "b".into(), ..Default::default() });
+        assert_eq!(next.tag, "b", "a panic must not break later requests");
+        // a lock poisoned by a panic while held is taken over
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = cache.cached.lock().unwrap();
+            panic!("poison");
+        }));
+        assert!(cache.cached.is_poisoned());
+        assert_eq!(cache.get(t1, || unreachable!("still cached")).tag, "b");
+        let t2 = t1 + Duration::from_secs(1);
+        assert_eq!(cache.get(t2, || EbpfRuntimeDiagnostics { tag: "c".into(), ..Default::default() }).tag, "c");
+    }
+
+    /// r13 ③: a compute that started earlier and finishes later does not replace a fresher value.
+    #[test]
+    fn r13_slow_compute_does_not_overwrite_a_fresher_value() {
+        let cache = DiagnosticsApiCache::default();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(10);
+        let slow = cache.get(t0, || {
+            cache.get(t1, || EbpfRuntimeDiagnostics { tag: "fresh".into(), ..Default::default() });
+            EbpfRuntimeDiagnostics { tag: "slow".into(), ..Default::default() }
+        });
+        assert_eq!(slow.tag, "slow");
+        assert_eq!(cache.get(t1, || unreachable!()).tag, "fresh");
+    }
+
+    /// r13 ③ (diagnostics_api.go:66-67 `defer func() { <-i.kernelRuntimeAPIGate }()`): a panicking
+    /// scan frees the gate, so the next deep request scans instead of waiting and answering
+    /// `unknown`.
+    #[test]
+    fn r13_kernel_gate_is_freed_when_the_scan_panics() {
+        let gate = KernelRuntimeGate::default();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gate.get(&CancelToken::default(), |_| panic!("inspect bug"));
+        }));
+        assert!(panicked.is_err());
+        assert!(!*gate.busy.lock().unwrap_or_else(|e| e.into_inner()));
+        let next = gate.get(&CancelToken::default(), |_| EbpfKernelRuntimeDiagnostics {
+            programs_error: "scanned".into(),
+            ..Default::default()
+        });
+        assert_eq!(next.programs_error, "scanned");
     }
 
     // diagnostics_test.go::TestDiagnosticsWriteJSONRoundTrips + schema field names

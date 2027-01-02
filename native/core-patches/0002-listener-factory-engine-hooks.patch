@@ -1,4 +1,3 @@
-concord-kite: listeners of an extension's type (parse via the registered factory, initialize/start/close beside the core's listeners), engine hooks and events (reload, mode, rule status, rule provider update, network reset), listener-level dns-hijack reusing tun's DnsMatcher and the live resolver
 
 diff --git a/crates/config/src/listener/mod.rs b/crates/config/src/listener/mod.rs
 index 858dc46..0906433 100644
@@ -447,10 +446,10 @@ index 9bf4f44..5cfa4a7 100644
  
 diff --git a/crates/engine/src/ext.rs b/crates/engine/src/ext.rs
 new file mode 100644
-index 0000000..c050e41
+index 0000000..bf93135
 --- /dev/null
 +++ b/crates/engine/src/ext.rs
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,465 @@
 +//! The engine's side of `concord_common::ext`: the hooks an extension's listener reads the
 +//! engine through, the bus that tells extensions what changed, and the listeners of an
 +//! extension's type, which the extension runs itself.
@@ -871,6 +870,50 @@ index 0000000..c050e41
 +    listener.initialize().map_err(|err| err.to_string())?;
 +    listener.start().map_err(|err| err.to_string())?;
 +    Ok(listener)
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::mpsc;
++    use std::time::Duration;
++
++    use super::*;
++
++    struct NoEvents;
++
++    impl concord_common::EventSink for NoEvents {
++        fn enabled(&self) -> bool {
++            false
++        }
++
++        fn publish(&self, _event: concord_common::CoreEvent) {}
++    }
++
++    /// concord-kite r13 (DP-1): the reset an extension asks for (`EngineHooks::reset_network`,
++    /// what kite's eBPF listener calls when its default interface changes) runs
++    /// `Engine::reset_network`, whose network change the bus delivers to every
++    /// `subscribe_network_change` subscriber on its own thread; a dropped subscription gets none.
++    #[tokio::test]
++    async fn reset_network_reaches_network_subscribers() {
++        let _ = concord_common::ext::install(concord_common::ext::Extensions::default());
++        let engine = Engine::new(crate::engine::EngineConfig {
++            sink: Arc::new(NoEvents),
++            host: crate::HostProfile::native(),
++            platform: Arc::new(concord_platform::NativePlatform::new()),
++        });
++        let (sent, received) = mpsc::channel();
++        let sent = Mutex::new(sent);
++        let subscription = engine.ext.subscribe_network_change(Box::new(move || {
++            let thread = std::thread::current().name().map(str::to_owned);
++            let _ = lock(&sent).send(thread);
++        }));
++        engine.ext.reset_network();
++        let thread = received.recv_timeout(Duration::from_secs(10)).unwrap();
++        assert_eq!(thread.as_deref(), Some("concord-ext-events"));
++        drop(subscription);
++        engine.ext.reset_network();
++        assert!(received.recv_timeout(Duration::from_millis(300)).is_err());
++    }
 +}
 diff --git a/crates/engine/src/inbounds.rs b/crates/engine/src/inbounds.rs
 index 9ba08b1..7ad4803 100644

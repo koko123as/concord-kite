@@ -103,13 +103,21 @@ function track(label: string, on: boolean) {
   setState({ pending: p, busy: p[p.length - 1] || '' });
 }
 
+/** r13 ②: the default guard of run() / runOr() when the caller passes no `limitMs`: the longest
+ *  request any action makes (api.ts timeoutFor: BACKEND_WORST_SECS + WAIT_MARGIN_SECS), one read
+ *  after it (READ_LIMIT_SECS) and RUN_MARGIN_SECS. A literal (api.ts imports this module, so no
+ *  value is imported back from it); api.rs panel_waits_at_least_the_daemons_worst_case checks it
+ *  against every BACKEND_WORST_SECS. Was 6 min, shorter than settings / update-all / script_url; 620 s since the
+ *  profile transactions (r13 #1) add RECOVER to update-all: 560 + 30 + 20 + 10. */
+export const RUN_LIMIT_SECS = 620;
 /** Longest a module action may keep its button busy, whatever happens to its request. */
-export const RUN_LIMIT_MS = 6 * 60 * 1000;
+export const RUN_LIMIT_MS = RUN_LIMIT_SECS * 1000;
 
 /**
  * Runs a module action with a busy marker for its own button; errors become an error banner.
  * The marker always goes away: when the action ends, fails, or runs past `limitMs` (the request
- * itself is aborted by api.ts before that).
+ * itself is aborted by api.ts before that). A caller passes api.ts runLimitFor(action) for the
+ * action it runs (r13 ②), so the guard follows the daemon's own worst case for it.
  */
 export async function run<T>(label: string, fn: () => Promise<T>, limitMs = RUN_LIMIT_MS): Promise<T | undefined> {
   track(label, true);

@@ -1,7 +1,7 @@
-concord-kite (optional): GET /<route> of an installed diagnostics hook, 404 without one
+concord-kite (optional): GET /<route> of an installed diagnostics hook, 404 without one, 500 with the reason when its snapshot fails
 
 diff --git a/crates/controller/src/routes.rs b/crates/controller/src/routes.rs
-index 54447d3..0cc28b3 100644
+index 54447d3..a9819b4 100644
 --- a/crates/controller/src/routes.rs
 +++ b/crates/controller/src/routes.rs
 @@ -76,6 +76,9 @@ impl Routes {
@@ -14,13 +14,15 @@ index 54447d3..0cc28b3 100644
              (&Method::GET, ["ui", ..]) if self.ui.is_some() => not_found_text(),
              (_, ["ui", ..]) if self.ui.is_some() => method_not_allowed(),
              (_, ["restart" | "upgrade" | "debug" | "storage" | "ui", ..]) => unsupported(),
-@@ -628,3 +631,16 @@ async fn read_json<T: serde::de::DeserializeOwned>(request: Request<Incoming>) -
+@@ -628,3 +631,50 @@ async fn read_json<T: serde::de::DeserializeOwned>(request: Request<Incoming>) -
      let bytes = timeout(CLIENT_TIMEOUT, read).await.ok()?.ok()?.to_bytes();
      serde_json::from_slice(&bytes).ok()
  }
 +
-+/// `GET /<route>` of an installed extension: its snapshot, read on a blocking thread; 404 when it
-+/// has none. `deep=1` (or `true`) asks for its fuller one.
++/// `GET /<route>` of an installed extension: its snapshot, read on a blocking thread; 404 only
++/// when it has none, 500 with the reason when reading it failed (the hook panicked or its task was
++/// cancelled), so a client tells a missing route from a broken one. `deep=1` (or `true`) asks for
++/// its fuller one.
 +async fn extension_diagnostics(request: &Request<Incoming>, route: &str) -> Response<Body> {
 +    let Some(hook) = concord_common::ext::diagnostics(route) else {
 +        return not_found_text();
@@ -28,6 +30,38 @@ index 54447d3..0cc28b3 100644
 +    let deep = matches!(query(request.uri(), "deep").as_deref(), Some("1" | "true"));
 +    match tokio::task::spawn_blocking(move || hook.snapshot(deep)).await {
 +        Ok(Some(body)) => json(&body),
-+        _ => not_found_text(),
++        Ok(None) => not_found_text(),
++        Err(err) => extension_diagnostics_failed(route, &err),
++    }
++}
++
++/// The 500 of a diagnostics hook whose snapshot did not finish.
++fn extension_diagnostics_failed(route: &str, err: &tokio::task::JoinError) -> Response<Body> {
++    error(
++        StatusCode::INTERNAL_SERVER_ERROR,
++        &format!("{route} diagnostics failed: {err}"),
++    )
++}
++
++#[cfg(test)]
++mod extension_diagnostics_tests {
++    use super::*;
++
++    /// concord-kite 0004: a hook that panics answers 500 with the panic's text, not 404.
++    #[tokio::test]
++    async fn a_panicking_hook_answers_500_with_the_reason() {
++        let err = tokio::task::spawn_blocking(|| -> Option<Value> { panic!("snapshot bug") })
++            .await
++            .unwrap_err();
++        let response = extension_diagnostics_failed("ebpf", &err);
++        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
++        let body = response.into_body().collect().await.unwrap().to_bytes();
++        let body: Value = serde_json::from_slice(&body).unwrap();
++        let message = body["message"].as_str().unwrap();
++        assert!(
++            message.starts_with("ebpf diagnostics failed: "),
++            "{message}"
++        );
++        assert!(message.contains("snapshot bug"), "{message}");
 +    }
 +}

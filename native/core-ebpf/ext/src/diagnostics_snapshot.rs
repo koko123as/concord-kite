@@ -660,16 +660,24 @@ impl ListenerDiagnostics {
     }
 
     /// diagnostics_snapshot.go::Diagnostics (uncached).
+    ///
+    /// r13 ③: both locks are taken over when a panic poisoned them (`into_inner`): the instance id
+    /// is set once and never half-written, and the counter-sample recorder only keeps one entry per
+    /// source, replaced whole, so a snapshot that panicked leaves nothing to protect. Before, one
+    /// panic inside `build_snapshot_sampled` (which runs with the recorder locked) made every later
+    /// GET /ebpf panic on `unwrap`. Reference: sing-box e04d310 diagnostics_snapshot.go:44-56 and
+    /// :491-507 guard these with Go mutexes, which a panic does not poison; NetProxy dfa0788 has no
+    /// counterpart (see `DiagnosticsApiCache` in core-ebpf-config for the cache half).
     pub fn diagnostics(&self) -> EbpfRuntimeDiagnostics {
         let id = {
-            let mut id = self.instance_id.lock().unwrap();
+            let mut id = self.instance_id.lock().unwrap_or_else(|e| e.into_inner());
             if id.is_empty() {
                 *id = rand_text();
             }
             id.clone()
         };
         let view = (self.view)();
-        build_snapshot_sampled(&self.spec, &id, view, &mut self.samples.lock().unwrap())
+        build_snapshot_sampled(&self.spec, &id, view, &mut self.samples.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -1768,6 +1776,49 @@ mod tests {
         assert_eq!((d.map_occupancy.status.as_str(), d.map_occupancy.error.as_str()), ("pass", ""));
         let owners = runtime(None).kernel_owners();
         assert!(owners.wired.is_empty() && owners.unwired.is_empty());
+    }
+
+    /// r13 ③ (sing-box e04d310 diagnostics_api.go:17-28, :66-67; diagnostics_snapshot.go:44-56,
+    /// :491-507 — Go mutexes are not poisoned): a snapshot or a kernel scan that panics fails only
+    /// its own request; later GET /ebpf and deep requests answer, poisoned locks included.
+    #[test]
+    fn r13_a_panicking_snapshot_does_not_break_later_requests() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fail = Arc::new(AtomicBool::new(true));
+        let f = fail.clone();
+        let p = ListenerDiagnostics::new(spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled), move || {
+            if f.swap(false, Ordering::SeqCst) {
+                panic!("view bug");
+            }
+            RuntimeView::default()
+        })
+        .with_kernel_owners(|| panic!("owners bug"));
+        assert!(catch_unwind(AssertUnwindSafe(|| p.ebpf_diagnostics())).is_err());
+        assert_eq!(p.ebpf_diagnostics().tag, "kite-ebpf");
+        // locks a panic poisoned while held are taken over
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _id = p.instance_id.lock().unwrap();
+            let _samples = p.samples.lock().unwrap();
+            panic!("poison");
+        }));
+        assert!(p.instance_id.is_poisoned() && p.samples.is_poisoned());
+        let id = p.diagnostics().instance_id;
+        assert_eq!(id.len(), 26);
+        // the kernel gate is freed by the panicking scan: the next deep request scans again
+        // (and panics again here) instead of waiting for its context and answering unknown
+        assert!(catch_unwind(AssertUnwindSafe(|| p.ebpf_kernel_runtime(&CancelToken::default()))).is_err());
+        let ctx = CancelToken::default();
+        let timer = {
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                ctx.cancel(core_ebpf_config::runtime_diagnostics::CONTEXT_DEADLINE_EXCEEDED);
+            })
+        };
+        let again = catch_unwind(AssertUnwindSafe(|| p.ebpf_kernel_runtime(&ctx)));
+        timer.join().unwrap();
+        assert!(again.is_err(), "the second request reached the scan: the slot was freed");
     }
 
     #[test]

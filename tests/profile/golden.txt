@@ -152,32 +152,9 @@ rc=1
 err: 模式只能是 full 或 nodes
 tree: (unchanged)
 ## profile [set] [P1] [interval] [12h]
-rc=0
-tree: order=P1 P2 P3  current=P1
-tree: P1/ 700
-tree:   config.yaml 600 33930850
-tree:   meta: name= newna me 
-tree:   meta: type=url
-tree:   meta: mode=full
-tree:   meta: updated=NOW
-tree:   meta: userinfo=upload=10; download=20; total=1000; expire=1900000000
-tree:   meta: interval=12
-tree:   meta: interval_user=1
-tree:   url: http://HOST/sub.yaml?token=s3cret
-tree: P2/ 700
-tree:   config.yaml 600 408069955
-tree:   meta: name=Mine
-tree:   meta: type=url
-tree:   meta: mode=full
-tree:   meta: updated=NOW
-tree:   meta: userinfo=
-tree:   url: http://HOST/bom.yaml
-tree: P3/ 700
-tree:   config.yaml 600 4103721185
-tree:   meta: name=本地配置
-tree:   meta: type=file
-tree:   meta: mode=nodes
-tree:   meta: updated=NOW
+rc=1
+err: 间隔必须是 0 到 8760 的整数小时
+tree: (unchanged)
 ## profile [set] [P1] [interval] [99999]
 rc=1
 err: 间隔最多 8760 小时
@@ -200,8 +177,7 @@ tree:   meta: type=url
 tree:   meta: mode=full
 tree:   meta: updated=NOW
 tree:   meta: userinfo=upload=10; download=20; total=1000; expire=1900000000
-tree:   meta: interval=12
-tree:   meta: interval_user=1
+tree:   meta: interval=6
 tree:   url: http://HOST/sub2.yaml
 tree: P2/ 700
 tree:   config.yaml 600 408069955
@@ -235,8 +211,7 @@ tree:   meta: type=url
 tree:   meta: mode=full
 tree:   meta: updated=NOW
 tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
-tree:   meta: interval=12
-tree:   meta: interval_user=1
+tree:   meta: interval=48
 tree:   url: http://HOST/sub2.yaml
 tree: P2/ 700
 tree:   config.yaml 600 408069955
@@ -285,8 +260,7 @@ tree:   meta: type=url
 tree:   meta: mode=full
 tree:   meta: updated=NOW
 tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
-tree:   meta: interval=12
-tree:   meta: interval_user=1
+tree:   meta: interval=48
 tree:   url: http://HOST/sub2.yaml
 tree: P2/ 700
 tree:   config.bak 600 408069955
@@ -313,8 +287,7 @@ tree:   meta: type=url
 tree:   meta: mode=full
 tree:   meta: updated=NOW
 tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
-tree:   meta: interval=12
-tree:   meta: interval_user=1
+tree:   meta: interval=48
 tree:   url: http://HOST/sub2.yaml
 tree: P2/ 700
 tree:   config.bak 600 408069955
@@ -350,8 +323,7 @@ tree:   meta: type=url
 tree:   meta: mode=full
 tree:   meta: updated=NOW
 tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
-tree:   meta: interval=12
-tree:   meta: interval_user=1
+tree:   meta: interval=48
 tree:   url: http://HOST/sub2.yaml
 tree: P2/ 700
 tree:   config.bak 600 408069955
@@ -388,8 +360,7 @@ tree:   meta: type=url
 tree:   meta: mode=full
 tree:   meta: updated=NOW
 tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
-tree:   meta: interval=12
-tree:   meta: interval_user=1
+tree:   meta: interval=48
 tree:   url: http://HOST/sub2.yaml
 tree: P2/ 700
 tree:   config.bak 600 408069955
@@ -419,8 +390,7 @@ tree:   meta: type=url
 tree:   meta: mode=full
 tree:   meta: updated=NOW
 tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
-tree:   meta: interval=12
-tree:   meta: interval_user=1
+tree:   meta: interval=48
 tree:   meta: script_updated=NOW
 tree:   script.js 600 99686041
 tree:   script_url: http://HOST/script.js
@@ -459,7 +429,7 @@ err: 脚本下载失败，没有改动：127.0.0.1：服务器返回错误（cur
 tree: (unchanged)
 ## profile [put-script] [P1] [ftp://x.example/s.js]
 rc=1
-err: 脚本地址只支持 http 或 https
+err: 脚本地址要以 http:// 或 https:// 开头
 tree: (unchanged)
 ## profile [update] [P1]
 rc=0
@@ -486,8 +456,7 @@ tree:   meta: type=url
 tree:   meta: mode=full
 tree:   meta: updated=NOW
 tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
-tree:   meta: interval=12
-tree:   meta: interval_user=1
+tree:   meta: interval=48
 tree:   meta: script_updated=NOW
 tree:   script.js 600 99686041
 tree:   script_url: http://HOST/script.js
@@ -524,8 +493,7 @@ tree:   meta: type=url
 tree:   meta: mode=full
 tree:   meta: updated=NOW
 tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
-tree:   meta: interval=12
-tree:   meta: interval_user=1
+tree:   meta: interval=48
 tree:   meta: script_updated=NOW
 tree:   script.js 600 99686041
 tree:   script_url: http://HOST/script.js
@@ -562,8 +530,7 @@ tree:   meta: type=url
 tree:   meta: mode=full
 tree:   meta: updated=NOW
 tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
-tree:   meta: interval=12
-tree:   meta: interval_user=1
+tree:   meta: interval=48
 tree:   meta: script_updated=NOW
 tree:   script.js 600 99686041
 tree:   script_url: http://HOST/script.js
@@ -586,7 +553,7 @@ err: 配置不存在
 tree: (unchanged)
 ## profile [list]
 rc=0
-out: [{"id":"P1","name":" newna me ","type":"url","mode":"full","updated":NOW,"interval":12,"current":true,"hasConfig":true,"rules":0,"script":"remote","userinfo":{"upload":1,"download":2,"total":3,"expire":4}},{"id":"P2","name":"Mine","type":"url","mode":"full","updated":NOW,"interval":0,"current":false,"hasConfig":true,"rules":3,"script":"none","userinfo":null}]
+out: [{"id":"P1","name":" newna me ","type":"url","mode":"full","updated":NOW,"interval":48,"current":true,"hasConfig":true,"rules":0,"script":"remote","userinfo":{"upload":1,"download":2,"total":3,"expire":4}},{"id":"P2","name":"Mine","type":"url","mode":"full","updated":NOW,"interval":0,"current":false,"hasConfig":true,"rules":3,"script":"none","userinfo":null}]
 tree: (unchanged)
 ## profile [delete] [P1]
 rc=0

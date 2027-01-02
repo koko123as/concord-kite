@@ -1,11 +1,12 @@
 //! Minimal HTTP/1.x server for the panel: 127.0.0.1 only, one thread per connection, one request
 //! per connection (Connection: close, like busybox httpd + CGI did). Static files come from run/ui;
 //! /cgi-bin/api is answered natively (api.rs).
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::util::Paths;
@@ -55,16 +56,31 @@ impl Response {
 /// Request line plus headers, all of them (NetProxy: MaxHeaderBytes 16 KiB, httpapi/server.go:159)
 const MAX_HEADER: usize = 16 * 1024;
 pub const MAX_BODY: usize = 16 * 1024 * 1024;
-const MAX_CONN: usize = 32;
+/// The API's one path (every other path is a static panel file)
+pub const API_PATH: &str = "/cgi-bin/api";
+/// Connection threads at most (r13 http-review #2: was 32, all of them open to a client that
+/// sent nothing). Inside it the two phases any local app can hold without the token have caps of
+/// their own, so the rest is always left for the panel's API requests: MAX_HEAD connections
+/// still sending their request line and headers (the oldest is closed for a new one) and
+/// MAX_STATIC static-file answers being written.
+const MAX_CONN: usize = 64;
+/// Connections in their header phase at most; a new connection past it closes the oldest one
+/// still in that phase ([`HeadSlot`]), so idle connections cannot keep the panel out
+const MAX_HEAD: usize = 32;
+/// Static panel files being answered at once at most; past it 503 + Retry-After (a client that
+/// reads a big file slowly holds one of these, never an API request's room)
+const MAX_STATIC: usize = 24;
+static STATIC: AtomicUsize = AtomicUsize::new(0);
 /// Held-back answers (a wrong token) waiting out their delay outside the MAX_CONN slots, at most;
-/// while full, api.rs answers a request whose token is not yet compared with 503 (bughunt2 #8)
-const MAX_HELD: usize = MAX_CONN;
+/// while full, api.rs answers a wrong token with 503 at once (r13 http-review #1: the right token
+/// is compared first and always let through; bughunt2 #8)
+const MAX_HELD: usize = 32;
 static HELD: AtomicUsize = AtomicUsize::new(0);
 /// 503 busy answers (written, then lingered) on their own threads, at most; past it a
 /// connection is closed unanswered as before (bughunt2 #8)
 const MAX_BUSY: usize = 8;
 
-/// Whether the held-back answers are at their cap (api.rs access, before the token is compared)
+/// Whether the held-back answers are at their cap (api.rs access, after a wrong token)
 pub fn held_full() -> bool {
     HELD.load(Ordering::SeqCst) >= MAX_HELD
 }
@@ -81,9 +97,91 @@ impl<T: std::ops::Deref<Target = AtomicUsize>> Drop for Release<T> {
 /// client that trickles one byte every few seconds no longer holds a connection slot for ever.
 const HEADER_TIME: Duration = Duration::from_secs(5);
 const REQUEST_TIME: Duration = Duration::from_secs(15);
-/// Time for writing the whole answer (NetProxy sets a 15 s write deadline on its answers,
-/// httpapi/apps.go readAppIcon; the biggest answers here are logs and profile YAML)
-const WRITE_TIME: Duration = Duration::from_secs(30);
+/// Writing the answer (r13 http-review #2): not one deadline for the whole answer (30 s before,
+/// however small it was, so a client that stopped reading held its slot that long) but a
+/// minimum rate: by WRITE_GRACE + bytes / WRITE_MIN_RATE after the start every byte so far must
+/// be out. NetProxy sets fixed write deadlines (15 s for an icon, httpapi/apps.go:136; 1 min for
+/// a panel file, httpapi/panel.go:55) and has no connection cap; here the slots are capped, so a
+/// slow reader must not keep one longer than its answer needs at a modest rate.
+const WRITE_GRACE: Duration = Duration::from_secs(5);
+const WRITE_MIN_RATE: u64 = 32 * 1024;
+
+/// When the first `n` bytes of an answer written from `start` must be out
+fn write_deadline(start: Instant, n: usize) -> Instant {
+    start + WRITE_GRACE + Duration::from_millis((n as u64).saturating_mul(1000) / WRITE_MIN_RATE)
+}
+
+/// The panel's port, fixed once when `serve` binds it (r13 http-review #8: the Host / Origin
+/// check used to read WEB_PORT again on every request, untruncated, while the listener took it
+/// `as u16`); 0 before (tests, the CLI): api.rs then reads it the same way serve does (web::port).
+static PORT: AtomicU16 = AtomicU16::new(0);
+
+/// The port `serve` listens on, once it is listening
+pub fn serving_port() -> Option<u16> {
+    Some(PORT.load(Ordering::SeqCst)).filter(|&p| p != 0)
+}
+
+/// A connection in its header phase (request line and headers not all read yet), registered so
+/// a new connection can close the oldest one when MAX_HEAD are waiting (r13 http-review #2: 32
+/// connections that send nothing used to hold every slot for HEADER_TIME, again and again). A
+/// panel request sends its headers at once, so the oldest waiting one is never it. Given back
+/// when its headers are read or the connection ends, however that happens.
+struct HeadSlot(u64);
+
+struct Heads {
+    next: u64,
+    conns: VecDeque<(u64, TcpStream)>,
+}
+
+static HEADS: Mutex<Heads> = Mutex::new(Heads { next: 0, conns: VecDeque::new() });
+
+fn heads() -> std::sync::MutexGuard<'static, Heads> {
+    HEADS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl HeadSlot {
+    /// None: the socket could not be shared (out of descriptors); the connection is dropped
+    fn register(s: &TcpStream) -> Option<HeadSlot> {
+        let c = s.try_clone().ok()?;
+        let mut h = heads();
+        while h.conns.len() >= MAX_HEAD {
+            match h.conns.pop_front() {
+                // its read fails at once: the thread ends without an answer (like a timeout)
+                Some((_, old)) => {
+                    let _ = old.shutdown(std::net::Shutdown::Both);
+                }
+                None => break,
+            }
+        }
+        let id = h.next;
+        h.next += 1;
+        h.conns.push_back((id, c));
+        Some(HeadSlot(id))
+    }
+}
+
+impl Drop for HeadSlot {
+    fn drop(&mut self) {
+        let mut h = heads();
+        if let Some(i) = h.conns.iter().position(|(id, _)| *id == self.0) {
+            h.conns.remove(i);
+        }
+    }
+}
+
+/// A static answer's slot (MAX_STATIC), None when they are all taken
+fn take_static() -> Option<Release<&'static AtomicUsize>> {
+    take_slot(&STATIC, MAX_STATIC)
+}
+
+/// One of `max` slots counted in `c`, given back on drop; None when all are taken
+fn take_slot(c: &'static AtomicUsize, max: usize) -> Option<Release<&'static AtomicUsize>> {
+    if c.fetch_add(1, Ordering::SeqCst) >= max {
+        c.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+    Some(Release(c))
+}
 
 /// Why a request could not be read, with the answer it gets (None: the connection is dropped).
 #[derive(Debug, PartialEq)]
@@ -283,9 +381,13 @@ fn read_request(
     s: &mut TcpStream,
     paths: &Paths,
     gate: fn(&Paths, &Request) -> Option<Response>,
+    head_slot: Option<HeadSlot>,
 ) -> Result<Request, Option<Response>> {
     let start = Instant::now();
-    let (mut req, pre) = read_head(s, start).map_err(|e| e.answer())?;
+    let head_read = read_head(s, start);
+    // the header phase is over, however it ended (r13 http-review #2)
+    drop(head_slot);
+    let (mut req, pre) = head_read.map_err(|e| e.answer())?;
     // a refusal of a HEAD is headers only too (r12: NetProxy's net/http never writes a body to HEAD)
     let head = req.method == "HEAD";
     let mark = |r: Option<Response>| r.map(|r| Response { head_only: head, ..r });
@@ -297,8 +399,8 @@ fn read_request(
     Ok(req)
 }
 
-/// The answer, all of it within WRITE_TIME (a client that stops reading a big answer no longer
-/// holds its thread and connection slot). `head` or `r.head_only`: the headers alone, with the
+/// The answer, at no less than the minimum rate ([`write_deadline`]: a client that stops reading
+/// a big answer no longer holds its thread and connection slot). `head` or `r.head_only`: the headers alone, with the
 /// Content-Length the body would have (the answer to a HEAD).
 fn write_response(s: &mut TcpStream, r: &Response, head: bool) {
     let head = head || r.head_only;
@@ -307,16 +409,21 @@ fn write_response(s: &mut TcpStream, r: &Response, head: bool) {
         h.push_str(&format!("{k}: {v}\r\n"));
     }
     h.push_str("Connection: close\r\n\r\n");
-    let deadline = Instant::now() + WRITE_TIME;
+    let start = Instant::now();
+    let mut done = 0usize;
     let mut put = |mut b: &[u8]| -> bool {
         while !b.is_empty() {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let part = b.len().min(64 * 1024);
+            let left = write_deadline(start, done + part).saturating_duration_since(Instant::now());
             if left.is_zero() || s.set_write_timeout(Some(left)).is_err() {
                 return false;
             }
-            match s.write(&b[..b.len().min(64 * 1024)]) {
+            match s.write(&b[..part]) {
                 Ok(0) => return false,
-                Ok(n) => b = &b[n..],
+                Ok(n) => {
+                    b = &b[n..];
+                    done += n;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => return false,
             }
@@ -363,7 +470,7 @@ fn not_found() -> Response {
 pub fn static_file(paths: &Paths, url: &str) -> Response {
     let rel = url.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
-    let rel = percent_decode(rel);
+    let rel = path_decode(rel);
     let rp = Path::new(&rel);
     if rp.components().any(|c| !matches!(c, Component::Normal(_))) {
         return not_found();
@@ -384,14 +491,25 @@ pub fn static_file(paths: &Paths, url: &str) -> Response {
     r
 }
 
-/// %XX and + decoding of a query value or path
+/// %XX and + decoding of a query value (form encoding: `+` is a space)
 pub fn percent_decode(s: &str) -> String {
+    decode(s, true)
+}
+
+/// %XX decoding of a URL path: `+` stays `+` (r13 http-review #7: a static file named with a `+`
+/// was looked for with a space and answered 404). NetProxy serves its panel from Go's
+/// r.URL.Path (httpapi/panel.go:21), which net/url unescapes in path mode, where `+` is itself.
+pub fn path_decode(s: &str) -> String {
+    decode(s, false)
+}
+
+fn decode(s: &str, plus_is_space: bool) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'+' => out.push(b' '),
+            b'+' if plus_is_space => out.push(b' '),
             b'%' if i + 2 < b.len() => {
                 let h = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|x| u8::from_str_radix(x, 16).ok());
                 match h {
@@ -418,10 +536,11 @@ pub fn serve(
     handler: fn(&Paths, &Request) -> Response,
 ) -> std::io::Result<()> {
     let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    PORT.store(port, Ordering::SeqCst);
     let live = Arc::new(AtomicUsize::new(0));
     let busy = Arc::new(AtomicUsize::new(0));
     for conn in l.incoming() {
-        let Ok(mut s) = conn else { continue };
+        let Ok(s) = conn else { continue };
         // A:127.0.0.1 D:* (the old httpd.conf)
         if s.peer_addr().map(|a| a.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap_or(true) {
             continue;
@@ -430,40 +549,82 @@ pub fn serve(
             refuse_busy(s, &busy);
             continue;
         }
+        let Some(head) = HeadSlot::register(&s) else { continue };
         live.fetch_add(1, Ordering::SeqCst);
+        // the slot is given back however the thread ends, and also when it never starts: the
+        // guards move into the closure, which is dropped when the spawn fails
+        let release = Release(live.clone());
         let paths = paths.clone();
-        let live2 = live.clone();
-        std::thread::spawn(move || {
-            // the slot is given back however the thread ends
-            let release = Release(live2);
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let mut s = s;
             let _ = s.set_nodelay(true);
-            let held = handle_conn(&mut s, &paths, gate, handler);
+            let held = serve_conn(&mut s, &paths, gate, handler, Some(head));
             // a held-back answer waits out its delay with the slot already given back (bughunt2 #8)
             drop(release);
             if let Some(r) = held {
                 answer_held(&mut s, &r);
             }
         });
+        // r13 http-review #4: std::thread::spawn panicked when no thread could be made (RLIMIT_NPROC,
+        // memory), and a panic aborts the daemon (panic = "abort"); now that connection is closed
+        // unanswered and the server goes on. (NetProxy: a goroutine per connection, Go's net/http
+        // Server.Serve, which has no such failure to handle.)
+        if let Err(e) = spawned {
+            eprintln!("concordd: panel connection dropped, no thread: {e}");
+        }
     }
     Ok(())
 }
 
 /// One connection's request and answer. Some(answer): an answer with a delay, not yet written;
 /// the caller gives its connection slot back and then calls [`answer_held`].
+#[cfg(test)]
 fn handle_conn(
     s: &mut TcpStream,
     paths: &Paths,
     gate: fn(&Paths, &Request) -> Option<Response>,
     handler: fn(&Paths, &Request) -> Response,
 ) -> Option<Response> {
-    match read_request(s, paths, gate) {
+    serve_conn(s, paths, gate, handler, None)
+}
+
+/// [`handle_conn`] with the connection's header-phase slot, given back once its headers are read
+fn serve_conn(
+    s: &mut TcpStream,
+    paths: &Paths,
+    gate: fn(&Paths, &Request) -> Option<Response>,
+    handler: fn(&Paths, &Request) -> Response,
+    head_slot: Option<HeadSlot>,
+) -> Option<Response> {
+    match read_request(s, paths, gate, head_slot) {
         Ok(req) => {
+            let head = req.method == "HEAD";
+            // a static answer holds one of MAX_STATIC while it is made and written; all taken:
+            // 503 at once, so slow readers of panel files never take an API request's room
+            let _static = if req.path != API_PATH {
+                match take_static() {
+                    Some(g) => Some(g),
+                    None => {
+                        write_response(s, &busy_response(), head);
+                        linger(s);
+                        return None;
+                    }
+                }
+            } else {
+                None
+            };
             let mut resp = handler(paths, &req);
-            resp.head_only |= req.method == "HEAD";
+            resp.head_only |= head;
             if !resp.delay.is_zero() {
                 return Some(resp);
             }
-            write_response(s, &resp, req.method == "HEAD");
+            write_response(s, &resp, head);
+            // r13 http-review #5: the answer used to be followed by a plain close, and bytes the
+            // client sent past its request (a pipelined request, more than its Content-Length)
+            // made the kernel reset the connection, so the client could lose the answer. Now as
+            // after a refusal: write side closed, the rest drained (bounded). NetProxy gets this
+            // from Go's net/http closeWriteAndWait on every closing connection.
+            linger(s);
         }
         Err(Some(r)) => {
             if !r.delay.is_zero() {
@@ -501,7 +662,8 @@ fn refuse_busy(s: TcpStream, busy: &Arc<AtomicUsize>) {
     }
     let slot = Release(busy.clone());
     let mut s = s;
-    std::thread::spawn(move || {
+    // (r13 http-review #4: no thread, no answer; the slot goes back with the dropped closure)
+    let _ = std::thread::Builder::new().spawn(move || {
         let _slot = slot;
         answer_busy(&mut s);
     });
@@ -527,6 +689,110 @@ mod tests {
         assert_eq!(percent_decode("a%20b+c%E6%96%B0"), "a b c新");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz"), "%zz");
+        // r13 http-review #7: a path keeps its `+` (Go net/url path unescaping, NetProxy
+        // httpapi/panel.go:21 r.URL.Path); %2B is a `+` too
+        assert_eq!(path_decode("assets/a+b%20c%2B.js"), "assets/a+b c+.js");
+    }
+
+    #[test]
+    fn static_file_with_a_plus_in_its_name() {
+        // r13 http-review #7: looked for with a space before, so 404
+        let d = std::env::temp_dir().join(format!("concordd-r13-plus-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("run/ui/assets")).unwrap();
+        std::fs::write(d.join("run/ui/assets/c++.js"), b"x").unwrap();
+        let p = Paths { dir: d.clone(), run: d.join("run"), ..Paths::from_env() };
+        assert_eq!(static_file(&p, "/assets/c++.js").status, "200 OK");
+        assert_eq!(static_file(&p, "/assets/c%2B%2B.js").status, "200 OK");
+        assert_eq!(static_file(&p, "/assets/c  .js").status, "404 Not Found");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn idle_connections_give_way_to_new_ones() {
+        // r13 http-review #2: MAX_HEAD connections that send nothing no longer hold every slot:
+        // a new one closes the oldest still in its header phase (NetProxy has no cap, Go
+        // net/http; ReadHeaderTimeout 5 s, httpapi/server.go:159). HEADS is shared: only this
+        // test registers.
+        let mut idle = Vec::new();
+        for _ in 0..MAX_HEAD {
+            let (c, s) = pair();
+            let slot = HeadSlot::register(&s).unwrap();
+            idle.push((c, s, slot));
+        }
+        let (_c, s) = pair();
+        let newest = HeadSlot::register(&s).unwrap();
+        // the oldest's server side was shut down: its client reads the end at once
+        let (c0, _, _) = &mut idle[0];
+        c0.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut b = [0u8; 1];
+        assert_eq!(c0.read(&mut b).unwrap(), 0);
+        // the second oldest is still open
+        let (c1, _, _) = &mut idle[1];
+        c1.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        assert!(c1.read(&mut b).is_err());
+        assert_eq!(heads().conns.len(), MAX_HEAD);
+        // a slot is given back when its headers are read (dropped)
+        drop(newest);
+        assert_eq!(heads().conns.len(), MAX_HEAD - 1);
+        drop(idle);
+        assert!(heads().conns.is_empty());
+    }
+
+    #[test]
+    fn static_answers_are_capped() {
+        // r13 http-review #2: slow readers of panel files hold at most MAX_STATIC slots (past it a
+        // static request gets busy_response at once, serve_conn); the API is not counted there.
+        // A counter of its own: STATIC is shared with the tests that serve static files.
+        static C: AtomicUsize = AtomicUsize::new(0);
+        let held: Vec<_> = std::iter::from_fn(|| take_slot(&C, MAX_STATIC)).take(MAX_STATIC + 5).collect();
+        assert_eq!(held.len(), MAX_STATIC);
+        assert!(take_slot(&C, MAX_STATIC).is_none());
+        drop(held);
+        assert_eq!(C.load(Ordering::SeqCst), 0);
+        assert!(take_slot(&C, MAX_STATIC).is_some());
+        // the caps leave room for the API inside MAX_CONN
+        const { assert!(MAX_HEAD + MAX_STATIC < MAX_CONN) };
+        let b = busy_response();
+        assert!(b.status.starts_with("503 ") && b.headers.iter().any(|h| h.0 == "Retry-After"));
+    }
+
+    #[test]
+    fn answer_survives_bytes_past_the_request() {
+        // r13 http-review #5: a client that sent more than its request (a pipelined second one)
+        // used to have the answer reset by the close; now the write side is closed and the rest
+        // drained first, as after a refusal
+        let d = std::env::temp_dir().join(format!("concordd-r13-extra-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("run/ui")).unwrap();
+        std::fs::write(d.join("run/ui/index.html"), vec![b'p'; 200 * 1024]).unwrap();
+        let p = Paths { dir: d.clone(), run: d.join("run"), ..Paths::from_env() };
+        let (mut c, mut s) = pair();
+        let mut req = b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9091\r\n\r\n".to_vec();
+        req.extend_from_slice(&[b'x'; 32 * 1024]);
+        c.write_all(&req).unwrap();
+        let srv = std::thread::spawn(move || handle_conn(&mut s, &p, crate::api::gate, crate::api::handle));
+        // the client reads slowly at first, then closes its side
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = c.shutdown(std::net::Shutdown::Write);
+        let mut got = Vec::new();
+        let r = c.read_to_end(&mut got);
+        assert!(srv.join().unwrap().is_none());
+        assert!(r.is_ok(), "{r:?}");
+        let (h, body) = split_answer(&got);
+        assert!(h.starts_with("HTTP/1.1 200 "), "{h}");
+        assert_eq!(body.len(), 200 * 1024);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn write_deadline_is_a_minimum_rate() {
+        // r13 http-review #2: a small answer to a client that stops reading is given up after
+        // WRITE_GRACE, not 30 s; a big one gets time in proportion to its size
+        let t = Instant::now();
+        assert_eq!(write_deadline(t, 0), t + WRITE_GRACE);
+        assert_eq!(write_deadline(t, 64 * 1024), t + WRITE_GRACE + Duration::from_secs(2));
+        assert_eq!(write_deadline(t, 16 * 1024 * 1024), t + WRITE_GRACE + Duration::from_secs(512));
     }
 
     /// a connected pair: (client, server side)
@@ -666,23 +932,23 @@ mod tests {
         )
         .unwrap();
         let t0 = Instant::now();
-        let e = read_request(&mut s, &p, refuse).err().unwrap().unwrap();
+        let e = read_request(&mut s, &p, refuse, None).err().unwrap().unwrap();
         assert_eq!(e.status, "401 Unauthorized");
         assert!(t0.elapsed() < Duration::from_secs(2));
         // with the token the body is read
         let (mut c, mut s) = pair();
         c.write_all(b"POST /x HTTP/1.1\r\nX-Token: t\r\nContent-Length: 2\r\n\r\nok").unwrap();
-        let r = read_request(&mut s, &p, refuse).ok().unwrap();
+        let r = read_request(&mut s, &p, refuse, None).ok().unwrap();
         assert_eq!(r.body, b"ok");
         // a chunked body with the token: 411, the handler never sees it
         let (mut c, mut s) = pair();
         c.write_all(b"POST /x HTTP/1.1\r\nX-Token: t\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").unwrap();
-        let e = read_request(&mut s, &p, refuse).err().unwrap().unwrap();
+        let e = read_request(&mut s, &p, refuse, None).err().unwrap().unwrap();
         assert_eq!(e.status, "411 Length Required");
         // a peer that connects and goes away: no answer at all
         let (c, mut s) = pair();
         drop(c);
-        assert!(read_request(&mut s, &p, refuse).err().unwrap().is_none());
+        assert!(read_request(&mut s, &p, refuse, None).err().unwrap().is_none());
     }
 
     #[test]
@@ -694,13 +960,13 @@ mod tests {
         c.write_all(format!("POST /index.html HTTP/1.1\r\nHost: h\r\nContent-Length: {MAX_BODY}\r\n\r\n").as_bytes())
             .unwrap();
         let t0 = Instant::now();
-        let e = read_request(&mut s, &p, crate::api::gate).err().unwrap().unwrap();
+        let e = read_request(&mut s, &p, crate::api::gate, None).err().unwrap().unwrap();
         assert_eq!(e.status, "405 Method Not Allowed");
         assert!(t0.elapsed() < Duration::from_secs(2));
         // a GET with a body: 413, equally on the headers
         let (mut c, mut s) = pair();
         c.write_all(format!("GET / HTTP/1.1\r\nContent-Length: {MAX_BODY}\r\n\r\n").as_bytes()).unwrap();
-        let e = read_request(&mut s, &p, crate::api::gate).err().unwrap().unwrap();
+        let e = read_request(&mut s, &p, crate::api::gate, None).err().unwrap().unwrap();
         assert_eq!(e.status, "413 Payload Too Large");
         assert!(t0.elapsed() < Duration::from_secs(2));
     }

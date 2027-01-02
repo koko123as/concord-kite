@@ -808,3 +808,127 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - 决定（r12 bughunt B3，APK 读取上限）：`Zip::read` 先按中央目录声明的大小判断再分配：stored 条目要求压缩前后大小相同且 ≤ 上限，deflate 条目压缩后与解压后都 ≤ 上限（原来放行到 4×上限+1 KiB）；resources.arsc 上限 64 MiB→16 MiB（`apk::ARSC_MAX`），超出即无图标（写 `.none`，面板显示占位）。单测 apk.rs entry_sizes_bounded_before_reading / oversized_resource_table_means_no_icon。
 - 引用：NetProxy 不解析 APK，由 PackageManager 出图，daemon 只收 ≤256 KiB 的图标（httpapi/apps.go:93-137 readAppIcon，:109）。
 - 理由：两个 APP_ICONS 槽同时读大 APK 时，原上限可分配数百 MiB，concordd 受 OOM 保护，内存压力转给前台应用；16 MiB 覆盖常见应用，超出者退化为占位（有意与 NetProxy 不同：NetProxy 没有这一步）。
+## DP-1（ck33 数据面审计）：切网时谁调用 `Engine::reset_network`：已定（listener 的默认接口监视器）
+
+- 现象（确认，按代码）：核心只在控制 API `network.update`（`interface_changed=true`）里 reset；Linux/Android 上核心自带的
+  网络监视只移 epoch；本仓库此前没有任何 `reset_network()` 调用，所以切网后核心不关旧连接、不清 DNS、不重置出站会话，
+  `subscribe_network_change` 的订阅方（ext interfaces 的 `interface_updated`、fake6）从不执行。
+- 决定：ext 新增 `network_reset`：listener 级的一对网络监视器 / 默认接口监视器（`StartState::listener_network`，TC 接口监视器
+  改为注册在同一对上，不再各建一对），inbound 全部起好后（含 fake6）在默认接口监视器上挂 reset 回调，默认接口真的变化时调
+  `deps.engine.reset_network()`（通用扩展点，补丁 0001 已有，不改核心补丁）；listener 关闭时先摘回调再关这对监视器。
+  - 启动首检不 reset（包括首检失败、之后才拿到结果的那次）；A→A 不 reset（监视器只在变化时回调）；默认路由消失（None）不 reset，
+    之后出现的默认接口算一次变化（A→无→B、A→无→A 各 reset 一次）。
+- sing-box 引用（确认，e04d310）：route/network.go:132-153（Linux/Android 默认建 NetworkUpdateMonitor + DefaultInterfaceMonitor）、
+  :201-206（`interfaceMonitor.RegisterCallback(r.notifyInterfaceUpdate)`）、:638-646（置 `networkResetPending`，started 后才分发）、
+  :673-677（无默认接口时 "missing default interface" 返回、不 reset）、:720-735（更新默认接口后 `ResetNetwork`）、
+  :584-611（`ResetNetwork` → inbound `InterfaceUpdated` → `router.ResetNetwork`）。NetProxy dfa0788 用的就是这个 sing-box。
+- 与上游的差别（决定 + 理由）：sing-box 的首检也置 `networkResetPending`，:257-259 启动时分发，于是 box 启动时 reset 一次；
+  那时还没有连接，等于空操作。kite-ebpf listener 是在运行中的核心里起的，每次应用配置都会重建，照搬会在每次改配置时关掉所有
+  连接，所以首检不 reset。reset 按 `tokio::runtime::Handle::try_current` 在 listener 启动时所在的运行时里执行（监视器回调在
+  自己的计时线程上）。gen 只产生一个 `type: ebpf` listener（gen.rs 丢弃 profile 自带的），故每次切网只 reset 一次（推断：
+  手写多个 ebpf listener 会各自 reset，后果只是多关一次连接）。
+- 顺带（推断）：E4「监视器启停窗口外的切网」在 listener 内不再出现——reset 只由这个 listener 自己在起好之后发起。
+- 单测：`ext/src/network_reset.rs` 四个（启动首检/A→A/A→B、首检迟到、无默认路由、关闭后不调），reset 以计数闭包代替
+  `EngineHooks::reset_network`。经核心事件总线到订阅方的测试见下文「r13 接口修复 / ① DP-1 合入」。
+- 2027-01-02 静态审查补丁（问题 8、9）：
+  - 问题 8（确认，按代码）：`NetworkReset::arm` 与 `TcInterfaceMonitor::start` 原先先读 `default_interface()` 再 `register`，
+    两步之间的默认接口变化两边都收不到（reset 会把之后第一次真变化当成启动首检、TC 环停在旧默认接口）。改为先 register 再读：
+    reset 在 gate 锁内 register + 读基线，与基线相同的那次回调在 `ResetGate::on_default` 里丢掉；TC 监视器先注册、再读、再
+    `activate`（未激活时回调只记名字不通知，`start` 末尾的 `notify_update` 补一轮）。参照 NetProxy dfa0788
+    `src/netproxyd/internal/worker/network_events_unix.go:89-101`（先订阅 netlink 再首次 `notify()` 读状态）、`network.go:232`（指纹相同跳过）。
+  - 问题 9（确认，按代码）：回调在 gate 锁外调 reset，`disarm` 返回后仍可能 reset。改为 reset 在 gate 锁内执行，`disarm`
+    在同一把锁上关 gate，因此会等正在跑的 reset 结束，之后不再 reset。参照 NetProxy `network.go:143-151`（取消后
+    `evaluationWait.Wait()` 等在跑的评估结束）。等待上限是一次 `Engine::reset_network`（推断：concord 7305c41
+    `crates/engine/src/engine.rs:566-574` 只关连接、清 DNS、重置出站会话，不关 listener、不等本 listener，不会反向等 disarm）。
+  - 单测：`network_reset.rs` `dp1_p8_change_during_arm_is_not_lost`、`dp1_p8_gate_drops_the_baseline_repeat`、
+    `dp1_p9_disarm_waits_for_a_running_reset`；`interfaces.rs` `p8_tc_monitor_keeps_a_change_made_while_attaching`。
+
+## r13 接口修复
+
+### r13 ebpf-iface（fix/r13-ebpf-iface，ebpf-interface-review-819ee8f 五条）
+
+- ① 切网不调 `reset_network`（DP-1）：决定 = 合入 fix/dp1-reset-network（f7c3760、ce79cf0，merge 保留原提交），实现与决定见上节「DP-1」。
+  参考：sing-box e04d310 route/network.go:720-735（新默认接口就位后 `ResetNetwork`）、:584-611（→ 各 inbound `InterfaceUpdated`）；
+  NetProxy dfa0788 跑的就是这个 sing-box（切网时核心 reset、eBPF inbound `InterfaceUpdated` 照跑），其 worker 对同样的 netlink 事件
+  重新评估（src/netproxyd/internal/worker/network.go:154-166）、先订阅再读（network_events_unix.go:89-101）。理由：kite 的核心不自带
+  默认接口监视，listener 自己的监视器是唯一能发起 reset 的地方。补测：ext `dp1_bus_tests::tc::r13_dp1_default_change_reaches_the_tc_monitor_through_the_bus`
+  （默认接口 wlan0→rmnet_data0 → `NetworkReset` → `EngineHooks::reset_network` → 按补丁 0002 总线形状的投递线程 → 真实
+  `TcInterfaceMonitor` 的订阅跑 `InterfaceUpdated`：generation 前进、cgroup `ResetNetworkState` 一次；停止后不再送达）、
+  `fake6::tests::r13_dp1_default_change_replans_fake6_through_the_bus`（同一链路到 fake6 订阅，`Fake6State::network_changed` 重算路由与规则）；
+  核心一侧 0002 `ext::tests::reset_network_reaches_network_subscribers`（真实 `Hooks::reset_network` → `Engine::reset_network` →
+  `concord-ext-events` 线程投递给 `subscribe_network_change` 订阅方，订阅丢弃后不再送达）。为什么拆成两半（确认）：ext 不在核心 workspace
+  成员里，dev-dependency 解析不到 concord-engine，且 core 作业 `--locked`，加依赖要改 0005 的 Cargo.lock 段；总线是 engine 的 pub(crate)。
+  未做：上节问题 14「fake6 改用 listener 级 `NetworkUpdateMonitor`」仍是待办（不在本次五条内）。
+- ② bypass_rule_set.rs 工作线程 spawn `expect`：决定 = 返回 `Err("start bypass rule-set worker: …")`，先 `scopes.stop(host)` 释放刚订阅的
+  规则集，listener 照常回滚（executor.rs `start_bypass_rule_sets` 已有 `Err` 分支）。参考：sing-box e04d310 inbound_policy.go:89-93
+  （启动刷新失败 `stopBypassRuleSetsLocked()` 后返回 err）；Go 的 `go`（:118）不会失败，NetProxy 无对应（没有规则集工作线程），按启动刷新失败
+  路径处理。理由：panic 发生在 listener start 里、无 `catch_unwind`，self-bypass 槽等不回滚。单测 config
+  `bypass_rule_set::tests::r13_worker_spawn_failure_is_an_error_and_stops_the_scopes`。
+- ③ 诊断锁：决定 = `DiagnosticsApiCache` 只在读 / 写时持锁、`compute` 放锁外，写回时只替换更旧的值；所有 `lock().unwrap()` 改
+  `unwrap_or_else(into_inner)`（runtime_diagnostics.rs、diagnostics_snapshot.rs `instance_id` / `samples`）；`KernelRuntimeGate` 的 busy
+  用 drop guard（`GateSlot`）释放。参考：sing-box diagnostics_api.go:17-28（`defer Unlock()`，Go mutex 不会中毒、net/http 恢复 handler panic）、
+  :66-67（`defer func(){ <-gate }()`）；NetProxy dfa0788 无诊断缓存（无对应），其 API 一律 `defer` 释放请求占用（httpapi/server.go:343
+  `defer group.Done()`、:352-353 `defer func(){ <-s.writeSlots }()`）。与上游差别：上游锁内计算只算一次；放锁外后同一过期窗口内的并发请求
+  可能各算一次（推断代价只是多一次快照）。理由：一次 panic 让 GET /ebpf 永久 panic、deep 永久 unknown。单测 config
+  `r13_cache_computes_outside_the_lock_and_survives_a_panic`、`r13_slow_compute_does_not_overwrite_a_fresher_value`、
+  `r13_kernel_gate_is_freed_when_the_scan_panics`；ext `diagnostics_snapshot::tests::r13_a_panicking_snapshot_does_not_break_later_requests`。
+- ④ 0004 JoinError 回 404：决定 = 只改 native/core-patches/0004：`Ok(Some)` 200、`Ok(None)` 404、`Err(JoinError)` 500，正文是控制器统一的
+  `{"message": "<route> diagnostics failed: <JoinError>"}`（含 panic 文本，同文件其它 500 的写法）。参考：NetProxy 无对应（不经 sing-box
+  控制器读诊断）；H2「永不 404」（sing-box started_service_ebpf.go:16-22）。理由：404 分不清「无此路由」与内部故障。单测 0004
+  `routes::extension_diagnostics_tests::a_panicking_hook_answers_500_with_the_reason`（CI core-ebpf-ext 作业新增步骤）；本地
+  `cargo xtask build-core --prepare` 六个补丁全部应用（确认）。
+- ⑤ diagnostics.rs H8 注释：原文「推断 0002 `ExtensionListeners::reconcile` 可能先起新 listener 再关旧的」与补丁不符——reconcile 先关
+  spec 变了 / 被删的 listener 再起新的，`ListenerSet::stop` 全关（确认，0002 ext.rs）。改为如实描述，实例校验保留为防御。NetProxy 无对应。
+  同一错误前提还出现在上文「问题 7」（fake6 close，「重载时新 listener 先起、旧的后关」），不在本次范围，未改（待另议）。
+- 审查第 5 条（GET /ebpf 与 `sing-box api ebpf` schema 不兼容）：不改，diagnostics.rs H7 已登记为有意偏离（concordd 不消费 GET /ebpf）。
+
+### HTTP 层（fix/r13-http-hardening，2027-01-02，审查：http-review-819ee8f 全 11 条）
+
+NetProxy 参照 dfa07887feae3994c6a1470ec9ed10461689054b（路径相对 `src/netproxyd/internal/`）。
+
+1. **错误 token 排队满时正确 token 也被 503**：已定——先常量时间比对 token，正确的一律放行；错误的才看 HELD：满则立即 503 + Retry-After，不满则 401 延迟 1 s。api() 里第二次 access 因此不会再把已放行的请求翻成 503。参考 `httpapi/server.go:320-324`（错误 secret 立即 401，无上限无等待）。理由：延迟是本项目自己的防猜测措施，不能反过来挡住面板；503 只给错误 token，给猜测者的信息不多于 NetProxy 的立即 401。实现 `api.rs check_token`，单测 `api::tests::right_token_passes_with_the_held_answers_full`。
+2. **全局 32 槽可被未认证连接占满**：已定——总线程上限 64；头阶段最多 32（`HeadSlot`，满时新连接关掉最早仍在头阶段的连接）；静态文件应答最多 24（满回 503）；余下至少 8 个始终留给 API。写超时改为最低速率：前 n 字节须在 5 s + n/32 KiB/s 内写完。参考 `httpapi/server.go:159`（ReadHeaderTimeout 5 s / ReadTimeout 15 s，Go net/http 无连接上限）、`httpapi/apps.go:136` 与 `httpapi/panel.go:55`（固定写截止 15 s / 1 min）。理由：NetProxy 每连接一个 goroutine 不设上限；这里是线程，必须设上限，于是按阶段分开计数并让空闲连接让位。单测 `http::tests::idle_connections_give_way_to_new_ones`、`static_answers_are_capped`、`write_deadline_is_a_minimum_rate`。
+3. **STATE_LOCK 陈旧判定**：已定——pid 为空/不可解析且锁目录 mtime 超过 5 s 视为遗留；pid 不是存活的 concordd（`util::pid_matches`，对 self_exe 与当前可执行文件，僵尸不算）视为遗留；写 pid 失败即删目录并放弃取锁。参考 `service/control.go:381-394`（processMatches）、`host/service_process_unix.go:52`（Z/X 不算存活）、`host/service_lock.go:58-70`（写 pid 失败删锁目录）；NetProxy 另用 flock（`processlock/lock.go:23-65`）由内核在持有者死亡时释放，本项目保留目录锁（脚本与 CLI 认它），改为核对持有者身份。理由：所有持锁者都是 concordd（守护进程、`concordd service`、升级任务、安装器；被升级替换的二进制以 " (deleted)" 名仍匹配）。`wifipolicy::tests::lock_busy_pass_is_lock_busy` 原用 pid 1 充当持锁者，改为以 sleep 拷贝成 bin/concordd 的进程（断言不变）。单测 `util::state_lock_tests::*`。未动：`service.rs take_lock`（CLI 自己的取锁循环，同样只看 /proc/<pid>，审查未列；tests/lock.rs 以 sleep 作持锁者），推断有同类问题，留待后续。
+4. **thread::spawn 失败 panic**：已定——`thread::Builder::spawn`，失败时闭包（含连接与槽位守卫）被丢弃、连接关闭、槽位归还，记一行 stderr（web.log）。NetProxy 无对应（Go 起 goroutine 不会失败），按「丢弃该连接、服务继续」处理。
+5. **成功路径不 linger**：已定——成功应答后同样 shutdown(Write) + 有界排空（64 KiB / 500 ms）。参考 Go net/http closeWriteAndWait（NetProxy 经 `httpapi/server.go:159` 的 http.Server 得到）。单测 `http::tests::answer_survives_bytes_past_the_request`。
+6. **appicon 返回 SVG**：已定——只收位图（`api::bitmap_type`，apk::icon 取图标与 appicon 应答都用它）。参考 `httpapi/apps.go:133`（应用图标只以 image/png 返回）。groupicon 保持原样（SVG + CSP sandbox）。单测 `api::tests::app_icons_are_bitmaps_only`。
+7. **静态路径把 + 当空格**：已定——静态路径用 `http::path_decode`（只解 %XX），查询串仍用表单解码。参考 `httpapi/panel.go:21`（r.URL.Path，Go 按路径规则反转义，+ 不变）。单测 `http::tests::decode`、`static_file_with_a_plus_in_its_name`。
+8. **端口截断 / 端口 80**：已定——`web::port_of`：WEB_PORT 在 1–65535 内取之，否则默认 9091（与 CONTROLLER_PORT 的 settings::port_value 一致）；serve 绑定时记下（`http::serving_port`），access 用同一个值；端口 80 时 Host/Origin 可不带端口。参考 `config/config.go:46-49`（无有效端口拒绝）、`httpapi/server.go:285-287`（80 端口补 ":80" 再比）。与 NetProxy 不同处：非法值不拒绝启动而回落默认值，理由是本项目已有 CONTROLLER_PORT 同样的回落约定，且面板挂掉无人拉起。service.rs 的三处面板地址提示也改用 port_of。单测 `api::tests::host_and_origin_on_the_panel_port`。
+9. **urandom 失败 token 变全 0**：已定——先 getrandom(2)，失败再读 /dev/urandom，都失败返回 Err，调用方不写 token（空 token 时 API 拒绝一切）并记日志。参考 Go crypto/rand（getrandom，失败报错）。单测 `web::tests::token_is_32_hex`。
+10. **JSON 代理项 / 非有限数**：已定——高代理后非低代理的 \uXXXX：高代理出 U+FFFD，回退游标让后一转义按自身解析；超出 f64 范围的数字报错 "number out of range"。参考 Go encoding/json（NetProxy `httpapi/request.go:56` 用它解码：越界数字报错、无效代理对出 U+FFFD 不吞后续）。单测 `json::tests::surrogates_and_out_of_range_numbers`。
+11. **Map 键查重 O(N²)**：已定——键数超过 32 时建 HashMap 索引（重复键保留第一个位置，与线性查找一致；remove/retain 后重建），相等比较忽略索引。NetProxy 无对应（Go map），按「小图线性、大图索引」处理。单测 `json::tests::big_maps_are_indexed`（20 万键）。
+
+### fix/r13-panel-contract（api-review-819ee8f 第 2、5、7、8、9、12 条）
+- ② 决定：面板 store.ts run()/runOr() 的守卫不再固定 360 秒：调用方传 api.ts `runLimitFor(action)` = 该动作请求自己的上限 `timeoutFor`（BACKEND_WORST_SECS + WAIT_MARGIN_SECS 30 s）+ 同一忙碌标记内的读回（READ_LIMIT_SECS 20 s，settings/options 读回已保存值）+ RUN_MARGIN_SECS 10 s；未传时默认 `RUN_LIMIT_SECS` 620 s（≥ 最长的 update-all 560+30 s + 读回 20 s + 余量 10 s；原 540 s，合入 fix/r13-profile-txn 给 update-all 加了 RECOVER 90 s 后调大）。api.rs `panel_waits_at_least_the_daemons_worst_case` 同时校验 store.ts 的 RUN_LIMIT_SECS 覆盖每个 BACKEND_WORST_SECS、runLimitFor 的算式与 360 s 常量已去掉。
+  引用：NetProxy 管理端请求超时 = 服务端路由上限 + 15 s（manager …/core/api/NetProxyApiClient.kt:29-35：写 135 s 对 httpapi/resources.go:21 resourceWriteTimeout 120 s，订阅 615 s 对 :22 的 10 min）。理由：客户端等待必须晚于服务端自己的上限，否则面板先报「未完成」而后台仍在改；守卫只兜底，先由 api.ts 的 abort 说明是哪个请求超时。
+- ⑤ 决定：a=settings / a=options 的应用未保留而被撤销（文件已还原，`restored` / `runtime` 照旧）时不再回 200 ok:true，改回 500 `ok:false`，`error`/`message` 为撤销说明，`detail` 为 apply 的「STATE 消息」，并附 `restored`、`runtime`、`runtime_error`、`apply`（a=settings 另有 `changed:""`）。只改 settings/options 两处（api.rs `undone_answer`），profile 系列与 post_then_apply 不动。面板 api.ts `postApply` 把带 `restored` 的错误应答交回为结果，settings.ts 的 saveSettings / saveOptions 在 `!ok`、`restored` 或 applyFailed 时回 false、红色提示（文件 / 核心运行分开显示照旧，N-5）；access.tsx 保存成功后按读回的已保存值重置列表，未保存时保留编辑并保持「未保存」状态，「放弃」回到已保存值。
+  引用：NetProxy host/config.go:325-326（`配置应用失败` → rollbackConfigApply）、config_transaction.go:337-359（回滚成功也返回原因 error）、contract/result.go:35-59（无自带码 → api.internal_error）、httpapi/response.go:15-18,44-48（→ 500）。理由：撤销后的写入没有生效，按成功回报会让面板清掉「未保存」；状态码取 NetProxy 对应用失败的 500。判断（推断）：「保存后重置」只在保存成功时做，失败时保留用户编辑以便重试。
+- ⑦ 决定：a=mode 的 POST 拿到状态锁后重新 `Ini::load(settings.ini)`（api.rs `mode_ini`），切换与应答视图都用锁内读到的设置；GET 仍用请求开头读的。引用：NetProxy host/mode.go:25-31（ApplyMode 先 lockManagedConfig，再读配置）。理由：等锁的 20 秒内 settings 写入或 Wi-Fi 策略可能已改设置。
+- ⑧ 决定：saveOptions 的请求体取自最近一次成功读取的 override/options，LOG_LEVEL 原样回传（空 = 跟随配置文件自己的 log-level，gen.rs build 的空值分支；原来强写 info）；读取失败时先重读一次，仍失败则不保存并提示（不再用默认值覆盖）。settings.ts `optionsBody`。
+  引用：NetProxy 无完全对应；最接近的是其配置保存要求带上读到的 revision，不一致即 config.conflict（host/config.go:31-52、httpapi/configs.go:79-80），即「只基于读到的内容写」。按此处理。
+- ⑨ 决定：kitecn_update 应答加 `pending`（run/kite-cn-reload.pending 仍在）与 `reloaded`（本次跑了重载时：true 已生效 / false 失败，核心仍用旧列表；未跑重载时不带）。下载成功但状态锁忙不再回 409，改 200 `pending:true`（更新器已被唤醒补做）。面板 api.ts `kitecnToastLevel`：`reloaded:false` 红色，`pending:true` 普通提示，否则绿色。
+  引用：NetProxy worker/update.go:46-87（订阅已持久化、运行时未同步时记 runtime_sync_pending）、:119-132（runtime_synced / runtime_sync_pending 字段）、httpapi/response.go:38（runtime_sync_failed → 502）。理由与偏离：字段语义按 NetProxy；状态码有意保留 200——列表下载与写盘本身成功，面板的 post() 对非 2xx 不读应答字段，且 brief 要求以字段区分提示样式（推断可接受，若要完全对齐 502 需另改面板错误路径）。
+- ⑫ 决定：a=appicon 单独超时 `APPICON_LIMIT_SECS` = 2×Limit::Quick（15 s）+ 15 s = 45 s（不再走 20 s 默认）：apk_path 最多两次 `pm`（`list packages -f`、`path`），再读 APK。引用：NetProxy 图标请求 15 s（manager …/BrowserModuleTransport.kt:35），但其图标由 PackageManager 预生成并缓存（httpapi/apps.go:93-137），请求内不跑 pm；本项目请求内要跑 pm，故按后端步骤取上限。理由：前端 20 s 早于后端最坏 30 s+，图标被当作失败显示占位。
+
+### fix/r13-profile-txn：配置增删改切换的事务、订阅下载出锁、update-all、profile_set 校验（api 审查 #1 #3 #4 #6 #10 #11）
+
+- #1 决定：profile_add（成为当前配置时）、profile_update（单个 / 全部里的当前配置）、profile_delete（删当前配置）、profile_select、profile_set 改 mode（当前配置）都进 apply 事务：写之前快照要改的文件（profiles/current、profiles/order、profile 的 meta / url，或整个 profile 目录：新建的目录记为「创建」，回滚时删掉），复用 `Txn::finish` 的磁盘先还原、再按 runtime_fix 恢复核心。apply 没留下改动（REJECTED / ERROR / 超时前核心未接受）时返回 **500、ok:false**，error 为还原说明，detail 为 apply 原文，另带 restored / runtime / runtime_error / apply；写到一半失败同样先还原再回原错误。
+  参考：NetProxy host/config.go:254-257（先 beginConfigApply 再写）、:325-326（apply 出错 → rollbackConfigApply，返回的是错误）、config_transaction.go:337-359 / :361-400（先磁盘后 runtime）、httpapi/response.go:15-18 与 :44-48（未分类错误 500、ok:false）。
+  理由：NetProxy 应用失败即还原且请求算失败；此前这几处仍 200 ok:true，面板提示「已切换 / 已删除」而实际未生效甚至文件已改。选非 2xx 而非「200 + 失败字段」：面板 run()/runOr() 把非 2xx 当错误，旧面板缓存也不会误报成功。
+  未改：yaml / rules / script 编辑（post_then_apply）撤销时仍是 200 + restored（属 #5 范围，留给负责 #5 的分支统一）。
+- #3 决定：API 的 profile_add（URL）与 profile_update（单个 / 全部）先在状态锁外下载（`profile::fetch_new` / `fetch_update` / `fetch_all`），下载完再拿锁写盘（commit_new / commit_update，后者仍校验下载期间地址未改、配置未删）并应用。
+  参考：updater.rs run_profile（BUG-8，锁外下载、COMMIT_WAIT 内拿锁写）；NetProxy subscription/update.go:184（fetchSubscription 在提交锁之外）与 :258-262（下载完才 AcquireRoot 提交）。
+  理由：下载最长 180 s / 300 s，期间占着状态锁会让其它面板操作全部 409。代价：update-all 先把各订阅下载结果放在内存（每个 ≤ 20 MiB）再一次性写盘。
+- #4 决定：update-all 每个订阅独立：下载或写入失败只记这一条（写到一半会还原该目录），其余照常写盘；当前配置写盘成功就应用（在事务里，失败只还原当前配置）。答复带 `results`（每个订阅 id / name / ok / error）与 apply；全部成功 200，有任一失败 500 ok:false，error「订阅更新：成功 N 个，失败 M 个」（后接当前配置已应用 / 已还原），detail 列出失败项。当前配置没有写新内容时不再 apply（以前无论如何都 apply）。
+  参考：NetProxy host/subscriptions.go:248-260（逐个 UpdateGroup，各自持久化，失败收集）、:261-279（汇总为错误，Data 带 updated / failed）。
+  理由：以前任一失败就 400 且不 apply，已写盘的当前配置不生效。
+- #6 决定：profile_set 先用 `profile::check_set`（name / mode / interval）与 `check_url` 校验所有字段，再在事务（meta、url 快照）里逐项写；任何写失败或 mode 应用失败都还原。check_url 统一规则：小写 http:// 或 https:// 开头，不含空白、控制字符、`"`、反引号、`$`、`\`；面板 `URL_RE`（panel/src/api.ts）与之一致，添加 / 编辑 / 脚本三处 URL 输入都用它（以前面板允许大写 scheme 和 `"$\``）。
+  参考：NetProxy subscription/edit.go:75-221（Edit 先校验全部字段与 ValidateSettings）、:234（只在最后一次性保存 metadata）、:307-312（validateEditText 拒绝制表符 / 换行）。
+  理由：以前 name 先写、interval 再失败时名字已改但请求 400。
+- #10 决定：更新间隔必须整串是 ASCII 数字、0～8760（存储去前导零），否则 400「间隔必须是 0 到 8760 的整数小时」；超过上限仍是「间隔最多 8760 小时」。CLI `profile set ID interval` 同一规则。订阅响应头 profile-update-interval 的解析不变。
+  参考：NetProxy httpapi/catalog.go:44（update_interval_seconds 是 *int64，JSON 严格解码，非整数即请求无效）、httpapi/response.go:28-29（api.invalid_request → 400）、subscription/edit.go:59-73（范围外拒绝）。
+  理由：以前 digits() 从任意字符串挑数字，「12h」「-1」被当成 12、1。
+- #11 决定：put-script 的远程地址走 check_url（以前只看 scheme）；地址与非空白代码同时给时 400「远程脚本地址和脚本代码只能给一个」（以前静默丢弃代码）。面板脚本页填了地址时不再发送代码（代码框显示的是已下载的远程脚本，并提示不会保存）。
+  参考：NetProxy httpapi/configs.go:79-80（content 与 reset 只能指定一个，否则 invalid 400）。
+  理由：两者互斥时明确报错，避免用户以为代码已保存。
+- 单测：src/api.rs profile_dir_snapshot_restored、undone_profile_change_is_an_error、panel_waits_at_least_the_daemons_worst_case（profile_add / update / update_all 加上 Recover）；src/profile.rs interval_whole_digits_only、names_urls_rules；tests/api.rs 新用例 profile-select-rejected、profile-set-mode-rejected、profile-delete-current-rejected、profile-set-half、profile-set-badurl、script-url-and-code、script-url-bad；tests/profile/golden.txt 按新行为重录（见 MIGRATION.md）。

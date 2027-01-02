@@ -969,3 +969,24 @@ index 81079d6..b59fc12 100644
                  handoff,
                  None,
                  messages,
+diff --git a/crates/controller/src/lib_tests.rs b/crates/controller/src/lib_tests.rs
+index 3231201..626ca43 100644
+--- a/crates/controller/src/lib_tests.rs
++++ b/crates/controller/src/lib_tests.rs
+@@ -118,14 +118,14 @@ async fn a_kept_connection_needs_the_secret_in_force_for_each_request() {
+ #[tokio::test]
+ async fn a_port_alone_is_served_on_both_families_and_an_ipv4_wildcard_on_ipv4() {
+     for address in [":0", "[::]:0", "[0:0:0:0:0:0:0:0]:0"] {
+-        let listener = super::listen(address).await.unwrap();
++        let (listener, _registered) = super::listen(address).await.unwrap();
+         let port = listener.local_addr().unwrap().port();
+         for ip in ["127.0.0.1", "::1"] {
+             let connected = TcpStream::connect((ip, port)).await;
+             assert!(connected.is_ok(), "{address} at {ip}");
+         }
+     }
+-    let listener = super::listen("0.0.0.0:0").await.unwrap();
++    let (listener, _registered) = super::listen("0.0.0.0:0").await.unwrap();
+     let port = listener.local_addr().unwrap().port();
+     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+     assert!(TcpStream::connect(("::1", port)).await.is_err());

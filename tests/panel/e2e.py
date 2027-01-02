@@ -123,6 +123,10 @@ def main():
             if r.status == 504 and re.search(r"a=(diag|core)\b", u):
                 expected["504"].append(re.search(r"a=(\w+)", u).group(1))
                 return
+            # r13: an apply that is undone answers 500 ok:false (NetProxy httpapi/response.go:44-48);
+            # the apply.fail profile update and the faked undone options save provoke it on purpose
+            if r.status == 500 and r.request.method == "POST" and re.search(r"a=(profile_update|options)\b", u):
+                return
             bad_responses.append(f"{r.status} {r.request.method} {u}")
 
         page.on("console", on_console)
@@ -464,6 +468,7 @@ def main():
         check(page.locator(".btn", has_text="全部更新").count() == 0, "resources: no Geo database update (geo_update gone; the databases ship with the module)")
         page.locator(".btn", has_text="更新国内网段").click()
         check(banner("kite-cn 网段已更新（1000 条）"), "resources: kite-cn update (kitecn_update: the new list's count)")
+        check(page.locator(".banner.success", has_text="kite-cn 网段已更新").count() > 0, "r13 ⑨: kite-cn reloaded (reloaded:true, pending:false) is a success banner")
         check(wait_for(lambda: calls_has("service reload")), "resources: core reloaded after the kite-cn update")
         page.locator(".row", has_text="ads").locator("[aria-label='更新']").click()
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PUT" and c.get("p") == "/providers/rules/ads")), "resources: rule provider update")
@@ -691,16 +696,19 @@ def main():
         idle()
         check("LOG_LEVEL=debug" in read(os.path.join(DATA, "override/options")), "settings: options keep the other values")
         # N-5: an options apply that was undone answers the files (restored) and the core's runtime
-        # (runtime, runtime_error) apart (api.rs Txn::finish / Undo); the toast shows both. The
-        # answer is a stand-in: the mock core takes every profile
-        undone = {"ok": True, "message": "应用失败，已恢复原设置（本次修改未保存）；但核心运行恢复失败：e2e-runtime-error，请重启核心",
+        # (runtime, runtime_error) apart (api.rs Txn::finish / Undo); the toast shows both. r13 ⑤:
+        # the answer is an error (500, ok:false, api.rs undone_answer; NetProxy host/config.go:326),
+        # the toast an error banner. The answer is a stand-in: the mock core takes every profile
+        undone_msg = "应用失败，已恢复原设置（本次修改未保存）；但核心运行恢复失败：e2e-runtime-error，请重启核心"
+        undone = {"ok": False, "error": undone_msg, "message": undone_msg, "detail": "REJECTED 核心已接受配置，但监听器没有启动：e2e",
                   "restored": True, "runtime": "failed", "runtime_error": "e2e-runtime-error",
                   "apply": {"state": "REJECTED", "message": "核心已接受配置，但监听器没有启动：e2e"}}
         opt_route = re.compile(r"/cgi-bin/api\?a=options")
-        page.route(opt_route, lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(undone)) if route.request.method == "POST" else route.continue_())
+        page.route(opt_route, lambda route: route.fulfill(status=500, content_type="application/json", body=json.dumps(undone)) if route.request.method == "POST" else route.continue_())
         row("域名嗅探").click()
         check(wait_for(lambda: page.locator(".banner", has_text="设置文件：已还原").count() > 0), "N-5: undone options apply: toast says the files were restored")
         check(page.locator(".banner", has_text="核心运行：恢复失败：e2e-runtime-error").count() > 0, "N-5: undone options apply: toast says the runtime apart, with its error")
+        check(page.locator(".banner.error", has_text="设置文件：已还原").count() > 0, "r13 ⑤: undone options apply (500) is an error banner")
         page.unroute(opt_route)
         idle()
         check("SNIFFER=0" in read(os.path.join(DATA, "override/options")), "N-5: the stand-in answer wrote nothing (options unchanged)")

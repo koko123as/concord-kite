@@ -129,6 +129,8 @@ impl Inner {
 /// (`System::retry_retained`), so kite-ebpf never starts again until the core restarts.
 fn close_owned(owned: &mut Owned, slot: &crate::socket_hook::NetworkSelfBypass) -> Result<(), SingError> {
     owned.start.stop_policy();
+    // DP-1: no reset from a listener that is closing; the monitor pair goes with it
+    owned.start.stop_network();
     owned.udp_nat.close();
     let resources_err = owned.resources.close().err();
     close_local_udp(owned);
@@ -313,6 +315,12 @@ impl Inner {
                 }
                 Some(Err(e)) => result = Err(e),
             }
+        }
+        // DP-1 (crate::network_reset): once everything runs, a real default-interface change
+        // resets the engine's network (sing-box route/network.go:720-735 `ResetNetwork`), whose
+        // notification reaches the TC monitor's `InterfaceUpdated` and fake6
+        if result.is_ok() {
+            owned.start.arm_network_reset(self.deps.engine.clone());
         }
         match result {
             Ok(()) => Ok(()),
