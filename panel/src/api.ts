@@ -78,9 +78,11 @@ export const WAIT_MARGIN_SECS = 30;
  *  panel_waits_at_least_the_daemons_worst_case checks these against the Rust constants. */
 export const BACKEND_WORST_SECS = {
   mode: LOCK_WAIT_SECS + APPLY_LIMIT_SECS,
-  profile_add: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS,
-  profile_update: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS,
-  profile_update_all: LOCK_WAIT_SECS + UPDATE_ALL_LIMIT_SECS + APPLY_LIMIT_SECS,
+  // r13 #1 / #3: the download runs before the state lock is taken now; a change of the current
+  // profile whose apply fails is put back (the transaction's recovery, RECOVER)
+  profile_add: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
+  profile_update: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
+  profile_update_all: LOCK_WAIT_SECS + UPDATE_ALL_LIMIT_SECS + APPLY_LIMIT_SECS + RECOVER_LIMIT_SECS,
   kitecn_update: LOCK_WAIT_SECS + DOWNLOAD_LIMIT_SECS + APPLY_LIMIT_SECS,
   // A1 (r12): a script saved with a remote address on the current profile: the script's download
   // (profile.rs put-script, Limit::Download), the apply, the transaction's recovery
@@ -421,6 +423,18 @@ export interface UpdateCheck {
  *  running, used at the next start) succeeded. REJECTED (the core took the profile but not its
  *  listeners, the old one went back) is a failure, as NetProxy treats any apply error
  *  (host/config.go:325-326 → rollbackConfigApply). BUG-2: it used to count as success. */
+/** r13 #6 / #11: a subscription / override-script address as concordd accepts it (profile.rs
+ *  check_url): http:// or https:// in lower case, then no whitespace, control character, quote,
+ *  backtick, dollar or backslash. The URL fields check with this, so a link the daemon refuses is
+ *  refused in the form already. */
+export const URL_RE = /^https?:\/\/[^\s\x00-\x1f\x7f-\x9f"`$\\]+$/;
+
+/** r13 #10: an update interval as concordd accepts it (profile.rs parse_interval): digits only,
+ *  0 to 8760 */
+export function intervalOk(v: string): boolean {
+  return /^\d+$/.test(v) && Number(v) <= 8760;
+}
+
 export function applyFailed(a?: ApplyInfo): boolean {
   return !!a && !/^(OK|SAVED)$/.test(a.state);
 }

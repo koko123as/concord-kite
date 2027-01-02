@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { applyFailed, applyResultText, getJson, getText, post, type OkResult, type Profile, type Revision } from '../api';
+import { applyFailed, applyResultText, getJson, getText, intervalOk, post, URL_RE, type OkResult, type Profile, type Revision } from '../api';
 import { refreshProfiles, refreshProxies, refreshStatus, useProfiles } from '../data';
 import { ago, bytes, dateTime, daysLeft } from '../fmt';
 import { back, go } from '../router';
@@ -24,6 +24,8 @@ import {
   Spinner,
 } from '../ui/kit';
 
+// r13 #1: an add / update / select / delete / mode change whose apply did not keep it answers an
+// error now (run() shows it); the apply failures handled here are the yaml / rules / script edits
 function applyToast(r?: Partial<OkResult>, ok = '已保存') {
   if (!r) return;
   const a = r.apply;
@@ -45,7 +47,7 @@ function AddSheet(props: { close: () => void }) {
   const [yaml, setYaml] = useState('');
   const [mode, setMode] = useState<'full' | 'nodes'>('full');
   const adding = usePending().includes('正在添加配置');
-  const valid = kind === 'url' ? /^https?:\/\/\S+$/i.test(url.trim()) : yaml.trim().length > 0;
+  const valid = kind === 'url' ? URL_RE.test(url.trim()) : yaml.trim().length > 0;
   const pickFile = () => {
     const i = document.createElement('input');
     i.type = 'file';
@@ -91,7 +93,7 @@ function AddSheet(props: { close: () => void }) {
         <div style={{ height: '16px' }} />
         <Field label="名称" value={name} onInput={setName} placeholder={kind === 'url' ? '留空时用订阅里的名称' : '本地配置'} />
         {kind === 'url' ? (
-          <Field label="URL" value={url} onInput={setUrl} placeholder="https://…" autofocus mono error={url && !valid ? '请输入 http(s) 链接' : ''} />
+          <Field label="URL" value={url} onInput={setUrl} placeholder="https://…" autofocus mono error={url && !valid ? '请输入 http(s) 链接（不能有空格、引号、$ 或 \\）' : ''} />
         ) : (
           <>
             <Field label="配置内容（YAML）" value={yaml} onInput={setYaml} multiline rows={10} mono placeholder="粘贴 Clash / mihomo 配置" />
@@ -143,8 +145,8 @@ function EditSheet(props: { p: Profile; close: () => void }) {
     if (p.type === 'url') loadUrl();
   }, []);
   const nameBad = !name.trim();
-  const ivBad = !/^\d{1,4}$/.test(iv) || Number(iv) > 8760;
-  const urlBad = p.type === 'url' && !!url && !/^https?:\/\/\S+$/i.test(url.trim());
+  const ivBad = !intervalOk(iv);
+  const urlBad = p.type === 'url' && !!url && !URL_RE.test(url.trim());
   const changes = () => {
     const q: Record<string, string> = { id: p.id };
     if (name.trim() && name.trim() !== p.name) q.name = name.trim();
@@ -189,7 +191,7 @@ function EditSheet(props: { p: Profile; close: () => void }) {
         <Field label="名称" value={name} onInput={setName} error={nameBad ? '名称不能为空' : ''} />
         {p.type === 'url' && (
           <>
-            <Field label="URL" value={url} onInput={setUrl} mono error={urlBad ? '请输入 http(s) 链接' : ''} placeholder={urlErr ? '没有读到当前链接，留空则不修改' : ''} />
+            <Field label="URL" value={url} onInput={setUrl} mono error={urlBad ? '请输入 http(s) 链接（不能有空格、引号、$ 或 \\）' : ''} placeholder={urlErr ? '没有读到当前链接，留空则不修改' : ''} />
             {urlErr && (
               <div class="op-error" role="alert">
                 <span>读取订阅链接失败：{urlErr}</span>
@@ -492,23 +494,42 @@ function ScriptPage(props: { id: string }) {
       })
       .catch((e) => (setCode(''), toast(e.message, 'error')));
   }, [props.id]);
+  const u = url.trim();
+  // r13 #11: the address passes the daemon's check (profile.rs check_url), and with an address the
+  // code is not sent: concordd refuses both at once (the code shown is the downloaded script)
+  const urlBad = !!u && !URL_RE.test(u);
   const save = async () => {
-    const r = await run('正在保存脚本', () => post('script', { id: props.id, url: url.trim() }, code || ''));
+    const r = await run('正在保存脚本', () => post('script', { id: props.id, url: u }, u ? '' : code || ''));
     if (r?.ok) {
       applyToast(r);
       refreshProfiles();
     }
   };
   return (
-    <Page title="脚本" sub actions={[{ icon: 'check', label: '保存', onClick: save, disabled: code === null || savingScript }]}>
+    <Page title="脚本" sub actions={[{ icon: 'check', label: '保存', onClick: save, disabled: code === null || savingScript || urlBad }]}>
       {code === null ? (
         <div class="loading-full">
           <Spinner size={32} />
         </div>
       ) : (
         <>
-          <Field label="远程脚本 URL（留空则用下面的代码）" value={url} onInput={setUrl} mono placeholder="https://…/script.js" />
-          <Field label="代码：function main(config) { return config }" value={code} onInput={setCode} multiline rows={18} mono />
+          <Field
+            label="远程脚本 URL（留空则用下面的代码）"
+            value={url}
+            onInput={setUrl}
+            mono
+            placeholder="https://…/script.js"
+            error={urlBad ? '请输入 http(s) 链接（不能有空格、引号、$ 或 \\）' : ''}
+          />
+          <Field
+            label="代码：function main(config) { return config }"
+            value={code}
+            onInput={setCode}
+            multiline
+            rows={18}
+            mono
+            hint={u ? '已填写远程地址：保存时下载远程脚本，这里的代码不会保存' : undefined}
+          />
         </>
       )}
     </Page>

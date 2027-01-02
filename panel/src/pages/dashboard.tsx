@@ -316,8 +316,8 @@ function ProfileCard() {
   const update = async () => {
     if (!cur) return;
     const r = await run('正在更新配置', () => post('profile_update', { id: cur.id }));
-    // the update of the current profile is applied: an apply that failed is an error, as on the
-    // profiles page (applyToast)
+    // the update of the current profile is applied; r13 #1: an apply that did not keep it is put
+    // back and answered as an error (run() shows it), so an ok answer is an update in force
     if (r?.ok) toast(r.apply?.message || (applyFailed(r.apply) ? '应用失败' : '已更新'), applyFailed(r.apply) ? 'error' : 'success');
     refreshProfiles();
   };
