@@ -225,16 +225,21 @@ pub fn gate(p: &Paths, req: &Request) -> Option<Response> {
     access(p, req, &ini).err()
 }
 
-/// Everything but /cgi-bin/api is a static panel file: GET only, with no body. Anything else is
-/// answered on the headers alone (405 for another method, HEAD included as on the API, API-10;
-/// 413 for a body, 411 / 400 for a chunked or bad length) and its body is never read: a POST to
-/// any path with a 16 MiB Content-Length used to be read whole before the 405 (bughunt #1).
-/// NetProxy serves its panel only for GET/HEAD without a secret (httpapi/server.go:316-318) and
-/// sends every other request through the secret check before a handler reads a byte.
+/// Everything but /cgi-bin/api is a static panel file: GET or HEAD, with no body. Anything else is
+/// answered on the headers alone (405 with Allow: GET, HEAD; 413 for a body, 411 / 400 for a
+/// chunked or bad length) and its body is never read: a POST to any path with a 16 MiB
+/// Content-Length used to be read whole before the 405 (bughunt #1).
+///
+/// HEAD (r12 review): allowed like GET and answered with the same status and headers (the same
+/// Content-Length) and no body (http.rs write_response). NetProxy serves its panel for GET and
+/// HEAD alike without the secret (httpapi/server.go:316-318) through http.ServeContent
+/// (httpapi/panel.go:56), which gives HEAD the GET headers without the body; a static file has no
+/// side effect, so HEAD is safe here, unlike on the API (access, API-10). Every other method still
+/// goes nowhere near a handler.
 fn static_gate(req: &Request) -> Option<Response> {
-    if req.method != "GET" {
+    if req.method != "GET" && req.method != "HEAD" {
         let mut r = Response::new("405 Method Not Allowed", "text/plain", b"method not allowed\n".to_vec());
-        r.headers.push(("Allow", "GET".into()));
+        r.headers.push(("Allow", "GET, HEAD".into()));
         return Some(r);
     }
     match crate::http::body_len(req) {
@@ -273,7 +278,11 @@ fn access(p: &Paths, req: &Request, ini: &Ini) -> Result<String, Response> {
         return Err(r);
     }
     // API-10: HEAD used to run the GET action (an update check, an eBPF probe) and drop the
-    // answer; NetProxy's management API does not take HEAD either (server.go:325-328)
+    // answer. NetProxy's management API does not take HEAD either, and in the same order: Host,
+    // then the secret (401 without it, server.go:320-324), then HEAD answered 405 with the
+    // route's Allow before any handler runs (server.go:326-329, unmatched :119-135; its test
+    // TestHeadNeverEntersResourcesOrEvents, server_test.go:274). Kept as it is (r12 review); the
+    // answer to a HEAD carries no body (http.rs).
     if req.method == "HEAD" {
         let mut r = fail("method not allowed", "405 Method Not Allowed");
         r.headers.push(("Allow", "GET, POST".into()));
@@ -1565,8 +1574,13 @@ mod tests {
         // GET with the token passes the gate; static files need no token
         assert!(gate(&p, &req("GET", "/cgi-bin/api", &tok)).is_none());
         assert!(gate(&p, &req("GET", "/index.html", "")).is_none());
-        // bughunt #1: static files are GET only, HEAD refused like on the API
-        assert_eq!(gate(&p, &req("HEAD", "/index.html", "")).expect("refused").status, "405 Method Not Allowed");
+        // r12: HEAD on a static file passes the gate like GET (NetProxy httpapi/server.go:316-318),
+        // with or without a token; only the API refuses it
+        assert!(gate(&p, &req("HEAD", "/index.html", "")).is_none());
+        assert!(gate(&p, &req("HEAD", "/", &tok)).is_none());
+        // HEAD on the API without the token: 401 first, as NetProxy checks the secret before HEAD
+        // (server.go:320-329)
+        assert_eq!(gate(&p, &req("HEAD", "/cgi-bin/api", "wrong")).expect("refused").status, "401 Unauthorized");
         // no Host: refused before the token is even looked at
         let mut r = req("POST", "/cgi-bin/api", &tok);
         r.headers.retain(|h| h.0 != "Host");
@@ -1613,12 +1627,19 @@ mod tests {
         // (http.rs runs it before any body byte is read), not read whole and then answered 405
         let p = Paths::from_env();
         let big = crate::http::MAX_BODY.to_string();
-        for m in ["POST", "PUT", "DELETE", "HEAD", "OPTIONS"] {
+        for m in ["POST", "PUT", "DELETE", "OPTIONS", "PATCH"] {
             let r = gate(&p, &hreq(m, "/index.html", &[("Content-Length", &big)])).expect("refused");
             assert_eq!(r.status, "405 Method Not Allowed", "{m}");
-            assert!(r.headers.iter().any(|h| h.0 == "Allow" && h.1 == "GET"), "{m}");
+            assert!(r.headers.iter().any(|h| h.0 == "Allow" && h.1 == "GET, HEAD"), "{m}");
             assert_eq!(handle(&p, &hreq(m, "/index.html", &[])).status, "405 Method Not Allowed", "{m}");
         }
+        // r12: HEAD is a GET without the body (NetProxy httpapi/server.go:316-318, panel.go:56
+        // http.ServeContent): it passes, and with a body it is refused like a GET with one
+        assert!(gate(&p, &hreq("HEAD", "/index.html", &[])).is_none());
+        let h = |hd: &[(&str, &str)]| gate(&p, &hreq("HEAD", "/app.js", hd)).map(|r| r.status);
+        assert_eq!(h(&[("Content-Length", "5")]), Some("413 Payload Too Large"));
+        assert_eq!(h(&[("Transfer-Encoding", "chunked")]), Some("411 Length Required"));
+        assert_eq!(h(&[("Content-Length", "0")]), None);
         // a GET with a body: 413 on the headers; chunked 411; a bad length 400
         let st = |h: &[(&str, &str)]| gate(&p, &hreq("GET", "/app.js", h)).map(|r| r.status);
         assert_eq!(st(&[("Content-Length", "5")]), Some("413 Payload Too Large"));

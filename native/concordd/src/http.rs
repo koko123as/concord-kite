@@ -32,11 +32,23 @@ pub struct Response {
     /// How long the answer is held back (a wrong token: api.rs access). The wait happens after the
     /// connection's MAX_CONN slot is given back (bughunt2 #8), under MAX_HELD instead.
     pub delay: Duration,
+    /// The answer to a HEAD: written with every header of the full answer (its Content-Length
+    /// included) and no body, as Go's net/http does for NetProxy (httpapi/panel.go:56
+    /// http.ServeContent). Set by handle_conn / read_request from the request's method, so a
+    /// refusal of a HEAD (405, 401, 413...) carries no body either.
+    pub head_only: bool,
 }
 
 impl Response {
     pub fn new(status: &'static str, ctype: &str, body: Vec<u8>) -> Response {
-        Response { status, ctype: ctype.to_string(), headers: Vec::new(), body, delay: Duration::ZERO }
+        Response {
+            status,
+            ctype: ctype.to_string(),
+            headers: Vec::new(),
+            body,
+            delay: Duration::ZERO,
+            head_only: false,
+        }
     }
 }
 
@@ -274,17 +286,22 @@ fn read_request(
 ) -> Result<Request, Option<Response>> {
     let start = Instant::now();
     let (mut req, pre) = read_head(s, start).map_err(|e| e.answer())?;
+    // a refusal of a HEAD is headers only too (r12: NetProxy's net/http never writes a body to HEAD)
+    let head = req.method == "HEAD";
+    let mark = |r: Option<Response>| r.map(|r| Response { head_only: head, ..r });
     if let Some(r) = gate(paths, &req) {
-        return Err(Some(r));
+        return Err(mark(Some(r)));
     }
-    let len = body_len(&req).map_err(|e| e.answer())?;
-    req.body = read_body(s, pre, len, start).map_err(|e| e.answer())?;
+    let len = body_len(&req).map_err(|e| mark(e.answer()))?;
+    req.body = read_body(s, pre, len, start).map_err(|e| mark(e.answer()))?;
     Ok(req)
 }
 
 /// The answer, all of it within WRITE_TIME (a client that stops reading a big answer no longer
-/// holds its thread and connection slot).
+/// holds its thread and connection slot). `head` or `r.head_only`: the headers alone, with the
+/// Content-Length the body would have (the answer to a HEAD).
 fn write_response(s: &mut TcpStream, r: &Response, head: bool) {
+    let head = head || r.head_only;
     let mut h = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n", r.status, r.ctype, r.body.len());
     for (k, v) in &r.headers {
         h.push_str(&format!("{k}: {v}\r\n"));
@@ -441,7 +458,8 @@ fn handle_conn(
 ) -> Option<Response> {
     match read_request(s, paths, gate) {
         Ok(req) => {
-            let resp = handler(paths, &req);
+            let mut resp = handler(paths, &req);
+            resp.head_only |= req.method == "HEAD";
             if !resp.delay.is_zero() {
                 return Some(resp);
             }
@@ -816,6 +834,66 @@ mod tests {
 
     fn p_owned() -> Paths {
         Paths::from_env()
+    }
+
+    /// One request through handle_conn with the real gate and handler; the raw answer
+    fn exchange(p: &Paths, request: &str) -> Vec<u8> {
+        let (mut c, mut s) = pair();
+        c.write_all(request.as_bytes()).unwrap();
+        let _ = c.shutdown(std::net::Shutdown::Write);
+        let p2 = p.clone();
+        let srv = std::thread::spawn(move || {
+            if let Some(r) = handle_conn(&mut s, &p2, crate::api::gate, crate::api::handle) {
+                answer_held(&mut s, &r);
+            }
+        });
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).unwrap();
+        srv.join().unwrap();
+        got
+    }
+
+    fn split_answer(a: &[u8]) -> (String, Vec<u8>) {
+        let end = a.windows(4).position(|w| w == b"\r\n\r\n").expect("end of the headers") + 4;
+        (String::from_utf8_lossy(&a[..end]).into_owned(), a[end..].to_vec())
+    }
+
+    #[test]
+    fn head_on_static_files_is_get_without_the_body() {
+        // r12 review: NetProxy serves its panel for GET and HEAD (httpapi/server.go:316-318) via
+        // http.ServeContent (httpapi/panel.go:56): HEAD gets the GET status and headers, the same
+        // Content-Length, and no body. The API keeps refusing HEAD (405, server.go:326-329), and
+        // that refusal has no body either.
+        let d = std::env::temp_dir().join(format!("concordd-head-static-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("run/ui/assets")).unwrap();
+        std::fs::write(d.join("run/ui/index.html"), b"<!doctype html><p>panel</p>\n").unwrap();
+        std::fs::write(d.join("run/ui/assets/app-1.js"), vec![b'x'; 70 * 1024]).unwrap();
+        std::fs::write(d.join("token"), "t0ken\n").unwrap();
+        std::fs::write(d.join("settings.ini"), "WEB_PORT=9091\n").unwrap();
+        let p = Paths { dir: d.clone(), run: d.join("run"), token: d.join("token"), ..Paths::from_env() };
+        for path in ["/", "/index.html", "/assets/app-1.js", "/missing.js"] {
+            let (gh, gb) = split_answer(&exchange(&p, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:9091\r\n\r\n")));
+            let (hh, hb) =
+                split_answer(&exchange(&p, &format!("HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1:9091\r\n\r\n")));
+            assert_eq!(hh, gh, "{path}: HEAD headers differ from GET");
+            assert!(hb.is_empty(), "{path}: HEAD answered with a body");
+            assert!(gh.contains(&format!("Content-Length: {}\r\n", gb.len())), "{path}: {gh}");
+        }
+        let (h, _) = split_answer(&exchange(&p, "HEAD /assets/app-1.js HTTP/1.1\r\n\r\n"));
+        assert!(h.starts_with("HTTP/1.1 200 ") && h.contains("Content-Length: 71680\r\n"), "{h}");
+        // another method on a static path: 405 naming both
+        let (h, _) = split_answer(&exchange(&p, "DELETE /index.html HTTP/1.1\r\n\r\n"));
+        assert!(h.starts_with("HTTP/1.1 405 ") && h.contains("Allow: GET, HEAD\r\n"), "{h}");
+        // HEAD on the API with the token: 405 on the headers, no body
+        let a = exchange(&p, "HEAD /cgi-bin/api?a=status HTTP/1.1\r\nHost: 127.0.0.1:9091\r\nX-Token: t0ken\r\n\r\n");
+        let (h, b) = split_answer(&a);
+        assert!(h.starts_with("HTTP/1.1 405 ") && h.contains("Allow: GET, POST\r\n"), "{h}");
+        assert!(b.is_empty(), "HEAD refusal with a body: {b:?}");
+        // a HEAD with a body on a static path: refused (413) on the headers, no body in the answer
+        let (h, b) = split_answer(&exchange(&p, "HEAD /index.html HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc"));
+        assert!(h.starts_with("HTTP/1.1 413 ") && b.is_empty(), "{h}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
