@@ -31,6 +31,9 @@ function applyToast(r?: Partial<OkResult>, ok = '已保存') {
   const a = r.apply;
   // N-5: an edit of the current profile that was undone says the files and the core apart
   if (applyFailed(a)) toast(applyResultText({ ok: true, ...r, message: undefined }, '应用失败'), 'error');
+  // A2-4 (r14): the profile applied without its override script (gen.rs SCRIPT_NOT_RUN) is not
+  // a green success
+  else if (a?.message?.includes('覆写脚本未执行')) toast(a.message, 'error');
   else toast(a?.message || r.message || ok, 'success');
 }
 

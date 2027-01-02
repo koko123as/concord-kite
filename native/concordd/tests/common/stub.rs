@@ -226,8 +226,12 @@ fn api_service(args: &[String]) -> i32 {
             if once {
                 let _ = fs::remove_file(rec_file("apply.reject.once"));
             }
+            // A2-4 (r14): `apply.scriptwarn` answers as the generator does when the override
+            // script did not run (the profile applied without it)
             out(if once || flag("apply.reject") {
                 "REJECTED 核心已接受配置，但监听器没有启动：stub（已回退到上一份配置）\n"
+            } else if flag("apply.scriptwarn") {
+                "SAVED 核心未运行，启动时生效；覆写脚本未执行（ReferenceError: x is not defined），配置照常应用\n"
             } else {
                 "SAVED 核心未运行，启动时生效\n"
             })

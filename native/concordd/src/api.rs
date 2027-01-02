@@ -1323,8 +1323,38 @@ fn post_then_apply(c: &Ctx, args: &[&str]) -> R {
     let r = c.profiles(args, Some(&c.req.body));
     txn_step(c, &txn, r)?;
     let mut a = c.apply_run();
+    if args.first() == Some(&"put-script") {
+        script_not_run_is_failure(&mut a);
+    }
     let undo = txn.finish(c, &mut a)?;
     Ok(ok(&undo_extra(undo, &a)))
+}
+
+/// A2-4 (r14): a script saved on the current profile that the generator could not run (it
+/// applied the profile without it: "覆写脚本未执行（why），配置照常应用" after OK / SAVED) is a
+/// failed save, not a success: the apply is turned into ERROR "覆写脚本执行失败：why", so
+/// [`Txn::finish`] puts the old script back and the runtime with it (a hot reload that was taken
+/// ran the profile without the script: "affected", re-applied with the old one). 推断 — NetProxy
+/// has no override script; its nearest, a user-written config edit, is validated before it is
+/// kept and a failure is the request's error (host/config.go:183-197 validateSingBoxTree,
+/// :325-326 an apply error rolls back). A script that breaks later (an auto update, another
+/// change) still applies the profile without it, as before.
+fn script_not_run_is_failure(a: &mut Applied) {
+    if !a.kept() {
+        return;
+    }
+    let Some(i) = a.message.find(crate::gen::SCRIPT_NOT_RUN) else { return };
+    let rest = &a.message[i + crate::gen::SCRIPT_NOT_RUN.len()..];
+    let why = rest.strip_prefix('（').and_then(|r| r.rsplit_once("），")).map(|(w, _)| w).unwrap_or("").trim();
+    a.message = if why.is_empty() {
+        "覆写脚本执行失败".to_string()
+    } else {
+        format!("覆写脚本执行失败：{why}")
+    };
+    a.state = "ERROR".into();
+    if a.phase == "committed" {
+        a.phase = "affected".into();
+    }
 }
 
 fn profile_yaml(c: &Ctx) -> R {
@@ -2911,6 +2941,32 @@ mod tests {
         let icon = 2 * num("QUICK_LIMIT_SECS") + 15;
         assert!(icon >= 2 * Limit::Quick.secs() + 10 && icon <= 60, "appicon {icon} s");
         assert!(ts.contains("return APPICON_LIMIT_SECS * 1000;"));
+    }
+
+    // A2-4 (r14): a script save the generator could not run is an ERROR apply (put back)
+    #[test]
+    fn script_not_run_is_a_failed_save() {
+        let mut a = applied("OK", false, "committed");
+        a.message = "已热重载；覆写脚本未执行（ReferenceError: x is not defined），配置照常应用".into();
+        script_not_run_is_failure(&mut a);
+        assert_eq!((a.state.as_str(), a.phase.as_str()), ("ERROR", "affected"));
+        assert_eq!(a.message, "覆写脚本执行失败：ReferenceError: x is not defined");
+        assert_eq!(runtime_fix(a.kept(), false, &a.phase, true, true), Some(RuntimeFix::Reapply));
+        let mut s = applied("SAVED", false, "saved");
+        s.message = "核心未运行，启动时生效；覆写脚本未执行（boom），配置照常应用".into();
+        script_not_run_is_failure(&mut s);
+        assert_eq!(
+            (s.state.as_str(), s.phase.as_str(), s.message.as_str()),
+            ("ERROR", "saved", "覆写脚本执行失败：boom")
+        );
+        let mut k = applied("OK", false, "committed");
+        k.message = "已热重载".into();
+        script_not_run_is_failure(&mut k);
+        assert_eq!(k.state, "OK");
+        let mut r = applied("REJECTED", false, "untouched");
+        r.message = "x；覆写脚本未执行（boom），配置照常应用".into();
+        script_not_run_is_failure(&mut r);
+        assert_eq!(r.state, "REJECTED");
     }
 
     // r13 ⑤: an undone settings / options apply is an error answer (NetProxy host/config.go:325-326

@@ -801,6 +801,16 @@ esac
             "script: r13 #11 refused URL writes nothing",
             "script: written",
         );
+        // A2-4 (r14): a script the generator could not run on the current profile is a failed
+        // save (ERROR, put back), not a green "已保存" with the profile applied without it
+        write(t.join("apply.scriptwarn"), "");
+        a.post(&mut c, "script-not-run", &q("a=script&id=pb"), "const main = c => x");
+        let _ = std::fs::remove_file(t.join("apply.scriptwarn"));
+        c.check(
+            !d.join("profiles/pb/script.js").exists(),
+            "script: A2-4 a script that does not run is put back",
+            format!("script.js: {}", read(d.join("profiles/pb/script.js"))),
+        );
     }
     a.post(&mut c, "profile-yaml-bad", &q("a=profile_yaml&id=pb"), "hello: world");
     a.req(

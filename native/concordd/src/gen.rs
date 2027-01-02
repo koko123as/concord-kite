@@ -27,6 +27,11 @@ use crate::yaml;
 
 type R<T> = Result<T, String>;
 
+/// A2-4 (r14): the words of the warning a failed override script leaves in the apply's answer
+/// (`service apply` appends the generator's WARN lines to its OK / SAVED line); api.rs script()
+/// reads them to refuse a script save whose script does not run
+pub const SCRIPT_NOT_RUN: &str = "覆写脚本未执行";
+
 fn warn(m: &str) {
     eprintln!("{m}");
 }
@@ -724,7 +729,7 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
                     base_v = v;
                     warn("INFO: override script applied");
                 }
-                Err(e) => warn(&format!("WARN: 覆写脚本未执行（{e}），配置照常应用")),
+                Err(e) => warn(&format!("WARN: {SCRIPT_NOT_RUN}（{e}），配置照常应用")),
             }
         }
     }

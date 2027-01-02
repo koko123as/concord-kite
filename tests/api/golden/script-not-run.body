@@ -1,0 +1,1 @@
+{"ok":true,"message":"应用失败，已恢复原设置（本次修改未保存）","restored":true,"runtime":"unchanged","apply":{"state":"ERROR","message":"覆写脚本执行失败：ReferenceError: x is not defined"}}
