@@ -16,6 +16,9 @@ use crate::util::{
 
 type R = Result<Response, Response>;
 
+/// How long a wrong token's 401 is held back (http.rs answer_held)
+const WRONG_TOKEN_DELAY: Duration = Duration::from_secs(1);
+
 fn out(status: &'static str, ctype: &str, body: Vec<u8>) -> Response {
     let mut r = Response::new(status, ctype, body);
     r.headers.push(("Cache-Control", "no-store".into()));
@@ -255,9 +258,19 @@ fn access(p: &Paths, req: &Request, ini: &Ini) -> Result<String, Response> {
     }
     let tok = token(p);
     let given = req.header("X-Token").unwrap_or("");
+    // bughunt2 #8: the held-back wrong-token answers are at their cap: turned away busy before the
+    // token is compared, so a flood gets no quicker verdict on its guesses
+    if crate::http::held_full() {
+        let mut r = fail("忙，请稍后重试", "503 Service Unavailable");
+        r.headers.push(("Retry-After", "1".into()));
+        return Err(r);
+    }
     if tok.is_empty() || !ct_eq(given.as_bytes(), tok.as_bytes()) {
-        std::thread::sleep(Duration::from_secs(1));
-        return Err(fail("需要密码（token）", "401 Unauthorized"));
+        // held back 1 s against guessing; http.rs waits it out after the connection slot is
+        // given back (bughunt2 #8: the sleep here used to hold one of the 32 slots)
+        let mut r = fail("需要密码（token）", "401 Unauthorized");
+        r.delay = WRONG_TOKEN_DELAY;
+        return Err(r);
     }
     // API-10: HEAD used to run the GET action (an update check, an eBPF probe) and drop the
     // answer; NetProxy's management API does not take HEAD either (server.go:325-328)
@@ -1558,6 +1571,29 @@ mod tests {
         let mut r = req("POST", "/cgi-bin/api", &tok);
         r.headers.retain(|h| h.0 != "Host");
         assert_eq!(gate(&p, &r).expect("refused").status, "403 Forbidden");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn wrong_token_answer_is_held_back_not_slept_in_the_slot() {
+        // bughunt2 #8: the gate no longer sleeps 1 s on a wrong token inside the connection slot;
+        // it returns the 401 at once with a 1 s delay that http.rs waits out after the slot is
+        // given back
+        let d = std::env::temp_dir().join(format!("concordd-badtok-{}", std::process::id()));
+        let _ = fs::create_dir_all(d.join("run"));
+        let p = Paths { dir: d.clone(), run: d.join("run"), token: d.join("token"), ..Paths::from_env() };
+        fs::write(&p.token, "t0ken\n").unwrap();
+        let req = |t: &str| hreq("GET", "/cgi-bin/api", &[("Host", "127.0.0.1:9091"), ("X-Token", t)]);
+        let t0 = std::time::Instant::now();
+        let r = gate(&p, &req("wrong")).expect("refused");
+        assert!(t0.elapsed() < Duration::from_millis(500), "{:?}", t0.elapsed());
+        assert_eq!(r.status, "401 Unauthorized");
+        assert_eq!(r.delay, WRONG_TOKEN_DELAY);
+        // the right token: no answer, nothing held
+        assert!(gate(&p, &req("t0ken")).is_none());
+        // other refusals are not held back
+        let r = gate(&p, &hreq("GET", "/cgi-bin/api", &[("X-Token", "t0ken")])).expect("refused");
+        assert_eq!((r.status, r.delay), ("403 Forbidden", Duration::ZERO));
         let _ = fs::remove_dir_all(&d);
     }
 

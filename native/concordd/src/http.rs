@@ -29,11 +29,14 @@ pub struct Response {
     pub ctype: String,
     pub headers: Vec<(&'static str, String)>,
     pub body: Vec<u8>,
+    /// How long the answer is held back (a wrong token: api.rs access). The wait happens after the
+    /// connection's MAX_CONN slot is given back (bughunt2 #8), under MAX_HELD instead.
+    pub delay: Duration,
 }
 
 impl Response {
     pub fn new(status: &'static str, ctype: &str, body: Vec<u8>) -> Response {
-        Response { status, ctype: ctype.to_string(), headers: Vec::new(), body }
+        Response { status, ctype: ctype.to_string(), headers: Vec::new(), body, delay: Duration::ZERO }
     }
 }
 
@@ -41,6 +44,26 @@ impl Response {
 const MAX_HEADER: usize = 16 * 1024;
 pub const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_CONN: usize = 32;
+/// Held-back answers (a wrong token) waiting out their delay outside the MAX_CONN slots, at most;
+/// while full, api.rs answers a request whose token is not yet compared with 503 (bughunt2 #8)
+const MAX_HELD: usize = MAX_CONN;
+static HELD: AtomicUsize = AtomicUsize::new(0);
+/// 503 busy answers (written, then lingered) on their own threads, at most; past it a
+/// connection is closed unanswered as before (bughunt2 #8)
+const MAX_BUSY: usize = 8;
+
+/// Whether the held-back answers are at their cap (api.rs access, before the token is compared)
+pub fn held_full() -> bool {
+    HELD.load(Ordering::SeqCst) >= MAX_HELD
+}
+
+/// A counted slot, given back however its holder ends
+struct Release<T: std::ops::Deref<Target = AtomicUsize>>(T);
+impl<T: std::ops::Deref<Target = AtomicUsize>> Drop for Release<T> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 /// Time for the request line and headers, and for the whole request with its body, counted from
 /// the connection's start (NetProxy ReadHeaderTimeout 5 s / ReadTimeout 15 s, server.go:159); a
 /// client that trickles one byte every few seconds no longer holds a connection slot for ever.
@@ -379,6 +402,7 @@ pub fn serve(
 ) -> std::io::Result<()> {
     let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let live = Arc::new(AtomicUsize::new(0));
+    let busy = Arc::new(AtomicUsize::new(0));
     for conn in l.incoming() {
         let Ok(mut s) = conn else { continue };
         // A:127.0.0.1 D:* (the old httpd.conf)
@@ -386,7 +410,7 @@ pub fn serve(
             continue;
         }
         if live.load(Ordering::SeqCst) >= MAX_CONN {
-            write_response(&mut s, &Response::new("503 Service Unavailable", "text/plain", b"busy\n".to_vec()), false);
+            refuse_busy(s, &busy);
             continue;
         }
         live.fetch_add(1, Ordering::SeqCst);
@@ -394,37 +418,86 @@ pub fn serve(
         let live2 = live.clone();
         std::thread::spawn(move || {
             // the slot is given back however the thread ends
-            struct Release(Arc<AtomicUsize>);
-            impl Drop for Release {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-            let _release = Release(live2);
+            let release = Release(live2);
             let _ = s.set_nodelay(true);
-            handle_conn(&mut s, &paths, gate, handler);
+            let held = handle_conn(&mut s, &paths, gate, handler);
+            // a held-back answer waits out its delay with the slot already given back (bughunt2 #8)
+            drop(release);
+            if let Some(r) = held {
+                answer_held(&mut s, &r);
+            }
         });
     }
     Ok(())
 }
 
+/// One connection's request and answer. Some(answer): an answer with a delay, not yet written;
+/// the caller gives its connection slot back and then calls [`answer_held`].
 fn handle_conn(
     s: &mut TcpStream,
     paths: &Paths,
     gate: fn(&Paths, &Request) -> Option<Response>,
     handler: fn(&Paths, &Request) -> Response,
-) {
+) -> Option<Response> {
     match read_request(s, paths, gate) {
         Ok(req) => {
             let resp = handler(paths, &req);
+            if !resp.delay.is_zero() {
+                return Some(resp);
+            }
             write_response(s, &resp, req.method == "HEAD");
         }
         Err(Some(r)) => {
+            if !r.delay.is_zero() {
+                return Some(r);
+            }
             write_response(s, &r, false);
             linger(s);
         }
         Err(None) => {}
     }
+    None
+}
+
+/// A held-back answer (a wrong token's 401): counted under MAX_HELD, not MAX_CONN, while it waits
+/// out its delay; then written and lingered like any refusal. NetProxy answers a wrong secret at
+/// once (httpapi/server.go:321-324) and has no connection cap; the 1 s wait against guessing is
+/// this project's and no longer costs a connection slot (bughunt2 #8).
+fn answer_held(s: &mut TcpStream, r: &Response) {
+    HELD.fetch_add(1, Ordering::SeqCst);
+    let _held = Release(&HELD);
+    std::thread::sleep(r.delay);
+    write_response(s, r, false);
+    linger(s);
+}
+
+/// All MAX_CONN slots taken: 503 with Retry-After on a thread of its own (at most MAX_BUSY), the
+/// request never read; the answer is written, the write side closed and what the client sends
+/// drained ([`linger`]) so the 503 is not lost to a reset. Past MAX_BUSY the connection is closed
+/// unanswered. NetProxy has no cap of its own (Go net/http, httpapi/server.go:159-161); its
+/// refusals get Go's closeWriteAndWait, which linger follows (bughunt2 #8).
+fn refuse_busy(s: TcpStream, busy: &Arc<AtomicUsize>) {
+    if busy.fetch_add(1, Ordering::SeqCst) >= MAX_BUSY {
+        busy.fetch_sub(1, Ordering::SeqCst);
+        return;
+    }
+    let slot = Release(busy.clone());
+    let mut s = s;
+    std::thread::spawn(move || {
+        let _slot = slot;
+        answer_busy(&mut s);
+    });
+}
+
+fn busy_response() -> Response {
+    let mut r = Response::new("503 Service Unavailable", "text/plain", b"busy\n".to_vec());
+    r.headers.push(("Retry-After", "1".into()));
+    r
+}
+
+fn answer_busy(s: &mut TcpStream) {
+    write_response(s, &busy_response(), false);
+    linger(s);
 }
 
 #[cfg(test)]
@@ -666,6 +739,79 @@ mod tests {
         assert!(t0.elapsed() < LINGER_TIME + Duration::from_secs(2));
         drop(s);
         let _ = w.join();
+    }
+
+    #[test]
+    fn busy_answer_survives_the_unread_request() {
+        // bughunt2 #8: the 503 used to be written with the request unread and the socket closed,
+        // so the kernel reset it; now the write side is closed and the request drained (bounded)
+        let (mut c, mut s) = pair();
+        c.write_all(b"POST /cgi-bin/api HTTP/1.1\r\nContent-Length: 49152\r\n\r\n").unwrap();
+        let _ = c.write_all(&vec![b'x'; 48 * 1024]);
+        let srv = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            answer_busy(&mut s);
+            t0.elapsed()
+        });
+        let _ = c.shutdown(std::net::Shutdown::Write);
+        let mut got = Vec::new();
+        let r = c.read_to_end(&mut got);
+        let took = srv.join().unwrap();
+        assert!(r.is_ok(), "{r:?}");
+        let text = String::from_utf8_lossy(&got).into_owned();
+        assert!(text.starts_with("HTTP/1.1 503 ") && text.contains("Retry-After: 1\r\n"), "{text}");
+        assert!(took < LINGER_TIME + Duration::from_secs(2), "{took:?}");
+        // the busy threads are capped: past MAX_BUSY the connection is closed, and every slot is
+        // given back
+        let busy = Arc::new(AtomicUsize::new(MAX_BUSY));
+        let (_c, s) = pair();
+        refuse_busy(s, &busy);
+        assert_eq!(busy.load(Ordering::SeqCst), MAX_BUSY);
+        let busy = Arc::new(AtomicUsize::new(0));
+        let (mut c, s) = pair();
+        refuse_busy(s, &busy);
+        let mut got = Vec::new();
+        let _ = c.shutdown(std::net::Shutdown::Write);
+        c.read_to_end(&mut got).unwrap();
+        assert!(String::from_utf8_lossy(&got).starts_with("HTTP/1.1 503 "));
+        let t0 = Instant::now();
+        while busy.load(Ordering::SeqCst) != 0 && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn delayed_refusal_waits_outside_the_connection_slot() {
+        // bughunt2 #8: handle_conn hands a delayed answer back unwritten (the caller gives the
+        // connection slot back first); answer_held counts it under HELD while it waits, then
+        // writes it whole
+        fn delayed(_: &Paths, _: &Request) -> Option<Response> {
+            let mut r = Response::new("401 Unauthorized", "text/plain", b"no\n".to_vec());
+            r.delay = Duration::from_millis(300);
+            Some(r)
+        }
+        let (mut c, mut s) = pair();
+        c.write_all(b"GET /cgi-bin/api HTTP/1.1\r\n\r\n").unwrap();
+        let t0 = Instant::now();
+        let held = handle_conn(&mut s, &p_owned(), delayed, never).expect("held back");
+        assert!(t0.elapsed() < Duration::from_millis(250), "no wait inside the slot");
+        assert_eq!(held.status, "401 Unauthorized");
+        let srv = std::thread::spawn(move || answer_held(&mut s, &held));
+        // while it waits it is counted as held (HELD is shared by tests: at least this one)
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(HELD.load(Ordering::SeqCst) >= 1);
+        let _ = c.shutdown(std::net::Shutdown::Write);
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).unwrap();
+        srv.join().unwrap();
+        assert!(t0.elapsed() >= Duration::from_millis(300));
+        assert!(String::from_utf8_lossy(&got).starts_with("HTTP/1.1 401 "));
+        // an answer without a delay is written at once, nothing handed back
+        let (mut c, mut s) = pair();
+        c.write_all(b"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        let _ = c.shutdown(std::net::Shutdown::Write);
+        assert!(handle_conn(&mut s, &p_owned(), crate::api::gate, never).is_none());
     }
 
     fn p_owned() -> Paths {
