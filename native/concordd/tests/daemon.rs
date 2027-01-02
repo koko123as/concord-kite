@@ -334,6 +334,40 @@ fn daemon() {
         "updater: kite-cn list changed after a failed download",
     );
     c.check(!has(&calls, "service reload"), "updater: failed kite-cn download reloads nothing", read(&calls));
+    // A2-1 (r14): the current profile's update that the core rejects is put back (the old
+    // config.yaml and meta), counted as a failure and retried later (NetProxy
+    // host/catalog_runtime.go ProviderCommitGuard: a rejected candidate is never committed)
+    mkdirs(d.join("profiles/pc"));
+    write(d.join("profiles/pc/url"), "https://sub.example.com/a\n");
+    write(d.join("profiles/pc/meta"), "name=C\ninterval=1\nupdated=1000\n");
+    write(d.join("profiles/pc/config.yaml"), "proxies:\n  - {name: old, type: direct}\n");
+    write(d.join("profiles/current"), "pc\n");
+    write(t.join("apply.reject"), "");
+    write(&calls, "");
+    m.b(&["ctl", "replan"]);
+    c.check(
+        wait_for(&slog, 50, "update failed for C: 应用失败，已恢复原设置"),
+        "updater: rejected apply of the current profile is a failed update",
+        format!("not logged as failed: {:?}", read(&slog).lines().filter(|l| l.contains(" C")).collect::<Vec<_>>()),
+    );
+    c.check(has(&calls, "service apply"), "updater: rejected update was applied once", read(&calls));
+    c.check(
+        read(d.join("profiles/pc/config.yaml")) == "proxies:\n  - {name: old, type: direct}\n",
+        "updater: rejected update puts the old config.yaml back",
+        format!("config.yaml: {}", read(d.join("profiles/pc/config.yaml"))),
+    );
+    c.check(
+        has(&d.join("profiles/pc/meta"), "^updated=1000$"),
+        "updater: rejected update keeps the old updated",
+        read(d.join("profiles/pc/meta")),
+    );
+    let r: i64 = read(d.join("profiles/pc/meta"))
+        .lines()
+        .find_map(|l| l.strip_prefix("retry_at=").map(|v| v.parse().unwrap_or(0)))
+        .unwrap_or(0);
+    c.check(r > now(), "updater: rejected update retried later (retry_at)", read(d.join("profiles/pc/meta")));
+    let _ = std::fs::remove_file(t.join("apply.reject"));
+    write(d.join("profiles/current"), "pa\n");
     m.b(&["web", "stop"]);
     // not due when the daemon starts again below (its download would meet the next bin/curl)
     write(d.join("profiles/pa/meta"), format!("name=A\ninterval=1\nupdated={}\n", now()));

@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use crate::settings::Ini;
 use crate::timer::Waiter;
 use crate::util::{
-    current_id, digits, kv_get, log, meta_set, now_secs, read_text, redact, run_service, tail_lines, token, trim_log,
-    valid_id, Limit, Paths, STATE_LOCK,
+    current_id, digits, kv_get, log, meta_set, now_secs, read_text, redact, tail_lines, token, trim_log, valid_id,
+    Limit, Paths, STATE_LOCK,
 };
 
 static WAITER: OnceLock<Waiter> = OnceLock::new();
@@ -138,7 +138,17 @@ fn run_profile(p: &Paths, id: &str) -> bool {
         log(p, "updater", &format!("{name}: busy, will write the update later"));
         return false;
     };
-    let r = f.and_then(|f| crate::profile::commit_update(p, id, f));
+    // A2-1 (r14): the current profile is written and applied in one transaction (api.rs
+    // updater_commit_current): an apply that does not keep the new subscription puts the profile
+    // back and is a failed update (retried below), as the panel's update (profile_update_one)
+    let current = current_id(p) == id;
+    let r = f.and_then(|f| {
+        if current {
+            crate::api::updater_commit_current(p, id, f)
+        } else {
+            crate::profile::commit_update(p, id, f)
+        }
+    });
     if let Ok(w) = &r {
         if !w.is_empty() {
             log(p, "updater", &format!("{name}: {}", redact(w, &token(p))));
@@ -147,12 +157,7 @@ fn run_profile(p: &Paths, id: &str) -> bool {
     if r.is_ok() {
         meta_set(&meta, "retry_at", "0");
         meta_set(&meta, "retry_n", "0");
-        log(p, "updater", &format!("updated {name}"));
-        if current_id(p) == id {
-            let a = run_service(p, &["apply"], true, Limit::Apply);
-            let last = tail_lines(&a.stdout, 1);
-            log(p, "updater", &format!("apply: {}", last.split(' ').next().unwrap_or("")));
-        }
+        log(p, "updater", &format!("updated {name}{}", if current { " (applied)" } else { "" }));
     } else {
         let why = tail_lines(&redact(&r.err().unwrap_or_default(), &token(p)), 1);
         let m = read_text(&meta).unwrap_or_default();

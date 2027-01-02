@@ -991,6 +991,44 @@ fn profile_update_one(c: &Ctx) -> R {
     Ok(ok(""))
 }
 
+/// A2-1 (r14): the updater's write of the current profile's new subscription, in the transaction
+/// profile_update_one uses (r13 #1): the profile directory as it was, the update written, applied;
+/// an apply that does not keep it puts the directory back (and the runtime as [`Txn::finish`]
+/// says). Ok(the update's warning) when the new subscription stays; Err(why) when it was put back
+/// or could not be written (the caller counts it as a failed update and retries it). NetProxy
+/// host/catalog_runtime.go:170-192 ProviderCommitGuard / validateCandidate: a candidate the
+/// runtime configuration rejects is an update failure and is never committed
+/// (subscription/update.go:288-299 updateFailureLocked keeps the old provider); concord only finds
+/// out by applying it, so the commit is undone instead. The caller holds the state lock.
+pub(crate) fn updater_commit_current(p: &Paths, id: &str, f: crate::profile::Fetched) -> Result<String, String> {
+    let req = Request { method: "POST".into(), path: "/".into(), query: String::new(), headers: vec![], body: vec![] };
+    let c = Ctx { p, req: &req, ini: Ini::load(&p.dir.join("settings.ini")), tok: token(p), id: id.to_string() };
+    let said = |r: Response| -> String {
+        let b = String::from_utf8_lossy(&r.body).into_owned();
+        crate::json::parse(&b)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+            .unwrap_or(b)
+    };
+    let txn = Txn::of(&[], c.running()).map_err(|(n, e)| format!("无法读取 {n}：{e}"))?;
+    let txn = txn.dir(&p.prof.join(id)).map_err(said)?;
+    let w = match crate::profile::commit_update(p, id, f) {
+        Ok(w) => w,
+        Err(e) => {
+            return Err(match txn.restore_disk() {
+                Ok(()) => e,
+                Err(re) => format!("{e}；且恢复原文件失败：{re}"),
+            })
+        }
+    };
+    let mut a = c.apply_run();
+    match txn.finish(&c, &mut a) {
+        Ok(None) => Ok(w),
+        Ok(Some(u)) => Err(format!("{}（{} {}）", u.message, a.state, a.message).replace(" ）", "）")),
+        Err(r) => Err(said(r)),
+    }
+}
+
 /// r13 #4: one subscription of an update-all as the answer lists it
 fn all_result(id: &str, name: &str, err: Option<&str>) -> String {
     match err {
