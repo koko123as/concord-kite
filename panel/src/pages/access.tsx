@@ -85,7 +85,9 @@ function AppIcon(props: { pkg: string; missing?: boolean }) {
 }
 
 export function Access() {
-  const { s } = useSettings();
+  const { s, get } = useSettings();
+  // r14 A4-5: the lists only act on the local path (gen.rs eb_spec resolves uids only with it on)
+  const localOff = !!s && get('EBPF_LOCAL_ENABLED') !== '1';
   const saving = usePending().includes('正在保存设置');
   const [apps, setApps] = useState<AppEntry[] | null>(null);
   const [mode, setMode] = useState<'bypass' | 'proxy'>('bypass');
@@ -227,6 +229,11 @@ export function Access() {
         <p class="counter" style={{ padding: '0 4px' }}>
           {mode === 'proxy' ? '只有选中的应用走代理' : '选中的应用不走代理，其余都走代理'} · 已选 {curPkgs.size} 个
         </p>
+        {localOff && (
+          <p class="counter" style={{ padding: '0 4px', color: 'var(--error, #b3261e)' }}>
+            本机接管已关闭，名单不生效（工具 → 网络 → 接管本机流量）
+          </p>
+        )}
         <SearchField value={q} onInput={setQ} placeholder="搜索包名" />
       </div>
       <Section>
