@@ -105,7 +105,9 @@ function StatusCard() {
   const failed = !running && !!st?.lastError;
   const coreBusy = pending.some((p) => CORE_OPS.includes(p));
   const toggle = async () => {
-    if (coreBusy) return;
+    // A1-11: the store's pending list, not the render's coreBusy: a second click in the same frame
+    // (before the disabled button re-renders) would POST core again and come back 409 as 启动失败
+    if (getState().pending.some((p) => CORE_OPS.includes(p))) return;
     const op = running ? 'stop' : 'start';
     setOpErr('');
     const r = await runOr(op === 'start' ? '正在启动' : '正在停止', () => post('core', { op }), runLimitFor('core', { op }));

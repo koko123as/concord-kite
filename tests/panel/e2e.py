@@ -863,8 +863,12 @@ def main():
         page.locator(".mode-card .seg", has_text="规则").click()
         check(wait_for(lambda: '"saved":"rule"' in read(os.path.join(DATA, "run/mode.json")).replace(" ", "")), "mode: back to rule while stopped (A1-7)")
         idle()
-        page.locator(".power").click()
+        # r14 A1-11: a double click in one frame starts the core once
+        n_start = read(CALLS).count("service start")
+        page.evaluate("() => { const b = document.querySelector('.power'); b.click(); b.click(); }")
         check(banner("已启动", 15000), "hung: start works while a diagnosis hangs")
+        idle()
+        check(read(CALLS).count("service start") == n_start + 1 and page.locator(".op-error", has_text="启动失败").count() == 0, "power: a double click in one frame sends one start (A1-11)")
         # the diagnosis ends at its limit with an error and a retry
         open_tool("诊断")
         check(wait_for(lambda: page.locator(".op-error", has_text="诊断超时").count() > 0, 40), "hung: diagnosis times out with an error")
