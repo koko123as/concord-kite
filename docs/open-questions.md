@@ -517,3 +517,15 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - 顺带（推断）：E4「监视器启停窗口外的切网」在 listener 内不再出现——reset 只由这个 listener 自己在起好之后发起。
 - 单测：`ext/src/network_reset.rs` 四个（启动首检/A→A/A→B、首检迟到、无默认路由、关闭后不调），reset 以计数闭包代替
   `EngineHooks::reset_network`。未做：经核心事件总线到 interfaces/fake6 订阅的端到端测试（总线在核心补丁里，ext 单测里没有引擎）。
+- 2027-01-02 静态审查补丁（问题 8、9）：
+  - 问题 8（确认，按代码）：`NetworkReset::arm` 与 `TcInterfaceMonitor::start` 原先先读 `default_interface()` 再 `register`，
+    两步之间的默认接口变化两边都收不到（reset 会把之后第一次真变化当成启动首检、TC 环停在旧默认接口）。改为先 register 再读：
+    reset 在 gate 锁内 register + 读基线，与基线相同的那次回调在 `ResetGate::on_default` 里丢掉；TC 监视器先注册、再读、再
+    `activate`（未激活时回调只记名字不通知，`start` 末尾的 `notify_update` 补一轮）。参照 NetProxy dfa0788
+    `src/netproxyd/internal/worker/network_events_unix.go:89-101`（先订阅 netlink 再首次 `notify()` 读状态）、`network.go:232`（指纹相同跳过）。
+  - 问题 9（确认，按代码）：回调在 gate 锁外调 reset，`disarm` 返回后仍可能 reset。改为 reset 在 gate 锁内执行，`disarm`
+    在同一把锁上关 gate，因此会等正在跑的 reset 结束，之后不再 reset。参照 NetProxy `network.go:143-151`（取消后
+    `evaluationWait.Wait()` 等在跑的评估结束）。等待上限是一次 `Engine::reset_network`（推断：concord 7305c41
+    `crates/engine/src/engine.rs:566-574` 只关连接、清 DNS、重置出站会话，不关 listener、不等本 listener，不会反向等 disarm）。
+  - 单测：`network_reset.rs` `dp1_p8_change_during_arm_is_not_lost`、`dp1_p8_gate_drops_the_baseline_repeat`、
+    `dp1_p9_disarm_waits_for_a_running_reset`；`interfaces.rs` `p8_tc_monitor_keeps_a_change_made_while_attaching`。
