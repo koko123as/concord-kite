@@ -30,12 +30,18 @@ const PLACEHOLDER =
 // ksu://icon stops being tried for every row once one fails (a manager without it)
 let ksuIcons = !!(window as unknown as { ksu?: object }).ksu;
 
-function AppIcon(props: { pkg: string }) {
-  const { pkg } = props;
+function AppIcon(props: { pkg: string; missing?: boolean }) {
+  const { pkg, missing } = props;
   const ref = useRef<HTMLImageElement>(null);
   const [src, setSrc] = useState<string>(() => knownIcon('appicon', pkg) || PLACEHOLDER);
   // asked for once the row is on screen (iconload.ts whenVisible)
   useEffect(() => {
+    // r14 A4-8: a selected package that is not installed has no icon to ask for; asking
+    // ksu://icon for it failed and turned ksu icons off for every row
+    if (missing) {
+      setSrc(PLACEHOLDER);
+      return;
+    }
     const k = knownIcon('appicon', pkg);
     if (k !== undefined) {
       setSrc(k || PLACEHOLDER);
@@ -63,7 +69,7 @@ function AppIcon(props: { pkg: string }) {
       live = false;
       stop();
     };
-  }, [pkg]);
+  }, [pkg, missing]);
   const failed = () => {
     if (src.startsWith('ksu:')) {
       // the manager has no ksu://icon: the module's APK reader from now on
@@ -231,7 +237,7 @@ export function Access() {
             return (
               <div key={a.p} class="access-app">
                 <ListItem
-                  leading={<AppIcon pkg={a.p} />}
+                  leading={<AppIcon pkg={a.p} missing={a.u < 0} />}
                   title={a.p.split('.').slice(-1)[0] || a.p}
                   subtitle={
                     (a.u < 0 ? `${a.p} · 未安装` : `${a.p}${a.s ? ' · 系统' : ''}`) +
