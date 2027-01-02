@@ -1,11 +1,12 @@
 // FlClash's 访问控制 (access control) mapped onto the module's per-app split:
 //   白名单模式 = APP_MODE=proxy  (only PROXY_PACKAGES go through the proxy)
 //   黑名单模式 = APP_MODE=bypass (BYPASS_PACKAGES go direct, everything else through the proxy)
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { getJson, type AppEntry } from '../api';
 import { back } from '../router';
 import { saveSettings, useSettings } from '../settings';
 import { toast, usePending } from '../store';
+import { dropIcon, knownIcon, loadIcon } from '../ui/iconload';
 import { Icon } from '../ui/icons';
 import { Button, Empty, ListItem, optionsSheet, Page, SearchField, Section, Segmented, Spinner, Switch } from '../ui/kit';
 
@@ -15,16 +16,73 @@ const split = (s: string) => s.split(/\s+/).filter(Boolean);
 const pkgOf = (e: string) => (e.includes(':') ? e.slice(e.indexOf(':') + 1) : e);
 const userName = (u: number) => (u === 0 ? '主用户' : `用户 ${u}`);
 
-// No app icons or labels: concordd no longer reads APKs (b3, apk.rs deleted; NetProxy has none),
-// every row shows the same placeholder and the package name.
+// App icons: in a root manager's WebUI that serves `ksu://icon/<package>` (KernelSU, KernelSU
+// Next, APatch, MMRL; detected by its `ksu` object) that is tried first; otherwise, or when it
+// fails, the module reads the icon from the APK (api appicon, iconload.ts: at most 2 at once, a
+// busy answer waited out, "no icon" remembered). A row asks only once it is on screen. No labels:
+// the package name is shown. Without an icon, while loading, or on any failure: the placeholder.
 const PLACEHOLDER =
   'data:image/svg+xml;utf8,' +
   encodeURIComponent(
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" rx="13" fill="#8a8f98" fill-opacity=".18"/><g fill="#8a8f98"><rect x="12" y="12" width="10" height="10" rx="3"/><rect x="26" y="12" width="10" height="10" rx="3"/><rect x="12" y="26" width="10" height="10" rx="3"/><rect x="26" y="26" width="10" height="10" rx="5"/></g></svg>',
   );
 
-function AppIcon() {
-  return <img class="app-icon" src={PLACEHOLDER} alt="" />;
+// ksu://icon stops being tried for every row once one fails (a manager without it)
+let ksuIcons = !!(window as unknown as { ksu?: object }).ksu;
+
+function AppIcon(props: { pkg: string }) {
+  const { pkg } = props;
+  const ref = useRef<HTMLImageElement>(null);
+  const [src, setSrc] = useState<string>(() => knownIcon('appicon', pkg) || PLACEHOLDER);
+  const [seen, setSeen] = useState(false);
+  // on screen (or near it): only then is the icon asked for
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || seen) return;
+    if (typeof IntersectionObserver !== 'function') {
+      setSeen(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (es) => {
+        if (!es.some((e) => e.isIntersecting)) return;
+        setSeen(true);
+        io.disconnect();
+      },
+      { rootMargin: '200px' },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [seen]);
+  useEffect(() => {
+    if (!seen) return;
+    const k = knownIcon('appicon', pkg);
+    if (k !== undefined) {
+      setSrc(k || PLACEHOLDER);
+      return;
+    }
+    if (ksuIcons) {
+      setSrc(`ksu://icon/${pkg}`);
+      return;
+    }
+    let live = true;
+    loadIcon('appicon', pkg, { p: pkg }).then((u) => live && setSrc(u || PLACEHOLDER));
+    return () => {
+      live = false;
+    };
+  }, [seen, pkg]);
+  const failed = () => {
+    if (src.startsWith('ksu:')) {
+      // the manager has no ksu://icon: the module's APK reader from now on
+      ksuIcons = false;
+      setSrc(PLACEHOLDER);
+      loadIcon('appicon', pkg, { p: pkg }).then((u) => ref.current && setSrc(u || PLACEHOLDER));
+    } else if (src !== PLACEHOLDER) {
+      dropIcon('appicon', pkg);
+      setSrc(PLACEHOLDER);
+    }
+  };
+  return <img ref={ref} class="app-icon" src={src} alt="" data-pkg={pkg} onError={failed} />;
 }
 
 export function Access() {
@@ -172,7 +230,7 @@ export function Access() {
             return (
               <div key={a.p} class="access-app">
                 <ListItem
-                  leading={<AppIcon />}
+                  leading={<AppIcon pkg={a.p} />}
                   title={a.p.split('.').slice(-1)[0] || a.p}
                   subtitle={
                     (a.u < 0 ? `${a.p} · 未安装` : `${a.p}${a.s ? ' · 系统' : ''}`) +

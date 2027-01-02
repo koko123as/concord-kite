@@ -123,8 +123,13 @@ async function raw(a: string, q: Query = {}, body?: string, token = getToken()):
 }
 
 /** An image the API serves (app / proxy-group icon) as a blob, with the token header an <img>
- * cannot send; null when there is none. Never hangs (time limit as for any request). */
-export async function getImage(a: string, q: Query): Promise<{ blob: Blob | null; label: string }> {
+ * cannot send; null when there is none. Never hangs (time limit as for any request). `status` is
+ * the HTTP status (0: no answer, timed out), `retryAfter` the seconds of a Retry-After header
+ * (concordd answers "busy" as 404 + Retry-After, api.rs icon_busy; 0 when absent). */
+export async function getImage(
+  a: string,
+  q: Query,
+): Promise<{ blob: Blob | null; label: string; status: number; retryAfter: number }> {
   const ms = timeoutFor(a, q);
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), ms);
@@ -136,10 +141,12 @@ export async function getImage(a: string, q: Query): Promise<{ blob: Blob | null
     } catch {
       /* not encoded */
     }
+    const ra = Number(r.headers.get('retry-after') || '');
+    const retryAfter = Number.isFinite(ra) && ra > 0 ? ra : 0;
     const ok = r.ok && (r.headers.get('content-type') || '').startsWith('image/');
-    return { blob: ok ? await r.blob() : null, label };
+    return { blob: ok ? await r.blob() : null, label, status: r.status, retryAfter };
   } catch {
-    return { blob: null, label: '' };
+    return { blob: null, label: '', status: 0, retryAfter: 0 };
   } finally {
     clearTimeout(timer);
   }

@@ -687,6 +687,15 @@ def main():
         check(not re.search(r"^DATAPLANE=", read(os.path.join(DATA, "settings.ini")), re.M), "settings: no DATAPLANE written")
 
         # ------------------------------------------------------------ access control
+        # every a=appicon answer (package, status): the panel asks once per app, at most two at once
+        appicon_answers = []
+
+        def on_appicon(r):
+            m = re.search(r"[?&]p=([^&#]+)", r.url)
+            if "/cgi-bin/api?" in r.url and re.search(r"[?&]a=appicon(?:[&#]|$)", r.url) and m:
+                appicon_answers.append((m.group(1), r.status))
+
+        page.on("response", on_appicon)
         open_tool("访问控制")
         page.wait_for_selector(".row >> text=com.example.chat")
         page.locator(".seg", has_text="白名单模式").click()
@@ -700,10 +709,20 @@ def main():
         page.locator(".save-bar .btn", has_text="保存").click()
         check(wait_for(lambda: ini("APP_MODE") == "bypass" and ini("BYPASS_PACKAGES") == "com.example.video" and ini("PROXY_PACKAGES") == "com.example.chat"), "access: blacklist saved, whitelist kept")
         idle()
-        # app icons and labels are no longer read from the APKs (apk.rs deleted in b3, NetProxy has
-        # none): every row shows the placeholder, no a=appicon request
-        check(page.locator("img.app-icon[src^='blob:']").count() == 0 and "a=appicon" not in json.dumps(failed_requests + bad_responses), "access: no icons from the APKs (a=appicon gone), placeholders only")
+        # app icons (r12): no ksu object in this browser, so the module reads them from the test
+        # APKs (a=appicon, apk.rs): chat's PNG and video's adaptive-icon WebP are shown as images
+        icon_ok = """p => { const i = document.querySelector(`img.app-icon[data-pkg="${p}"]`);
+            return !!i && i.src.startsWith('blob:') && i.complete && i.naturalWidth > 0 }"""
+        check(wait_for(lambda: page.evaluate(icon_ok, "com.example.chat") and page.evaluate(icon_ok, "com.example.video")), "access: app icons from the APKs (a=appicon: chat PNG, video adaptive WebP)")
         row("显示系统应用").click()
+        # an app without a bitmap icon (settings: framework icon): 404 "no icon" -> the placeholder
+        check(wait_for(lambda: ("com.android.settings", 404) in appicon_answers and page.evaluate("""() => { const i = document.querySelector('img.app-icon[data-pkg="com.android.settings"]');
+            return !!i && i.src.startsWith('data:image/svg') }""")), "access: app without an icon -> 404 -> placeholder " + str(appicon_answers))
+        # one request per app (dedupe + the session cache), none refused as busy (two at once at most)
+        per_pkg = {}
+        for pkg, _ in appicon_answers:
+            per_pkg[pkg] = per_pkg.get(pkg, 0) + 1
+        check(all(n == 1 for n in per_pkg.values()) and len(per_pkg) == 3, "access: a=appicon once per app " + str(appicon_answers))
         check(wait_for(lambda: page.evaluate("""() => { const r = [...document.querySelectorAll('.row')].filter(x => x.querySelector('.checkbox'));
             return r.length >= 3 && r.every(x => { const i = x.querySelector('img.app-icon'); const s = i && getComputedStyle(i);
               return i && i.getAttribute('src') && s.visibility !== 'hidden' && s.display !== 'none' && i.complete && i.naturalWidth > 0 }) }""")), "access: every row has a visible icon or the placeholder")
