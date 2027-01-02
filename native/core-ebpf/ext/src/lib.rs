@@ -38,6 +38,9 @@ pub mod tc_maintenance;
 pub mod tc_udp;
 pub mod udp_nat;
 
+#[cfg(test)]
+mod dp1_bus_tests;
+
 use std::ffi::OsString;
 use std::sync::Arc;
 
