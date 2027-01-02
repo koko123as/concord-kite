@@ -287,18 +287,38 @@ export async function upgradeModule(onStep?: (step: string) => void, waitMs = UP
   throw new ApiError(j.message || '模块升级失败', 500);
 }
 
-/** Checks a password without touching the stored one. */
+/**
+ * Checks a password without touching the stored one: true when it is right, false when the
+ * module answers 401 (the password is wrong). A1-9: any other failure is not a wrong password and
+ * is thrown with what the module said (403 Host / Origin, 503 busy, 500), as NetProxy tells
+ * api.unauthorized apart from the rest (manager HostAccessViewModel.kt:85 UNAUTHORIZED only for
+ * that code, UiText.kt maps the others to their own words).
+ */
 export async function tryToken(t: string): Promise<boolean> {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 20000);
+  let r: Response;
   try {
-    const r = await fetch('/cgi-bin/api?a=status', { headers: { 'X-Token': t }, cache: 'no-store', signal: ac.signal });
-    return r.ok;
+    r = await fetch('/cgi-bin/api?a=status', { headers: { 'X-Token': t }, cache: 'no-store', signal: ac.signal });
   } catch {
     throw new ApiError(`无法连接模块后台（${location.host}）`, 0);
   } finally {
     clearTimeout(timer);
   }
+  if (r.ok) return true;
+  let error = '';
+  try {
+    const j = await r.json();
+    if (j && typeof j.error === 'string') error = j.error.trim();
+  } catch {
+    /* not json */
+  }
+  if (r.status === 401) return false;
+  // concordd api.rs gate: `bad host` / `bad origin` (NetProxy httpapi/server.go:249, 299:
+  // 此网页不能访问管理接口 / 管理接口 Host 无效)
+  if (r.status === 403) throw new ApiError(`此地址不能访问模块面板（${location.host}），请用 http://127.0.0.1:端口/ 或 http://localhost:端口/ 打开`, 403, error);
+  if (r.status === 503) throw new ApiError(error || '模块后台忙，请稍后重试', 503);
+  throw new ApiError(error || `请求失败（HTTP ${r.status}）`, r.status);
 }
 
 // ---------------------------------------------------------------- shapes (api.rs)

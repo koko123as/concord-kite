@@ -181,6 +181,13 @@ def main():
         page.fill("input[name=token]", "wrong-token")
         page.get_by_role("button", name="登录").click()
         check(page.locator(".field-hint", has_text="密码不对").first.is_visible() or page.wait_for_selector("text=密码不对", timeout=5000) is not None, "login: wrong password refused")
+        # r14 A1-9: only a 401 is a wrong password; a 403 (Host) / 503 (busy) says what it is
+        for code, body, want in [(403, '{"ok":false,"error":"bad host"}', "此地址不能访问模块面板"), (503, '{"ok":false,"error":"忙，请稍后重试"}', "忙，请稍后重试")]:
+            handler = lambda route, code=code, body=body: route.fulfill(status=code, content_type="application/json", body=body)
+            page.route("**/cgi-bin/api?a=status", handler)
+            page.get_by_role("button", name="登录").click()
+            check(wait_for(lambda: page.locator(".field-hint", has_text=want).count() > 0) and page.locator(".field-hint", has_text="密码不对").count() == 0, f"login: HTTP {code} is not 密码不对 (A1-9)")
+            page.unroute("**/cgi-bin/api?a=status", handler)
         # r14 A1-4: a stale stored password goes to the login page without showing the dashboard
         page.evaluate("localStorage.setItem('concord/token', 'stale-token')")
         page.goto(BASE)
