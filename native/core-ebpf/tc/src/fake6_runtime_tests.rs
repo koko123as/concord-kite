@@ -683,7 +683,8 @@ fn f8_system_kernel_in_netns() {
         assert_eq!(route_get("2606:4700::1", Some(CORE)), None);
         // real IPv6 on the network (a route in a table before the rule) wins for everyone
         ip(&["-6", "addr", "add", "2001:4860::5/64", "dev", "up0", "nodad"]);
-        ip(&["-6", "route", "add", "default", "via", "2001:4860::1", "dev", "up0", "table", "1020"]);
+        // gatewayless: the on-link /64 is in main, not in 1020 (a gateway there is EHOSTUNREACH)
+        ip(&["-6", "route", "add", "default", "dev", "up0", "table", "1020"]);
         ip(&["-6", "rule", "add", "pref", "31000", "lookup", "1020"]);
         assert!(route_get("2606:4700::1", None).is_some_and(|o| o.contains("dev up0")));
         assert!(route_get("2606:4700::1", Some(CORE)).is_some_and(|o| o.contains("dev up0")));
