@@ -18,7 +18,7 @@ import { go } from '../router';
 import { run, toast } from '../store';
 import { Icon } from '../ui/icons';
 import { GroupIcon } from '../ui/groupicon';
-import { Button, Chip, Empty, IconButton, ListItem, Page, SearchField, Section, SelectionBadge, Spinner } from '../ui/kit';
+import { Button, Chip, Empty, IconButton, ListItem, optionsSheet, Page, SearchField, Section, SelectionBadge, Spinner } from '../ui/kit';
 
 const OPEN_KEY = 'concord/proxies-open';
 function loadOpen(): string[] {
@@ -27,6 +27,42 @@ function loadOpen(): string[] {
   } catch {
     return [];
   }
+}
+
+// r14 A5R-10: how members are ordered, remembered (NetProxy PolicyScreen.kt:96 preference "sort",
+// 305-310 默认 / 名称 / 协议 / 延迟, 368-376 displayMembers)
+const SORT_KEY = 'concord/proxies-sort';
+type Sort = 'default' | 'name' | 'type' | 'delay';
+const SORTS: { value: Sort; label: string }[] = [
+  { value: 'default', label: '默认' },
+  { value: 'name', label: '名称' },
+  { value: 'type', label: '协议' },
+  { value: 'delay', label: '延迟' },
+];
+function loadSort(): Sort {
+  try {
+    const v = localStorage.getItem(SORT_KEY);
+    return SORTS.some((s) => s.value === v) ? (v as Sort) : 'default';
+  } catch {
+    return 'default';
+  }
+}
+/** the config's order (default); by lower-cased name; by protocol then name; by the delay shown,
+ * nodes without one (untested, failed, not testable) last. Ties keep the config's order. */
+function sortMembers(list: string[], sort: Sort, all: Record<string, Proxy>): string[] {
+  if (sort === 'default') return list;
+  const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const keyed = list.map((n, i) => {
+    const p = all[n];
+    const d = !canDelay(p) ? 0 : delays.has(n) ? delays.get(n) || 0 : lastDelay(p) || 0;
+    return { n, i, low: n.toLowerCase(), type: p?.type || '', d: d > 0 ? d : Infinity };
+  });
+  keyed.sort((a, b) =>
+    sort === 'delay'
+      ? a.d - b.d || a.i - b.i
+      : (sort === 'type' ? cmp(a.type, b.type) : 0) || cmp(a.low, b.low) || a.i - b.i,
+  );
+  return keyed.map((k) => k.n);
 }
 
 // delays tested in this session (name -> ms, 0 = timed out); falls back to the core's history
@@ -85,7 +121,7 @@ export function Delay(props: { name: string; proxy?: Proxy; onTest?: () => void;
   );
 }
 
-function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boolean; toggle: () => void; filter: string; selecting: boolean; setSelecting: (v: boolean) => void }) {
+function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boolean; toggle: () => void; filter: string; selecting: boolean; setSelecting: (v: boolean) => void; sort: Sort }) {
   const g = props.group;
   const [, setN] = useState(0);
   const rerender = () => setN((n) => n + 1);
@@ -198,7 +234,7 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
       {props.open && !(g.all || []).length && <p class="section-footer">该分组暂时没有节点</p>}
       {props.open && (
         <div class="proxy-grid">
-          {members.map((n) => {
+          {sortMembers(members, props.sort, props.all).map((n) => {
             const p = props.all[n];
             const on = g.now === n;
             return (
@@ -229,6 +265,17 @@ export function Proxies() {
   const [q, setQ] = useState('');
   const [search, setSearch] = useState(false);
   const [selecting, setSelecting] = useState(false);
+  const [sort, setSort] = useState<Sort>(loadSort);
+  const pickSort = async () => {
+    const v = await optionsSheet({ title: '排序', options: SORTS, value: sort });
+    if (!v) return;
+    setSort(v);
+    try {
+      localStorage.setItem(SORT_KEY, v);
+    } catch {
+      /* ignore */
+    }
+  };
   const groups = orderedGroups(proxies, mode === 'global');
   const toggle = (n: string) => {
     const next = open.includes(n) ? open.filter((x) => x !== n) : [...open, n];
@@ -250,6 +297,7 @@ export function Proxies() {
         running
           ? [
               { icon: 'search', label: '搜索', onClick: () => (setSearch(!search), setQ('')) },
+              { icon: 'sort', label: '排序', onClick: pickSort },
               { icon: 'resources', label: '代理集合', onClick: () => go('proxies', 'providers') },
             ]
           : []
@@ -291,7 +339,7 @@ export function Proxies() {
             </div>
           )}
           {groups.map((g) => (
-            <GroupBlock key={g.name} group={g} all={proxies} open={open.includes(g.name) || !!q} toggle={() => toggle(g.name)} filter={q} selecting={selecting} setSelecting={setSelecting} />
+            <GroupBlock key={g.name} group={g} all={proxies} open={open.includes(g.name) || !!q} toggle={() => toggle(g.name)} filter={q} selecting={selecting} setSelecting={setSelecting} sort={sort} />
           ))}
         </div>
       )}
