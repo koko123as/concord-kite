@@ -43,7 +43,17 @@ function session(key: string) {
   sessionKey = key;
 }
 
+// r14 A5R-6: reject outbounds are not tested (NetProxy PolicyRepository.kt:49 supportsDelay is
+// false for "block"; PolicyViewModel.kt:64 shows no latency, 93 skips them as test targets).
+// concord names them Reject / RejectDrop (crates/common outbound_kind.rs). A name that is not in
+// /proxies (unknown type) is left testable.
+const NO_DELAY = new Set(['Reject', 'RejectDrop']);
+export function canDelay(p?: Proxy): boolean {
+  return !p || !NO_DELAY.has(p.type);
+}
+
 export function Delay(props: { name: string; proxy?: Proxy; onTest?: () => void; busy?: boolean }) {
+  if (!canDelay(props.proxy)) return null;
   const d = delays.has(props.name) ? delays.get(props.name) : lastDelay(props.proxy);
   if (props.busy) return <Spinner size={16} />;
   let cls = 'none';
@@ -81,6 +91,8 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
   const rerender = () => setN((n) => n + 1);
   const members = (g.all || []).filter((n) => !props.filter || n.toLowerCase().includes(props.filter.toLowerCase()));
   const selectable = g.type === 'Selector';
+  // A5R-6: the members a delay test can measure; none → no group test (PolicyViewModel.kt:71-73)
+  const testable = (g.all || []).filter((n) => canDelay(props.all[n]));
   const testGroup = async () => {
     if (testing.has(g.name)) return;
     const key = coreKey();
@@ -89,14 +101,14 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
     rerender();
     try {
       const r = await groupDelay(g.name, (g.all || []).length, g.testUrl || undefined);
-      if (same()) for (const n of g.all || []) delays.set(n, r && typeof r[n] === 'number' ? r[n] : 0);
+      if (same()) for (const n of testable) delays.set(n, r && typeof r[n] === 'number' ? r[n] : 0);
     } catch (e) {
       // no member answered in time: the core says 504 "get delay: all proxies timeout"
       // (controller routes.rs group_delay, mihomo groupbase.go:259). That is the result, as for
       // one node below; anything else is an error.
       if (!same()) {
         /* another core: not this one's result (A5R-2) */
-      } else if (e instanceof CoreError && (e.status === 504 || e.status === 408)) for (const n of g.all || []) delays.set(n, 0);
+      } else if (e instanceof CoreError && (e.status === 504 || e.status === 408)) for (const n of testable) delays.set(n, 0);
       else toast(e instanceof Error ? e.message : String(e), 'error');
     } finally {
       if (same()) testing.delete(g.name);
@@ -170,7 +182,7 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
                   <Spinner size={20} />
                 </span>
               ) : (
-                <IconButton icon="bolt" label="延迟测试" onClick={testGroup} />
+                testable.length > 0 && <IconButton icon="bolt" label="延迟测试" onClick={testGroup} />
               )}
             </span>
           ) : (
