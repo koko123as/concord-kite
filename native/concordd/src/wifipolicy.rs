@@ -20,7 +20,9 @@
 //!   mode and the saved DNS preferences. The core keeps running; no node is picked.
 //! - A pass that could not finish (the state lock busy past 60 s, or the switch failed) is not
 //!   dropped: it stays pending and is retried after 1 min, doubling up to 1 h (NetProxy
-//!   worker.go:25-26 / :297-330 transient retry), or sooner on a network event or `wake`.
+//!   worker.go:25-26 / :297-330 transient retry), or sooner on a network event or `wake`. A busy
+//!   lock only repeats the judgment; the core is switched again only when a switch itself failed
+//!   (`Pending::switch`, fix14 #6).
 //! - SSIDs are masked in the log (status shows them to the panel, which needs them for the lists).
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -281,29 +283,49 @@ pub fn retry_delay(attempt: u32) -> Duration {
     d.min(RETRY_MAX)
 }
 
-/// What the thread keeps between passes: whether the first pass is still to settle, and how many
-/// passes in a row left their decision pending.
+/// How a pass ended (fix14 #6: a busy lock is not a failed switch)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Outcome {
+    /// judged, and the core is where the decision wants it
+    Settled,
+    /// the state lock stayed busy: nothing was judged; only the judgment is repeated
+    LockBusy,
+    /// judged, but bringing the core to the decision failed: the switch is repeated
+    SwitchFailed,
+}
+
+/// What the thread keeps between passes: whether the first pass is still to settle, how many
+/// passes in a row left their decision pending, and whether a switch itself is owed (a failed
+/// `mode::switch`; a busy lock never sets it).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pending {
     pub first: bool,
     pub attempt: u32,
+    pub switch: bool,
 }
 
 impl Default for Pending {
     fn default() -> Pending {
-        Pending { first: true, attempt: 0 }
+        Pending { first: true, attempt: 0, switch: false }
     }
 }
 
 impl Pending {
-    /// A pass ended: `settled` false keeps the decision pending (and the first pass's default
-    /// for an unknown network).
-    pub fn done(&mut self, settled: bool) {
-        if settled {
-            self.first = false;
-            self.attempt = 0;
-        } else {
-            self.attempt = self.attempt.saturating_add(1);
+    /// A pass ended: anything but Settled keeps the decision pending (and the first pass's
+    /// default for an unknown network); SwitchFailed also owes the switch, LockBusy keeps what
+    /// was owed before.
+    pub fn done(&mut self, o: Outcome) {
+        match o {
+            Outcome::Settled => {
+                self.first = false;
+                self.attempt = 0;
+                self.switch = false;
+            }
+            Outcome::LockBusy => self.attempt = self.attempt.saturating_add(1),
+            Outcome::SwitchFailed => {
+                self.attempt = self.attempt.saturating_add(1);
+                self.switch = true;
+            }
         }
     }
 
@@ -318,18 +340,23 @@ impl Pending {
 }
 
 /// Apply what the policy decided now (takes the state lock). `first`: the first look since the
-/// daemon started (an unknown network then means the default mode). `retrying`: an earlier pass
-/// left its decision pending, so the core is brought to the actual mode even when the decision
-/// itself did not change (`mode::switch` only acts on a difference). false: not settled (the lock
-/// stayed busy, or the switch failed), to be retried.
-pub fn evaluate(p: &Paths, first: bool, retrying: bool) -> bool {
+/// daemon started (an unknown network then means the default mode). `retry_switch`: an earlier
+/// switch failed, so the core is brought to the actual mode even when the decision itself did not
+/// change (`mode::switch` only acts on a difference). A pass that only found the lock busy owes
+/// no switch (fix14 #6): its retry judges again and switches only on a change.
+pub fn evaluate(p: &Paths, first: bool, retry_switch: bool) -> Outcome {
+    evaluate_within(p, first, retry_switch, Duration::from_secs(60))
+}
+
+/// [`evaluate`] waiting at most `lock_wait` for the state lock
+fn evaluate_within(p: &Paths, first: bool, retry_switch: bool, lock_wait: Duration) -> Outcome {
     let ini = Ini::load(&p.settings_ini());
     let pol = Policy::from_ini(&ini);
     let seen = if pol.enabled { observe() } else { Seen::default() };
     let want = decide(&pol, &seen).or(first.then_some(false));
-    let Some(_g) = crate::util::STATE_LOCK.take(p, Duration::from_secs(60)) else {
+    let Some(_g) = crate::util::STATE_LOCK.take(p, lock_wait) else {
         crate::util::log(p, "wifi-policy", "状态锁一直被占用，本次没有判定，稍后重试");
-        return false;
+        return Outcome::LockBusy;
     };
     let mut st = State::load(&p.run);
     let before = st.clone();
@@ -343,8 +370,8 @@ pub fn evaluate(p: &Paths, first: bool, retrying: bool) -> bool {
     if st != before {
         st.save(&p.run);
     }
-    if !changed && !retrying {
-        return true;
+    if !changed && !retry_switch {
+        return Outcome::Settled;
     }
     if !changed {
         crate::util::log(p, "wifi-policy", "重试上次未完成的模式切换");
@@ -361,8 +388,8 @@ pub fn evaluate(p: &Paths, first: bool, retrying: bool) -> bool {
 }
 
 /// `mode::switch` with the plain apply (caller holds the state lock); a failure is noted in the
-/// state and leaves the pass unsettled.
-fn switch_now(p: &Paths, ini: &Ini) -> bool {
+/// state and leaves the pass unsettled with the switch owed.
+fn switch_now(p: &Paths, ini: &Ini) -> Outcome {
     let apply = || -> Result<(), String> {
         let o = crate::util::run_service(p, &["apply"], true, crate::util::Limit::Apply);
         let last = crate::util::tail_lines(o.stdout.trim_end(), 1);
@@ -375,12 +402,12 @@ fn switch_now(p: &Paths, ini: &Ini) -> bool {
         }
     };
     match mode::switch(p, ini, &apply) {
-        Ok(_) => true,
+        Ok(_) => Outcome::Settled,
         Err(e) => {
             let mut st = State::load(&p.run);
             st.note = format!("切换核心模式失败：{e}（稍后重试）");
             st.save(&p.run);
-            false
+            Outcome::SwitchFailed
         }
     }
 }
@@ -397,9 +424,9 @@ pub fn start(p: std::sync::Arc<Paths>) {
     std::thread::spawn(move || {
         let mut pend = Pending::default();
         let pass = |pend: &mut Pending| {
-            let settled = evaluate(&p, pend.first, pend.attempt > 0);
-            pend.done(settled);
-            if !settled {
+            let o = evaluate(&p, pend.first, pend.switch);
+            pend.done(o);
+            if o != Outcome::Settled {
                 let d = retry_delay(pend.attempt).as_secs();
                 crate::util::log(&p, "wifi-policy", &format!("本次判定未完成，{d} 秒后重试（第 {} 次）", pend.attempt));
             }
@@ -1360,22 +1387,57 @@ mod tests {
         let s = |n| retry_delay(n).as_secs();
         assert_eq!([s(0), s(1), s(2), s(3), s(6), s(7), s(8), s(u32::MAX)], [60, 60, 120, 240, 1920, 3600, 3600, 3600]);
         let mut p = Pending::default();
-        assert_eq!(p, Pending { first: true, attempt: 0 });
+        assert_eq!(p, Pending { first: true, attempt: 0, switch: false });
         assert_eq!(p.poll_ms(), -1);
-        // the lock stayed busy / the switch failed: pending, the first pass's default kept
-        p.done(false);
-        assert_eq!(p, Pending { first: true, attempt: 1 });
+        // the switch failed: pending, the first pass's default kept, the switch owed
+        p.done(Outcome::SwitchFailed);
+        assert_eq!(p, Pending { first: true, attempt: 1, switch: true });
         assert_eq!(p.poll_ms(), 60_000);
-        p.done(false);
+        p.done(Outcome::SwitchFailed);
         assert_eq!(p.poll_ms(), 120_000);
         // settled: nothing pending, back to waiting for events only
-        p.done(true);
-        assert_eq!(p, Pending { first: false, attempt: 0 });
+        p.done(Outcome::Settled);
+        assert_eq!(p, Pending { first: false, attempt: 0, switch: false });
         assert_eq!(p.poll_ms(), -1);
         p.attempt = u32::MAX;
-        p.done(false);
+        p.done(Outcome::LockBusy);
         assert_eq!(p.attempt, u32::MAX);
         assert_eq!(p.poll_ms(), 3_600_000);
+    }
+
+    #[test]
+    fn lock_busy_retries_the_judgment_not_the_switch() {
+        // fix14 #6: a busy lock owes no switch (the retry only judges again); a failed switch
+        // stays owed across a later busy lock, and only Settled clears it
+        let mut p = Pending::default();
+        p.done(Outcome::LockBusy);
+        assert_eq!(p, Pending { first: true, attempt: 1, switch: false });
+        assert_eq!(p.poll_ms(), 60_000);
+        p.done(Outcome::LockBusy);
+        assert_eq!(p, Pending { first: true, attempt: 2, switch: false });
+        p.done(Outcome::SwitchFailed);
+        p.done(Outcome::LockBusy);
+        assert_eq!(p, Pending { first: true, attempt: 4, switch: true });
+        p.done(Outcome::Settled);
+        assert_eq!(p, Pending { first: false, attempt: 0, switch: false });
+    }
+
+    #[test]
+    fn lock_busy_pass_is_lock_busy() {
+        // fix14 #6: the lock held elsewhere: LockBusy, nothing judged or switched (state untouched)
+        let d = std::env::temp_dir().join(format!("concordd-wifipolicy-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let p = Paths::at(d.clone(), |_, v| std::path::PathBuf::from(v));
+        std::fs::create_dir_all(&p.run).unwrap();
+        let st = State { policy_direct: true, note: "n".into(), ..State::default() };
+        st.save(&p.run);
+        // run/api.lock held by another live process (pid 1 always is)
+        std::fs::create_dir_all(p.run.join("api.lock")).unwrap();
+        std::fs::write(p.run.join("api.lock/pid"), "1\n").unwrap();
+        assert_eq!(evaluate_within(&p, false, true, Duration::ZERO), Outcome::LockBusy);
+        assert_eq!(State::load(&p.run), st);
+        assert!(p.run.join("api.lock").is_dir());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1391,16 +1453,16 @@ mod tests {
         };
         st.save(&p.run);
         // policy off (no settings.ini): the default mode is wanted
-        assert!(evaluate(&p, false, true));
+        assert_eq!(evaluate(&p, false, true), Outcome::Settled);
         let st = State::load(&p.run);
         assert!(!st.policy_direct);
         assert_eq!(st.note, "");
         // nothing pending and nothing changed: settled without a switch
-        assert!(evaluate(&p, false, false));
+        assert_eq!(evaluate(&p, false, false), Outcome::Settled);
         // the decision unchanged but a switch still pending: retried (the retry branch), settled
         let st = State { note: "切换核心模式失败：x（稍后重试）".into(), ..State::default() };
         st.save(&p.run);
-        assert!(evaluate(&p, false, true));
+        assert_eq!(evaluate(&p, false, true), Outcome::Settled);
         assert_eq!(State::load(&p.run).note, "");
         let _ = std::fs::remove_dir_all(&d);
     }
