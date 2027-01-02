@@ -854,3 +854,27 @@ settings.def 的两张表不改。参考：NetProxy dfa0788 `src/defaults/inboun
 | `tests/panel/e2e.py`「覆写 / IPv6」 | 同名 | 先断言 eBPF IPv6 强制开启时开关为开且锁定、点击不写；再关掉两路 IPv6 后点开关写 IPV6=1 |
 
 新增：`src/ebpfview.rs` 的 `device_report_is_usable_with_socket_assign`、`socket_assign_tc_items_do_not_change_the_conclusion`、`missing_veth_is_unusable`、`real_required_unknown_says_what_why_and_how`（必要项未确认为「无法确认」且不通过）、`inconclusive_is_not_a_pass_and_never_reads_usable`（passed ⇔ 结论以「可用」开头；核心 inconclusive 未列项、无法解释的命令错误同样不通过）、`fake6_prefer_ipv4_warns`、`fake6_prefer_ipv6_has_no_warning`、`fake6_not_projected_reasons`、`every_core_sentence_and_feature_is_translated`、`core_ipv6_line`、`host_fact_parsers`；`src/settings.rs::core_ipv6_follows_the_ebpf_paths`；`src/fake6.rs::projected_needs_the_local_path` 加 EBPF_LOCAL_IPV6=0 一例。
+
+## fake6-core-route（2027-01-02）：假 IPv6 路由改放专用表、settings 哈希只看设置行
+
+决定见 docs/open-questions.md「F1d」「F1e」「2027-01-02 静态审查（问题 7、13、14）」。
+
+| 原用例 / 期望 | 现用例 / 期望 | 说明 |
+|---|---|---|
+| `tests/entries.sh` tree：`./settings.ini`、`./settings.ini.new`、`./scripts/settings.def` 全文 sha256 | 同处：这三个路径改为 `kv:` + 去掉 `#` 注释行与空行后的 sha256（其它文件仍全文哈希）；`tests/entries/golden.txt` 19 行随之重录（只有这三个路径的哈希列） | settings.ini 的注释取自 settings.def，注释逐字仍由 `tests/settings.rs:24-30`（files/settings.ini 由 settings.def 生成，整文件相等）与 `:252-275`（迁移样本 `tests/settings/*.ini` 迁移后逐字节等于 `*.out`）覆盖；任何键 / 值变化仍改 kv 哈希。本次因 `IPV6_FAKE` 注释改动同步了 6 个 `.out` |
+| `core-ebpf/tc/src/fake6_runtime_tests.rs` 旧设计「假默认路由进各网络表」：`route_add 1020`、`present_tables(..) == [1020]`、切到移动数据时 `route_del 1020` + `route_add 1030`、关闭时 `route_del 1020`、错误文案「add default route to table 1020」、`fake6_route(90, 1020, ..)` 等约 10 处 | 同文件新设计断言：路由只进专用表 `FAKE6_TABLE`（49350），断言从不 `route_add 1020`；`f2b_rule_priority_after_netd`（规则排在 netd 规则之后、兜底 unreachable 之前）、F4 / F5b（`f5b_rule_request_and_decode`）/ F6 / `f9_reconcile_repairs_concord6`；关闭与切网先删规则（`rule_del 31999 …`）再删路由；旧版本留在各网络表里的假路由（`v6(1020, 90)`）被清掉 | 行为有意改变（F1d：核心自己的 IPv6 出站不进 concord6），不是放松 |
+| F8（`f8_system_kernel_in_netns`，特权作业）网络表默认路由 `default via 2001:4860::1 table 1020` | `default dev up0 table 1020`（无网关） | on-link /64 在 main 表，表内网关不可达即 EHOSTUNREACH；断言「真实 IPv6 对核心 / 非核心都优先」不变 |
+| `FakeKernel`（6500aa8）无策略规则，没有 `rule_del` | 新增 `rules6` / `rule_add` / `rule_del`：`rule_del` 只删与请求相等的那一条（优先级、选择器、表，同内核），`fail_rule_del` 可注入 ENOENT / EPERM | 假内核随规则设计扩展，按整条规则删比按优先级删更严 |
+
+## panel-upgrade（2027-01-02）：面板模块升级改后台任务（N-1 / BUG-8 / API-7 / B1）
+
+决定见 docs/open-questions.md「N-1 / BUG-8 / API-7」「B1（r12 bughunt）」。
+
+| 原用例 / 期望 | 现用例 / 期望 | 说明 |
+|---|---|---|
+| 金样 `tests/api/golden/update-module.{meta,body}`：200 `{"ok":true,"message":"模块已是最新（…）"}` | 202 `{"ok":true,"state":"running"}` | `POST ?a=update&op=module` 只启动后台任务；结果改由新接口 `GET ?a=update&op=progress`（读 run/upgrade.json）给出。`update-module` 本在「cgi 对比步的已知漂移」内，数量不变 |
+| `tests/daemon.rs`「module upgrade: the reason with host and curl's message」：同步 500 + `读取 update.json 失败：raw.githubusercontent.com：超时` | 202，`op=progress` 的 `state=="error"` 且 `message` 以同一文案开头 | 信息量等价 |
+| `tests/daemon.rs`「module upgrade: DNS failure in words」：同步 500 + `…域名解析失败` + `Could not resolve host` | 202，`op=progress` 的 `state=="error"`、同一文案开头且含 `Could not resolve host` | 同上 |
+| `tests/panel/e2e.py`「update: module upgrade says a reboot applies it」（横幅「重启手机后生效」） | 「update: module upgrade (background job) says it is applied, no reboot needed」（横幅「并已生效」） | 安装即热生效，只有模块列表的版本号等下次重启 |
+| 无（新增） | `tests/daemon.rs`「module upgrade: a background job (202 at once)」、「a second one while it runs is refused (409)」、N-1 端到端（真实 customize.sh + 假 ksud：持锁者为任务且 ≠ 面板后台、`CONCORD_LOCKED`、后台被重启、MODPATH/files 删除、锁释放）、BUG-8「kite-cn download holds no state lock: apply meanwhile runs at once」；`update::tests::failed_install_restores_a_core_that_ran_before`（B1） | 新接口 409：升级任务进行中再 POST |
+| `?a=kitecn_update`（6500aa8 无 409） | 新增两种 409：另一处正在下载（`kitecn::BUSY`「正在更新 kite-cn 网段，请稍后再试」，立即回）；列表已下载写好但 `LOCK_WAIT` 内拿不到状态锁（「kite-cn 网段已下载，核心正忙，稍后自动重新加载」，重载记在 run/kite-cn-reload.pending，由 updater 或下次按下补做） | 后者实为部分成功（列表已更新），r12 保持 409，面板按失败提示；是否改 200 + pending 见 r12 接口审查 A10，留 r13 |

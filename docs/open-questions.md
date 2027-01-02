@@ -497,7 +497,7 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 
 ## F1d（r11 真机跟进）：核心自己连 IPv6 节点走进 concord6 假路由：已定（核心出站不走 concord6，专用表 + 规则）
 
-- 现象（确认，按代码；调查 /workspace/work/ck33-fake6-eperm.md）：fake6 原先在每个无真实 IPv6 的网络表里加
+- 现象（确认，按代码；ck33 调查）：fake6 原先在每个无真实 IPv6 的网络表里加
   `default dev concord6 src <fake6> metric 4096`。核心出站套接字只打 routing-mark（ROUTING_MARK|0x20000 = 0x2020000，
   低 16 位 netId = 0），走 netd 默认网络规则（Android 13 RULE_PRIORITY_DEFAULT_NETWORK 31000）进默认网络的表，
   命中 concord6 默认路由；concord6 上的 local egress 程序对核心自身套接字放行，包进 dummy 被丢。结果是开了假 IPv6 后
@@ -542,7 +542,7 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 
 ## F1e（ck33 数据面审计 DP-2 / DP-4 / DP-5）：fake6 的重算时机、关闭后回调、concord6 丢失：已定
 
-- 现象（确认，按代码；审计 /workspace/work/ck33-audit-dp.md）：DP-2 fake6 只在协调切网回调里重算，默认接口不变时（netd 重建网络表、
+- 现象（确认，按代码；ck33 数据面审计）：DP-2 fake6 只在协调切网回调里重算，默认接口不变时（netd 重建网络表、
   RA 变化、concord6 被删/被 down）不会补；DP-4 回调不检查是否已关闭，关闭与回调并发时可能把旧后端的 egress 程序挂到重载后新建的
   concord6 上；DP-5 reconcile 只用启动时的 ifindex，concord6 丢失后每次只报 WARN、永不恢复。
 - 决定：
@@ -604,10 +604,23 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - API-4 决定：`evaluate` 在状态锁 60 秒仍拿不到、或 `mode::switch` 失败时返回「未完成」，策略线程记待判定（`Pending`），
   事件循环的 poll 改用有限超时到期重试；退避照 NetProxy `worker/worker.go:25-26` 瞬时失败 `workerTransientRetryBase` 1 分钟、
   `workerTransientRetryMax` 1 小时与 `workerRetryDelay`（:330-350，每次翻倍、封顶）；NetProxy 对 `subscription.busy` /
-  `runtime_sync_failed` 归为瞬时失败按退避重试而不丢弃（:297-330、:365）。重试时即使判定未变也再调一次 `mode::switch`
-  （它只在核心模式与目标不同时动作，幂等）；第一次判定未完成时保留「未知网络按默认模式」的首轮语义直到完成。网络事件 / 设置变化
-  仍立即判定，不等退避。理由：旧代码放弃后要等下一次 netlink 事件，出站模式可能一直错（审计 ck32 API-4）。
-  单测：`retry_backoff_like_netproxy`、`evaluate_retry_settles_and_clears_the_failure_note`。
+  `runtime_sync_failed` 归为瞬时失败按退避重试而不丢弃（:297-330、:365）。状态锁忙（`Outcome::LockBusy`）的重试只重新判定、判定变了才切换；
+  只有 `mode::switch` 失败（`Outcome::SwitchFailed`，记在 `Pending::switch`）才在判定未变时再调一次切换，`Settled` 才清除
+  （fix14 #6，NetProxy host/network.go:35-41 先取锁、锁错即返回且未应用任何东西；worker/network.go:176-189 评估出错只是
+  不推进 lastEvaluatedState，下一次事件再评估）；第一次判定未完成时保留「未知网络按默认模式」的首轮语义直到完成。网络事件 / 设置变化
+  仍立即判定，不等退避。理由：旧代码放弃后要等下一次 netlink 事件，出站模式可能一直错（审计 ck32 API-4）；锁忙时还没碰到运行时，
+  不能当成运行时失败去重切（否则每个事件都白跑一次 `service apply`）。
+  单测：`retry_backoff_like_netproxy`、`evaluate_retry_settles_and_clears_the_failure_note`、`lock_busy_retries_the_judgment_not_the_switch`、
+  `lock_busy_pass_is_lock_busy`。
+- bughunt2 #3 决定（订阅先于判定、失败订阅退避重试）：策略线程先打开 rtnetlink 与 nl80211（mlme）事件订阅，再做判定；策略开着时
+  两个订阅常驻，不再每轮判定后重建。订阅失败、或读取时出现 EAGAIN / ENOBUFS / EINTR 以外的错误（断开），按 1 秒起、每次翻倍、
+  最长 30 秒退避重新订阅，一个订阅存活满 30 秒后退避归 1 秒；每个新建成功的订阅补一次判定（断开期间的变化没听到）。一串失败只记
+  一次日志、恢复记一次。关闭策略时关掉两个订阅，下次开启从头来；待判定的重试有自己的到期时间，订阅重试唤醒 poll 不会提前判定。
+  参考 NetProxy dfa0788 `src/netproxyd/internal/worker/network.go`：:103-107 先启动事件源、:154 才做第一次评估；:194-219
+  `runNetworkEventSource` 事件源失败或结束时 1 秒起翻倍重试、封顶 `networkEventRetryInterval`（30 秒，:16），运行满该时长归位；
+  `worker/network_events_unix.go:100` 订阅成功后立即 notify 一次。理由：先判定后订阅时，两者之间的链路 / 路由 / SSID 变化要等下一条
+  无关事件才被发现；订阅失败以前只记日志、从不重试，策略对网络变化一直失聪直到设置改动。单测：`subscription_backoff_like_netproxy`、
+  `subscribe_before_judging_and_retry_a_failed_subscription`。
 
 ## B4（r12 bughunt）：Wi-Fi 策略事件合并没有总时长上限：已定（4 秒上限，与 NetProxy 有意不同）
 
@@ -617,7 +630,7 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - 决定：合并窗口从第一条事件起最多 4 秒（`SETTLE_MAX`）；每次等待取 800 ms（`SETTLE_MS`）与窗口剩余时间的较小者，到 4 秒时读完已到
   的事件就强制判定一次（`settle_wait_ms` / `settle`）。安静 800 ms 仍照旧提前结束。
 - 参考 NetProxy（dfa0788 `src/netproxyd/internal/worker/network.go`，确认）：事件去抖是 1 秒的尾随定时器
-  （`networkDebounceInterval` :15；`scheduleEvaluation` :136-142 每来一条事件就停掉旧定时器、重新计 1 秒；:161-162 事件分支调用它；
+  （`networkDebounceInterval` :15；`scheduleEvaluation` :137-142 每来一条事件就停掉旧定时器、重新计 1 秒；:161-162 事件分支调用它；
   :163-166 定时器到点才 `startEvaluation`），同样没有总时长上限。所以 NetProxy 没有可照搬的上限逻辑，这里是有意不同（用户定案
   4 秒上限）。
 - 理由：
@@ -672,3 +685,34 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - 假 IPv6 未投射原因：`settings::fake6_not_projected_reason`（本机路径关闭 / 本机 IPv6 关闭）；`fake6_projected` 改为同时要求 EBPF_LOCAL_IPV6=1（以前 IPV6_FAKE=1 + EBPF_LOCAL_IPV6=0 时状态报 projected:true，但 gen 必然报错）。gen 的 FAKE6_NOT_PROJECTED 警告仍只对本机路径关闭（本机 IPv6 关闭时 gen 直接报错）。
 - 核心 IPv6 有效值：`settings::core_ipv6`（gen、`?a=options` 的 `IPV6_EFFECTIVE`/`IPV6_BY_EBPF`、诊断共用）。面板不再自己猜。
 - 单测见 tests/MIGRATION.md「diag-fake6-accuracy」。
+
+## N-1 / BUG-8 / API-7（r12 panel-upgrade）：面板模块升级改后台任务、自动更新下载不持锁：已定（按 NetProxy）
+
+- 问题（确认，按代码）：N-1 面板「升级模块」在面板后台里同步跑，后台持状态锁时安装器里 `customize.sh` 的 `service stop` 要等同一把锁，
+  等满 120 s 被杀，升级自己把自己锁死；API-7 面板按普通请求等待，升级耗时超过面板等待就报超时，但后台仍在安装；BUG-8 订阅 /
+  kite-cn 自动更新在下载期间持状态锁，慢网络下面板的应用、切换模式都被卡住。
+- N-1 / API-7 决定：`POST ?a=update&op=module` 只启动后台任务并立即回 202 `{"ok":true,"state":"running"}`；任务是 setsid 的独立进程
+  `concordd update module-job`（后台被安装重启也不结束它），进度与结果写 `run/upgrade.json`（步骤 check / download / verify /
+  lock / install / restore，结果 ok / error），面板用新接口 `GET ?a=update&op=progress` 轮询到结束（重启间隙读失败会等过去），任务进行中
+  再 POST 回 409。下载与校验不持状态锁；校验通过的 zip 才由任务取状态锁（`CONCORD_LOCKED=<任务 pid>` 传给安装器，`customize.sh` 的
+  `service stop` 认出锁持有者直接进入），锁在安装器返回后、写结果前释放；任务进程被杀时 api.lock 的 pid 失活按陈旧锁处理。面板最长
+  跟随 `UPGRADE_WAIT_MS`（下载 180 s + 安装 300 s + B1 恢复启动 120 s + 余量），任务自身按这些上限结束。结果文案由「重启手机后生效」
+  改为「…并已生效」（安装即热生效，只有模块列表里的版本号等下次重启）。
+- BUG-8 决定：订阅自动更新拆成 `profile::fetch_update`（不持锁下载）与 `profile::commit_update`（持锁写入并应用）；写入时重读订阅的
+  `url`，与下载时不同就放弃这次结果（下载期间用户改了订阅）。kite-cn 列表下载不持锁、原子写入，只有核心重载取锁；列表逐个下载。
+- 参考 NetProxy dfa0788：`src/packaging/android/customize.sh` `schedule_hot_update` :283-288（经 `launch_detached_root_shell` :218
+  把热更新交给脱离安装器的后台 root shell，调用方不持锁）、`apply_hot_update` :264-279（后台里等安装器结束、校验、停服、提交、恢复，
+  结果写日志供之后读取）；BUG-8：`src/netproxyd/internal/subscription/update.go` :105 取 catalog 根锁读元数据、:143-144 记快照后释放，
+  下载期间不持根锁，:260 提交时重新 `AcquireRoot`、:270-276 重读元数据并 `sameUpdateSnapshot` 比对、变了即冲突放弃；
+  `src/netproxyd/internal/worker/update.go` :25-45 `UpdateGroup` 先下载并持久化，:47-87 `applyRuntimeSync` 再做运行时应用、失败记
+  pending（§269 标为审查者推断的 update.go:25-87 参照，本节按上述源码核对后写定，确认）。
+- 理由：
+  1. 升级期间后台会被安装重启，同步请求必然断开；任务独立于后台、结果落文件，面板才读得到真实结果（同 NetProxy 热更新脱离安装器）。
+  2. 持锁从「校验通过的 zip」开始，下载慢不挡面板的其他操作；安装器沿用任务的锁，`service stop` 不再等自己。
+  3. 下载不持锁、提交时比对，与 NetProxy 订阅更新的快照比对同义，慢网络不再卡住应用 / 切换。
+- 单测：`native/concordd/tests/daemon.rs`「module upgrade: a background job (202 at once)」「module upgrade: a second one while it runs is
+  refused (409)」、N-1 端到端（真实 customize.sh + 假 ksud：「the installer runs under the state lock held by the job (CONCORD_LOCKED)」
+  「customize.sh stopped the installed version」「the backend was restarted by the install」「MODPATH/files removed」）、BUG-8「kite-cn
+  download holds no state lock: apply meanwhile runs at once」；`kitecn::tests::one_download_at_a_time`、
+  `reload_marker_compare_and_clear`；`updater::tests::plan_from_files`；金样 `tests/api/golden/update-module.{meta,body}`；
+  `tests/panel/e2e.py`「module upgrade (background job) says it is applied」。
