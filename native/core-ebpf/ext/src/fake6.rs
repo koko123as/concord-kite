@@ -21,7 +21,9 @@
 //! default-interface change. Fake6's own route / rule / link changes wake it once more; that
 //! reconcile finds nothing to do, so it does not loop. A callback that runs after close (the bus
 //! and the monitor do not wait for a running callback) sees `closed` and returns: it never re-plans
-//! or re-attaches the old backend's program on a concord6 a newer listener created.
+//! or re-attaches the old backend's program on a concord6 a newer listener created. Both followers
+//! are subscribed before concord6 is built (bughunt2 problem 4, [`subscribe_then_build`]), so a
+//! change during the build re-plans once it is done instead of being missed.
 
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
@@ -227,6 +229,17 @@ impl Fake6State {
         result
     }
 
+    /// concord6, its address, route and rule, then (socket_assign) its egress filter.
+    fn build(&mut self, egress: Option<Fake6Egress>) -> Result<(), String> {
+        self.fake6.start(&mut SysFake6Kernel)?;
+        if let Some(egress) = egress {
+            let a =
+                attach_fake6_egress(&mut NetlinkTcOps, &egress.programs(), egress.priority).map_err(|e| e.message)?;
+            self.egress = Some((egress, Some(a)));
+        }
+        Ok(())
+    }
+
     /// One network update (coordinated network change or the rtnl monitor): re-plan the link,
     /// route and rule, then put concord6's egress filter back where it went missing. Nothing
     /// after close (DP-4). `refresh` is [`refresh_fake6_egress`] on the system.
@@ -270,35 +283,59 @@ impl Fake6Resource {
     /// Builds concord6, its address, route and rule (the rule skips `core_mark`, the core's own
     /// sockets, `local.fake6-core-mark`; and with `egress` its local egress filter), then follows
     /// network changes.
+    ///
+    /// Problem 4 (bughunt2 2027-01-02): the network change subscription and the rtnl monitor are
+    /// in place before anything is built ([`subscribe_then_build`]), so a change that lands while
+    /// concord6 and its route / rule are being built is not lost: its callback waits on the state
+    /// lock and re-plans once the build is done. A build failure closes the resource the way
+    /// [`Resource::close`] does (followers first, then what was built, under the lock).
     pub fn start(
         addr: Ipv6Addr,
         core_mark: u32,
         egress: Option<Fake6Egress>,
         deps: &ListenerDeps,
     ) -> Result<Self, String> {
-        let mut state = Fake6State { fake6: Fake6::new(addr, core_mark), egress: None, closed: false };
-        let built = state.fake6.start(&mut SysFake6Kernel).and_then(|()| match egress {
-            None => Ok(()),
-            Some(egress) => {
-                let a = attach_fake6_egress(&mut NetlinkTcOps, &egress.programs(), egress.priority)
-                    .map_err(|e| e.message)?;
-                state.egress = Some((egress, Some(a)));
-                Ok(())
-            }
-        });
+        let state = Fake6State { fake6: Fake6::new(addr, core_mark), egress: None, closed: false };
+        let (state, (subscription, monitor), built) = subscribe_then_build(
+            state,
+            |state| {
+                let on_change = state.clone();
+                let subscription =
+                    deps.engine.subscribe_network_change(Box::new(move || system_network_changed(&on_change)));
+                (subscription, start_fake6_monitor(state))
+            },
+            |state| state.build(egress),
+        );
+        let mut resource = Fake6Resource { state, subscription: Some(subscription), monitor };
         if let Err(e) = built {
             // what was built before the failure goes again
-            if let Err(close) = state.close() {
+            if let Err(close) = resource.close() {
                 return Err(format!("({e} | {close})"));
             }
             return Err(e);
         }
-        let state = Arc::new(Mutex::new(state));
-        let on_change = state.clone();
-        let subscription = deps.engine.subscribe_network_change(Box::new(move || system_network_changed(&on_change)));
-        let monitor = start_fake6_monitor(&state);
-        Ok(Fake6Resource { state, subscription: Some(subscription), monitor })
+        Ok(resource)
     }
+}
+
+/// Problem 4 (bughunt2 2027-01-02): subscribe first, then build under the state lock.
+/// Decision: `subscribe` (the coordinated network change and the rtnl monitor) runs before
+/// `build`, and `build` holds the state lock, so a network update delivered during the build
+/// waits and re-plans (`Fake6State::network_changed`) on what was built; one delivered before the
+/// build finds no concord6 of ours yet (`Fake6::reconcile` without an index, no egress) and does
+/// nothing. Reference: NetProxy dfa0788 src/netproxyd/internal/worker/network_events_unix.go:89-101
+/// (route / link / address subscriptions first, then `notify()` so the state is read after the
+/// subscription) and worker/network.go:154-155 (the first evaluation without waiting for an
+/// event). NetProxy has no fake6; this is its subscribe-then-read order applied to the build.
+fn subscribe_then_build<T>(
+    state: Fake6State,
+    subscribe: impl FnOnce(&Arc<Mutex<Fake6State>>) -> T,
+    build: impl FnOnce(&mut Fake6State) -> Result<(), String>,
+) -> (Arc<Mutex<Fake6State>>, T, Result<(), String>) {
+    let state = Arc::new(Mutex::new(state));
+    let followers = subscribe(&state);
+    let built = build(&mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    (state, followers, built)
 }
 
 /// DP-2: an rtnl monitor (sing-tun's NetworkUpdateMonitor port, 1 s debounce) re-planning fake6
@@ -341,6 +378,12 @@ impl Resource for Fake6Resource {
         "fake6"
     }
 
+    /// Problem 4 (bughunt2 2027-01-02): the followers go first, then the state is closed under
+    /// its lock. A callback already running holds the lock, so close waits for it; one that the
+    /// bus or the monitor still delivers afterwards sees `closed` (set under the same lock) and
+    /// does nothing, so no route, rule or filter is put back after close. Reference: NetProxy
+    /// dfa0788 src/netproxyd/internal/worker/network.go:144-152 (on exit: cancel the running
+    /// evaluation and the event source, then wait for both before returning).
     fn close(&mut self) -> Result<(), String> {
         drop(self.subscription.take());
         // the monitor's threads are joined outside the state lock (a running callback waits on it)
@@ -466,6 +509,98 @@ mod tests {
         });
         assert!(k.calls.is_empty(), "{:?}", k.calls);
         assert_eq!(refreshed, 0);
+    }
+
+    /// bughunt2 problem 4: the followers are subscribed before the build. An update delivered
+    /// before the build finds nothing of ours and does nothing; one delivered during the build
+    /// waits on the state lock and re-plans after it, so it is not lost (the old order subscribed
+    /// only after `Fake6::start`, and nothing re-read the state).
+    #[test]
+    fn subscribe_then_build_replans_an_update_during_the_build() {
+        use std::sync::mpsc;
+        let a: Ipv6Addr = "fd00:c0c0::1".parse().unwrap();
+        let kernel = Arc::new(Mutex::new(Kernel::default()));
+        let state = Fake6State { fake6: Fake6::new(a, 0x2020000), egress: None, closed: false };
+        let (tx, rx) = mpsc::channel::<()>();
+        let refreshed = Arc::new(Mutex::new(0));
+        let (k, r) = (kernel.clone(), refreshed.clone());
+        let (state, event, built) = subscribe_then_build(
+            state,
+            move |state| {
+                k.lock().unwrap().calls.push("subscribe".into());
+                // an update before the build: no concord6 of ours yet
+                state.lock().unwrap().network_changed(&mut *k.lock().unwrap(), |_, _| {
+                    *r.lock().unwrap() += 1;
+                    Ok(false)
+                });
+                assert_eq!(k.lock().unwrap().calls, ["subscribe"]);
+                // the follower's thread: an update that lands during the build
+                let (state, k, r) = (state.clone(), k.clone(), r.clone());
+                std::thread::spawn(move || {
+                    rx.recv().unwrap();
+                    let mut state = state.lock().unwrap();
+                    k.lock().unwrap().calls.push("update".into());
+                    state.network_changed(&mut *k.lock().unwrap(), |_, _| {
+                        *r.lock().unwrap() += 1;
+                        Ok(false)
+                    });
+                })
+            },
+            |state| {
+                state.fake6.start(&mut *kernel.lock().unwrap())?;
+                // the update is delivered while the build still holds the state lock
+                tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                kernel.lock().unwrap().calls.push("built".into());
+                Ok(())
+            },
+        );
+        built.unwrap();
+        event.join().unwrap();
+        let calls = kernel.lock().unwrap().calls.clone();
+        assert_eq!(calls[0], "subscribe");
+        let built_at = calls.iter().position(|c| c == "built").unwrap();
+        // the build: the link, then its route and rule
+        assert_eq!(calls[1..3], ["link_index".to_string(), "set_up".to_string()]);
+        // the update ran after the build and re-planned concord6's route and rule
+        assert_eq!(
+            calls[built_at + 1..],
+            ["update", "links", "addresses6", "routes", "rules6", "route_add", "rule_add"].map(String::from)
+        );
+        assert_eq!(*refreshed.lock().unwrap(), 0, "no egress: nothing to refresh");
+        assert_eq!(state.lock().unwrap().fake6.index, Some(9));
+    }
+
+    /// bughunt2 problem 4: close drops the followers before it takes the state lock, so an
+    /// update can still be delivered. One waiting on the lock while close runs finds `closed`
+    /// and does nothing (no route or rule put back, no refresh).
+    #[test]
+    fn update_waiting_on_close_does_nothing() {
+        let a: Ipv6Addr = "fd00:c0c0::1".parse().unwrap();
+        let mut fake6 = Fake6::new(a, 0x2020000);
+        fake6.index = Some(9);
+        let state = Arc::new(Mutex::new(Fake6State { fake6, egress: None, closed: false }));
+        let kernel = Arc::new(Mutex::new(Kernel::default()));
+        let refreshed = Arc::new(Mutex::new(0));
+        let mut guard = state.lock().unwrap();
+        let update = {
+            let (state, k, r) = (state.clone(), kernel.clone(), refreshed.clone());
+            std::thread::spawn(move || {
+                let mut state = state.lock().unwrap();
+                state.network_changed(&mut *k.lock().unwrap(), |_, _| {
+                    *r.lock().unwrap() += 1;
+                    Ok(true)
+                });
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // what Fake6State::close does first, under the lock (its kernel work is Fake6::close's)
+        guard.closed = true;
+        guard.fake6.index = None;
+        drop(guard);
+        update.join().unwrap();
+        assert!(kernel.lock().unwrap().calls.is_empty(), "{:?}", kernel.lock().unwrap().calls);
+        assert_eq!(*refreshed.lock().unwrap(), 0);
     }
 
     /// kite Q8 (docs/ebpf-config.md §5; no upstream counterpart, NetProxy dfa0788 has no fake6)
