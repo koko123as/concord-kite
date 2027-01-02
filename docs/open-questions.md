@@ -808,3 +808,18 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
 - 决定（r12 bughunt B3，APK 读取上限）：`Zip::read` 先按中央目录声明的大小判断再分配：stored 条目要求压缩前后大小相同且 ≤ 上限，deflate 条目压缩后与解压后都 ≤ 上限（原来放行到 4×上限+1 KiB）；resources.arsc 上限 64 MiB→16 MiB（`apk::ARSC_MAX`），超出即无图标（写 `.none`，面板显示占位）。单测 apk.rs entry_sizes_bounded_before_reading / oversized_resource_table_means_no_icon。
 - 引用：NetProxy 不解析 APK，由 PackageManager 出图，daemon 只收 ≤256 KiB 的图标（httpapi/apps.go:93-137 readAppIcon，:109）。
 - 理由：两个 APP_ICONS 槽同时读大 APK 时，原上限可分配数百 MiB，concordd 受 OOM 保护，内存压力转给前台应用；16 MiB 覆盖常见应用，超出者退化为占位（有意与 NetProxy 不同：NetProxy 没有这一步）。
+
+## r13 接口修复
+
+### fix/r13-panel-contract（api-review-819ee8f 第 2、5、7、8、9、12 条）
+- ② 决定：面板 store.ts run()/runOr() 的守卫不再固定 360 秒：调用方传 api.ts `runLimitFor(action)` = 该动作请求自己的上限 `timeoutFor`（BACKEND_WORST_SECS + WAIT_MARGIN_SECS 30 s）+ 同一忙碌标记内的读回（READ_LIMIT_SECS 20 s，settings/options 读回已保存值）+ RUN_MARGIN_SECS 10 s；未传时默认 `RUN_LIMIT_SECS` 540 s（≥ 最长的 update-all 470+30 s + 读回 + 余量）。api.rs `panel_waits_at_least_the_daemons_worst_case` 同时校验 store.ts 的 RUN_LIMIT_SECS 覆盖每个 BACKEND_WORST_SECS、runLimitFor 的算式与 360 s 常量已去掉。
+  引用：NetProxy 管理端请求超时 = 服务端路由上限 + 15 s（manager …/core/api/NetProxyApiClient.kt:29-35：写 135 s 对 httpapi/resources.go:21 resourceWriteTimeout 120 s，订阅 615 s 对 :22 的 10 min）。理由：客户端等待必须晚于服务端自己的上限，否则面板先报「未完成」而后台仍在改；守卫只兜底，先由 api.ts 的 abort 说明是哪个请求超时。
+- ⑤ 决定：a=settings / a=options 的应用未保留而被撤销（文件已还原，`restored` / `runtime` 照旧）时不再回 200 ok:true，改回 500 `ok:false`，`error`/`message` 为撤销说明，`detail` 为 apply 的「STATE 消息」，并附 `restored`、`runtime`、`runtime_error`、`apply`（a=settings 另有 `changed:""`）。只改 settings/options 两处（api.rs `undone_answer`），profile 系列与 post_then_apply 不动。面板 api.ts `postApply` 把带 `restored` 的错误应答交回为结果，settings.ts 的 saveSettings / saveOptions 在 `!ok`、`restored` 或 applyFailed 时回 false、红色提示（文件 / 核心运行分开显示照旧，N-5）；access.tsx 保存成功后按读回的已保存值重置列表，未保存时保留编辑并保持「未保存」状态，「放弃」回到已保存值。
+  引用：NetProxy host/config.go:325-326（`配置应用失败` → rollbackConfigApply）、config_transaction.go:337-359（回滚成功也返回原因 error）、contract/result.go:35-59（无自带码 → api.internal_error）、httpapi/response.go:15-18,44-48（→ 500）。理由：撤销后的写入没有生效，按成功回报会让面板清掉「未保存」；状态码取 NetProxy 对应用失败的 500。判断（推断）：「保存后重置」只在保存成功时做，失败时保留用户编辑以便重试。
+- ⑦ 决定：a=mode 的 POST 拿到状态锁后重新 `Ini::load(settings.ini)`（api.rs `mode_ini`），切换与应答视图都用锁内读到的设置；GET 仍用请求开头读的。引用：NetProxy host/mode.go:25-31（ApplyMode 先 lockManagedConfig，再读配置）。理由：等锁的 20 秒内 settings 写入或 Wi-Fi 策略可能已改设置。
+- ⑧ 决定：saveOptions 的请求体取自最近一次成功读取的 override/options，LOG_LEVEL 原样回传（空 = 跟随配置文件自己的 log-level，gen.rs build 的空值分支；原来强写 info）；读取失败时先重读一次，仍失败则不保存并提示（不再用默认值覆盖）。settings.ts `optionsBody`。
+  引用：NetProxy 无完全对应；最接近的是其配置保存要求带上读到的 revision，不一致即 config.conflict（host/config.go:31-52、httpapi/configs.go:79-80），即「只基于读到的内容写」。按此处理。
+- ⑨ 决定：kitecn_update 应答加 `pending`（run/kite-cn-reload.pending 仍在）与 `reloaded`（本次跑了重载时：true 已生效 / false 失败，核心仍用旧列表；未跑重载时不带）。下载成功但状态锁忙不再回 409，改 200 `pending:true`（更新器已被唤醒补做）。面板 api.ts `kitecnToastLevel`：`reloaded:false` 红色，`pending:true` 普通提示，否则绿色。
+  引用：NetProxy worker/update.go:46-87（订阅已持久化、运行时未同步时记 runtime_sync_pending）、:119-132（runtime_synced / runtime_sync_pending 字段）、httpapi/response.go:38（runtime_sync_failed → 502）。理由与偏离：字段语义按 NetProxy；状态码有意保留 200——列表下载与写盘本身成功，面板的 post() 对非 2xx 不读应答字段，且 brief 要求以字段区分提示样式（推断可接受，若要完全对齐 502 需另改面板错误路径）。
+- ⑫ 决定：a=appicon 单独超时 `APPICON_LIMIT_SECS` = 2×Limit::Quick（15 s）+ 15 s = 45 s（不再走 20 s 默认）：apk_path 最多两次 `pm`（`list packages -f`、`path`），再读 APK。引用：NetProxy 图标请求 15 s（manager …/BrowserModuleTransport.kt:35），但其图标由 PackageManager 预生成并缓存（httpapi/apps.go:93-137），请求内不跑 pm；本项目请求内要跑 pm，故按后端步骤取上限。理由：前端 20 s 早于后端最坏 30 s+，图标被当作失败显示占位。
+
